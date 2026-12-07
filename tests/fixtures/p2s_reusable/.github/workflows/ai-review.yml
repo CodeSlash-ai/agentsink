@@ -1,0 +1,22 @@
+name: Reusable AI review
+on:
+  workflow_call:
+    inputs:
+      text:
+        type: string
+        required: true
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - id: ai
+        uses: actions/ai-inference@v1
+        with:
+          prompt: ${{ inputs.text }}
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const verdict = `${{ steps.ai.outputs.response }}`;
+            await github.rest.issues.addLabels({ ...context.repo, issue_number: context.issue.number, labels: [verdict] });

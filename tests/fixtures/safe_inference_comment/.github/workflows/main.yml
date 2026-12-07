@@ -1,0 +1,20 @@
+name: Summarise issue safely
+on:
+  issues:
+    types: [opened]
+permissions:
+  issues: write
+  models: read
+jobs:
+  summary:
+    runs-on: ubuntu-latest
+    steps:
+      - id: ai
+        uses: actions/ai-inference@v1
+        with:
+          prompt: "Summarise: ${{ github.event.issue.body }}"
+      - env:
+          RESPONSE: ${{ steps.ai.outputs.response }}
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: gh issue comment "$NUMBER" --body "$RESPONSE"

@@ -1,0 +1,10 @@
+name: Issue entry point
+on:
+  issues:
+    types: [opened, edited]
+jobs:
+  call:
+    uses: ./.github/workflows/ai-review.yml
+    with:
+      text: ${{ github.event.issue.body }}
+    secrets: inherit

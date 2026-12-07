@@ -1,0 +1,24 @@
+name: Summarise new issues
+on:
+  issues:
+    types: [opened]
+permissions:
+  issues: write
+  models: read
+jobs:
+  summary:
+    runs-on: ubuntu-latest
+    steps:
+      - id: inference
+        uses: actions/ai-inference@v1
+        with:
+          prompt: |
+            Summarise this issue in one paragraph:
+            Title: ${{ github.event.issue.title }}
+            Body: ${{ github.event.issue.body }}
+      - name: Comment with summary
+        run: |
+          gh issue comment $ISSUE_NUMBER --body '${{ steps.inference.outputs.response }}'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}

@@ -1,0 +1,25 @@
+name: Label then act
+on:
+  issues:
+    types: [opened]
+permissions:
+  issues: write
+  contents: write
+jobs:
+  classify:
+    runs-on: ubuntu-latest
+    outputs:
+      labels: ${{ steps.ai.outputs.response }}
+    steps:
+      - id: ai
+        uses: actions/ai-inference@v1
+        with:
+          prompt: "Return comma separated labels for: ${{ github.event.issue.body }}"
+  apply:
+    needs: classify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Apply labels
+        run: gh issue edit ${{ github.event.issue.number }} --add-label ${{ needs.classify.outputs.labels }}
+        env:
+          GH_TOKEN: ${{ github.token }}

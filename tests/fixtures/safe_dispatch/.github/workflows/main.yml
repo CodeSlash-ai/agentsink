@@ -1,0 +1,20 @@
+name: Manual agent task
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: What should the agent do
+        required: true
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: codex
+        uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          prompt: ${{ inputs.task }}
+      - run: echo "${{ steps.codex.outputs.final-message }}"

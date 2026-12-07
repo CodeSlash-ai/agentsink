@@ -1,0 +1,19 @@
+name: Label from model
+on:
+  issues:
+    types: [opened]
+permissions:
+  issues: write
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      - id: ai
+        uses: actions/ai-inference@v1
+        with:
+          prompt: "Pick labels for: ${{ github.event.issue.title }}"
+      - env:
+          LABELS: ${{ steps.ai.outputs.response }}
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: gh issue edit "$NUMBER" --add-label "$LABELS"

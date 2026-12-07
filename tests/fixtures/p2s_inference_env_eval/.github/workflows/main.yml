@@ -1,0 +1,20 @@
+name: Issue command helper
+on:
+  issue_comment:
+    types: [created]
+jobs:
+  helper:
+    runs-on: ubuntu-latest
+    steps:
+      - id: ai
+        uses: actions/ai-inference@v2
+        with:
+          system-prompt: Reply with a single shell command and nothing else.
+          prompt: ${{ github.event.comment.body }}
+      - name: Run suggested command
+        env:
+          SUGGESTED: ${{ steps.ai.outputs.response }}
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+        run: |
+          echo "Running: $SUGGESTED"
+          bash -c "$SUGGESTED"

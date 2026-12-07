@@ -1,0 +1,111 @@
+{
+  "p2s_inference_shell": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "p2s_inference_env_eval": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "p2a_gemini_issue": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_claude_open": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_cli_env": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2s_cross_job": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "p2s_reusable": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "p2s_composite": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "p2s_cli_var": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI002"
+    ]
+  },
+  "p2a_codex_open": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_or_guard": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "write_label_env": {
+    "vulnerable": false,
+    "rules": [
+      "AWI003"
+    ]
+  },
+  "safe_guarded_assoc": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_claude_default": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_inference_comment": {
+    "vulnerable": false,
+    "rules": [
+      "AWI003"
+    ]
+  },
+  "safe_dispatch": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_static_prompt": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_codex_default": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_fork_pr": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_context_file": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  }
+}

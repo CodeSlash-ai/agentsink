@@ -1,0 +1,17 @@
+name: PR summary (fork-limited)
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  summary:
+    runs-on: ubuntu-latest
+    steps:
+      - id: ai
+        uses: actions/ai-inference@v1
+        with:
+          prompt: "Summarise: ${{ github.event.pull_request.title }}"
+      - env:
+          SUMMARY: ${{ steps.ai.outputs.response }}
+        run: echo "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"

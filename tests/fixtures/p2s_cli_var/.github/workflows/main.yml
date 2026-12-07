@@ -1,0 +1,21 @@
+name: Gemini labeller
+on:
+  issues:
+    types: [opened]
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - id: pick
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TITLE: ${{ github.event.issue.title }}
+        run: |
+          RESULT=$(npx @google/gemini-cli -p "Pick one label for this issue: $TITLE")
+          echo "label=$RESULT" >> "$GITHUB_OUTPUT"
+      - name: Apply
+        run: gh issue edit ${{ github.event.issue.number }} --add-label "${{ steps.pick.outputs.label }}"
+        env:
+          GH_TOKEN: ${{ github.token }}

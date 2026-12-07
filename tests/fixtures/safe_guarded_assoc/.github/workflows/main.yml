@@ -1,0 +1,16 @@
+name: Maintainer-only command helper
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  issues: write
+jobs:
+  helper:
+    if: contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    steps:
+      - id: ai
+        uses: actions/ai-inference@v1
+        with:
+          prompt: ${{ github.event.comment.body }}
+      - run: echo '${{ steps.ai.outputs.response }}'
