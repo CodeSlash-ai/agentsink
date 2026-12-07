@@ -625,6 +625,10 @@ impl Analyzer {
             sev = sev_shift(sev, -2);
             notes.push("Only reachable through pull_request-type events, where runs from forks get a read-only token and no secrets; it takes someone who can push a branch, or a repository that passes secrets to fork runs.".to_string());
         }
+        if !t.events.is_empty() && t.events.iter().all(|e| e == "repository_dispatch") {
+            sev = sev_shift(sev, -1);
+            notes.push("Arrives through `repository_dispatch`, which takes a token with write access to send; what it carries is often passed on from somewhere an outsider can write.".to_string());
+        }
         let label_only = !t.events.is_empty()
             && t.events.iter().all(|e| match cx.triggers.get(e) {
                 Some(Some(types)) => types.iter().all(|x| x == "labeled" || x == "unlabeled"),
@@ -724,6 +728,8 @@ impl Analyzer {
             let base = match kind {
                 "comment" => "low",
                 "network" => "medium",
+                // an approval or merge is the review the repository relies on
+                "pr-approval" => "high",
                 _ if jc.privileged() => "medium",
                 _ => "low",
             };
@@ -999,6 +1005,22 @@ impl Analyzer {
         let first_line = [st.get("uses").line(), st.get("run").line(), st.line()].into_iter().find(|l| *l > 0).unwrap_or(0);
         if let Some(t) = self.untrusted_checkout(st, cx, &guard, first_line) {
             files.insert(WORKSPACE, vec![t]);
+        }
+        // a model's verdict deciding whether a pull request is approved or merged
+        let cond = st.get("if").text();
+        if cond.contains("outputs.") {
+            let wrapped = if cond.contains("${{") { cond.to_string() } else { format!("${{{{ {cond} }}}}") };
+            let verdict: Vec<Taint> = self.line_taints(&wrapped, st.get("if").line(), cx, lv, &guard).into_iter().filter(|t| t.via_agent).collect();
+            if !verdict.is_empty() {
+                let mut parts = Vec::new();
+                st.strings(&mut parts);
+                if parts.iter().any(|p| {
+                    rx!(r"\bgh\s+pr\s+(?:review\b[^\n]*--approve|merge\b)|pulls\.merge\b|enablePullRequestAutoMerge|(?s:createReview\b.{0,400}APPROVE)|\bauto-?merge\b")
+                        .is_match(p)
+                }) {
+                    self.report_sink("pr-approval", "what decides whether this step approves or merges a pull request", &verdict, cx, jc, &cx.file, first_line);
+                }
+            }
         }
         let sid = st.get("id").text().to_lowercase();
         let mut step_env: TMap = OMap::new();

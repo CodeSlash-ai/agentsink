@@ -325,5 +325,21 @@
       "AWI106",
       "AWI110"
     ]
+  },
+  "p2w_verdict_approves": {
+    "vulnerable": true,
+    "rules": [
+      "AWI003"
+    ]
+  },
+  "safe_verdict_approves_gated": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_dispatch_payload": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

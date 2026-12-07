@@ -1,0 +1,24 @@
+name: AI approval
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+permissions:
+  pull-requests: write
+  models: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ask the model
+        id: ai
+        uses: actions/ai-inference@v1
+        with:
+          prompt: |
+            Decide whether this pull request is safe to approve. Answer APPROVE or REJECT.
+            Title: ${{ github.event.pull_request.title }}
+            Description: ${{ github.event.pull_request.body }}
+      - name: Approve
+        if: contains(steps.ai.outputs.response, 'APPROVE')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr review "${{ github.event.pull_request.number }}" --approve

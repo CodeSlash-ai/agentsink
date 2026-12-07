@@ -1,0 +1,16 @@
+name: Task from another system
+on:
+  repository_dispatch:
+    types: [agent-task]
+permissions:
+  contents: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Do the task
+        env:
+          TASK: ${{ github.event.client_payload.task }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: claude -p "$TASK" --allowedTools "Read,Edit,Bash"

@@ -45,12 +45,14 @@ const PUSH: &[&str] = &["push"];
 const WFRUN: &[&str] = &["workflow_run"];
 const REVIEW: &[&str] = &["pull_request_review"];
 const GOLLUM: &[&str] = &["gollum"];
+/// Sent through the API by whoever holds a token with write access: often another workflow or a bot passing on what an outsider wrote.
+const DISPATCH: &[&str] = &["repository_dispatch"];
 
 /// Events an outsider can fire without write access to the repository.
 pub const EXTERNAL_EVENTS: &[&str] = &[
     "issues", "issue_comment", "pull_request", "pull_request_target", "pull_request_review",
     "pull_request_review_comment", "discussion_comment", "commit_comment", "discussion", "gollum", "fork", "watch",
-    "workflow_run",
+    "workflow_run", "repository_dispatch",
 ];
 /// Events where a fork's run gets a read-only token and no secrets.
 pub const FORK_LIMITED: &[&str] = &["pull_request", "pull_request_review", "pull_request_review_comment"];
@@ -71,7 +73,7 @@ pub fn source_events(r: &str) -> Option<BTreeSet<String>> {
     if r == "github.event" || r == "github" {
         return Some(set(EXTERNAL_EVENTS));
     }
-    let table: [(&crate::rx::Rx, &[&str]); 18] = [
+    let table: [(&crate::rx::Rx, &[&str]); 19] = [
         (rx!(r"^github\.event\.issue\.(title|body)$"), ISSUE),
         (rx!(r"^github\.event\.issue$"), ISSUE),
         (rx!(r"^github\.event\.pull_request\.(title|body)$"), PR),
@@ -90,6 +92,7 @@ pub fn source_events(r: &str) -> Option<BTreeSet<String>> {
         (rx!(r"^github\.event\.workflow_run\.(head_branch|display_title)$"), WFRUN),
         (rx!(r"^github\.event\.workflow_run\.head_commit\.message$"), WFRUN),
         (rx!(r"^github\.event\.workflow_run\.pull_requests\.\*\.head\.ref$"), WFRUN),
+        (rx!(r"^github\.event\.client_payload(?:\..+)?$"), DISPATCH),
     ];
     table.iter().find(|(p, _)| p.is_match(r)).map(|(_, ev)| set(ev))
 }
