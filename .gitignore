@@ -6,3 +6,4 @@ dist/
 bench/corpus-public/
 bench/out/
 bench/corpus-public-full/
+target/

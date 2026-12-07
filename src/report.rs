@@ -1,0 +1,173 @@
+//! Output formats: text, JSON, SARIF and GitHub annotations.
+
+use crate::model::{sev_rank, Finding};
+use serde_json::{json, Value};
+
+pub const RULES: [(&str, &str, &str); 3] = [
+    (
+        "AWI001",
+        "Untrusted text reaches an AI agent that can act",
+        "Text an outsider writes (an issue, a pull request, a comment) ends up in the prompt of an AI agent that has tools in the job, so the outsider can direct what it does.",
+    ),
+    (
+        "AWI002",
+        "AI agent output is executed as code",
+        "The answer of an AI agent that read attacker-controlled text is run by a shell or script.",
+    ),
+    (
+        "AWI003",
+        "AI agent output steers a privileged operation",
+        "The answer of an AI agent that read attacker-controlled text is passed to a command or action that changes the repository or talks to the network.",
+    ),
+];
+
+pub struct Stats {
+    pub files: usize,
+    pub agent_steps: usize,
+    pub guarded_hidden: usize,
+    pub unresolved: Vec<String>,
+}
+
+impl Stats {
+    fn to_json(&self) -> Value {
+        json!({"files": self.files, "agent_steps": self.agent_steps, "guarded_hidden": self.guarded_hidden, "unresolved": self.unresolved})
+    }
+}
+
+fn sarif_level(sev: &str) -> &'static str {
+    match sev {
+        "medium" => "warning",
+        "high" | "critical" => "error",
+        _ => "note",
+    }
+}
+
+fn score(sev: &str) -> &'static str {
+    match sev {
+        "low" => "3.0",
+        "medium" => "5.5",
+        "high" => "8.0",
+        "critical" => "9.5",
+        _ => "1.0",
+    }
+}
+
+pub fn visible(findings: &[Finding], min_severity: &str, show_guarded: bool) -> Vec<Finding> {
+    findings
+        .iter()
+        .filter(|f| sev_rank(f.severity) >= sev_rank(min_severity) && (show_guarded || f.suppressed.is_none()))
+        .cloned()
+        .collect()
+}
+
+pub fn as_text(findings: &[Finding], stats: &Stats) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for f in findings {
+        let tag = format!("{}{}", f.severity.to_uppercase(), if f.suppressed.is_some() { " (guarded)" } else { "" });
+        out.push(format!("{tag}  {}  {}", f.rule, f.title));
+        let conf = if f.confidence == "high" { String::new() } else { format!("  [confidence: {}]", f.confidence) };
+        out.push(format!("  {}:{}{conf}", f.file, f.line));
+        for (i, h) in f.path.iter().enumerate() {
+            out.push(format!("    {}. {}:{}  {}", i + 1, h.file, h.line, h.text));
+        }
+        for n in &f.notes {
+            out.push(format!("  note: {n}"));
+        }
+        if let Some(s) = &f.suppressed {
+            out.push(format!("  guarded: {s}"));
+        }
+        out.push(format!("  fix: {}", f.fix));
+        out.push(String::new());
+    }
+    let hidden = if stats.guarded_hidden > 0 {
+        format!("; {} guarded path(s) hidden (--show-guarded)", stats.guarded_hidden)
+    } else {
+        String::new()
+    };
+    out.push(format!(
+        "{} finding(s) in {} file(s), {} AI agent step(s) seen{hidden}",
+        findings.len(),
+        stats.files,
+        stats.agent_steps
+    ));
+    for u in &stats.unresolved {
+        out.push(format!("not followed (not found here, or in another repository): {u}"));
+    }
+    out.join("\n")
+}
+
+pub fn as_json(findings: &[Finding], stats: &Stats) -> String {
+    let v = json!({
+        "version": crate::VERSION,
+        "stats": stats.to_json(),
+        "findings": findings.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
+    });
+    serde_json::to_string_pretty(&v).unwrap()
+}
+
+pub fn as_github(findings: &[Finding]) -> String {
+    let esc = |s: &str| s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
+    findings
+        .iter()
+        .map(|f| {
+            let level = if sev_rank(f.severity) >= sev_rank("high") {
+                "error"
+            } else if f.severity == "medium" {
+                "warning"
+            } else {
+                "notice"
+            };
+            let path = f.path.iter().map(|h| format!("{}:{}", h.file, h.line)).collect::<Vec<_>>().join(" -> ");
+            format!(
+                "::{level} file={},line={},title={}::{}",
+                f.file,
+                f.line,
+                esc(&format!("{} {}", f.rule, f.title)),
+                esc(&format!("{} Path: {path}. Fix: {}", f.message, f.fix))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn as_sarif(findings: &[Finding]) -> String {
+    fn loc(file: &str, line: usize, msg: Option<&str>) -> Value {
+        let mut d = json!({"physicalLocation": {"artifactLocation": {"uri": file}, "region": {"startLine": line.max(1)}}});
+        if let Some(m) = msg {
+            d["message"] = json!({"text": m});
+        }
+        d
+    }
+    let results: Vec<Value> = findings
+        .iter()
+        .map(|f| {
+            let notes: String = f.notes.iter().map(|n| format!(" Note: {n}")).collect();
+            let mut r = json!({
+                "ruleId": f.rule,
+                "level": sarif_level(f.severity),
+                "message": {"text": format!("{} Fix: {}{notes}", f.message, f.fix)},
+                "locations": [loc(&f.file, f.line, None)],
+                "codeFlows": [{"threadFlows": [{"locations": f.path.iter().map(|h| json!({"location": loc(&h.file, h.line, Some(&h.text))})).collect::<Vec<_>>()}]}],
+                "partialFingerprints": {"agentsink/v1": f.fingerprint()},
+                "properties": {"severity": f.severity, "confidence": f.confidence, "security-severity": score(f.severity)},
+            });
+            if let Some(s) = &f.suppressed {
+                r["suppressions"] = json!([{"kind": "external", "justification": s}]);
+            }
+            r
+        })
+        .collect();
+    let rules: Vec<Value> = RULES
+        .iter()
+        .map(|(id, t, d)| {
+            json!({"id": id, "name": id, "shortDescription": {"text": t}, "fullDescription": {"text": d},
+                   "help": {"text": d}, "properties": {"tags": ["security", "ai-agent", "github-actions"]}})
+        })
+        .collect();
+    let v = json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{"tool": {"driver": {"name": "agentsink", "version": crate::VERSION, "rules": rules}}, "results": results}],
+    });
+    serde_json::to_string_pretty(&v).unwrap()
+}

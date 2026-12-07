@@ -1,0 +1,24 @@
+[package]
+name = "agentsink"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Traces attacker-controlled text through AI agents in GitHub Actions workflows to the privileged steps that trust their output."
+license = "MIT"
+repository = "https://github.com/CodeSlash-ai/agentsink"
+readme = "README.md"
+
+[dependencies]
+yaml-rust2 = { version = "=0.8.1", default-features = false }
+fancy-regex = "=0.13.0"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1
+
+[[bin]]
+name = "agentsink"
+path = "src/main.rs"

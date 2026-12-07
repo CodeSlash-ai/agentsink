@@ -1,0 +1,294 @@
+//! GitHub Actions expressions: context references, attacker-controlled sources, `if:` trust gates.
+
+use crate::rx;
+use std::collections::BTreeSet;
+
+/// (byte offset, body) of every `${{ ... }}` in the text.
+pub fn expressions(text: &str) -> Vec<(usize, &str)> {
+    rx!(r"(?s)\$\{\{(.*?)\}\}").find_all(text).iter().map(|m| (m.start, m.get(1).unwrap_or(""))).collect()
+}
+
+/// Context references in an expression body, lower-cased, in dotted form.
+pub fn refs(body: &str) -> Vec<String> {
+    let b = rx!(r#"\[\s*['"]([^'"\]]+)['"]\s*\]"#).replace_all(body, |m| format!(".{}", m.get(1).unwrap_or("")));
+    let b = rx!(r"'(?:[^']|'')*'").replace_all(&b, |_| "''".to_string());
+    rx!(r#"(?<![\w.'"-])[A-Za-z_][\w-]*(?:\.[\w*-]+|\[\s*['"][^'"\]]+['"]\s*\])+"#)
+        .find_all(&b)
+        .iter()
+        .map(|m| m.as_str().to_lowercase())
+        .collect()
+}
+
+const ISSUE: &[&str] = &["issues", "issue_comment"];
+const PR: &[&str] = &["pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment"];
+const COMMENT: &[&str] = &["issue_comment", "pull_request_review_comment", "discussion_comment", "commit_comment"];
+const DISC: &[&str] = &["discussion", "discussion_comment"];
+const PUSH: &[&str] = &["push"];
+const WFRUN: &[&str] = &["workflow_run"];
+const REVIEW: &[&str] = &["pull_request_review"];
+const GOLLUM: &[&str] = &["gollum"];
+
+/// Events an outsider can fire without write access to the repository.
+pub const EXTERNAL_EVENTS: &[&str] = &[
+    "issues", "issue_comment", "pull_request", "pull_request_target", "pull_request_review",
+    "pull_request_review_comment", "discussion_comment", "commit_comment", "discussion", "gollum", "fork", "watch",
+    "workflow_run",
+];
+/// Events where a fork's run gets a read-only token and no secrets.
+pub const FORK_LIMITED: &[&str] = &["pull_request", "pull_request_review", "pull_request_review_comment"];
+/// Events whose text is written by someone other than the issue or pull request author.
+const COMMENTER_EVENTS: &[&str] =
+    &["issue_comment", "pull_request_review", "pull_request_review_comment", "discussion_comment", "commit_comment"];
+
+pub fn is_external(event: &str) -> bool {
+    EXTERNAL_EVENTS.contains(&event)
+}
+
+fn set(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+/// Events on which `r` is attacker-controlled, or None when it is not a source.
+pub fn source_events(r: &str) -> Option<BTreeSet<String>> {
+    if r == "github.event" || r == "github" {
+        return Some(set(EXTERNAL_EVENTS));
+    }
+    let table: [(&crate::rx::Rx, &[&str]); 18] = [
+        (rx!(r"^github\.event\.issue\.(title|body)$"), ISSUE),
+        (rx!(r"^github\.event\.issue$"), ISSUE),
+        (rx!(r"^github\.event\.pull_request\.(title|body)$"), PR),
+        (rx!(r"^github\.event\.pull_request\.head\.(ref|label)$"), PR),
+        (rx!(r"^github\.event\.pull_request$"), PR),
+        (rx!(r"^github\.head_ref$"), PR),
+        (rx!(r"^github\.event\.comment\.body$"), COMMENT),
+        (rx!(r"^github\.event\.comment$"), COMMENT),
+        (rx!(r"^github\.event\.review\.body$"), REVIEW),
+        (rx!(r"^github\.event\.review$"), REVIEW),
+        (rx!(r"^github\.event\.discussion\.(title|body)$"), DISC),
+        (rx!(r"^github\.event\.discussion$"), DISC),
+        (rx!(r"^github\.event\.pages\.\*\.page_name$"), GOLLUM),
+        (rx!(r"^github\.event\.head_commit\.(message|author\.(name|email))$"), PUSH),
+        (rx!(r"^github\.event\.commits\.\*\.(message|author\.(name|email))$"), PUSH),
+        (rx!(r"^github\.event\.workflow_run\.(head_branch|display_title)$"), WFRUN),
+        (rx!(r"^github\.event\.workflow_run\.head_commit\.message$"), WFRUN),
+        (rx!(r"^github\.event\.workflow_run\.pull_requests\.\*\.head\.ref$"), WFRUN),
+    ];
+    table.iter().find(|(p, _)| p.is_match(r)).map(|(_, ev)| set(ev))
+}
+
+// ---------------------------------------------------------------- trust gates
+
+fn split_top(expr: &str, op: &str) -> Vec<String> {
+    let bytes = expr.as_bytes();
+    let (mut parts, mut depth, mut start, mut i, mut quote) = (Vec::new(), 0i32, 0usize, 0usize, false);
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if ch == b'\'' {
+            quote = !quote;
+        } else if !quote {
+            if ch == b'(' {
+                depth += 1;
+            } else if ch == b')' {
+                depth -= 1;
+            } else if depth == 0 && expr[i..].starts_with(op) {
+                parts.push(expr[start..i].trim().to_string());
+                start = i + op.len();
+                i += op.len();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    parts.push(expr[start..].trim().to_string());
+    parts
+}
+
+fn strip_parens(expr: &str) -> &str {
+    let mut e = expr.trim();
+    'outer: while e.starts_with('(') && e.ends_with(')') {
+        let mut depth = 0i32;
+        for (i, ch) in e.char_indices() {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+            }
+            if depth == 0 && i < e.len() - 1 {
+                break 'outer;
+            }
+        }
+        e = e[1..e.len() - 1].trim();
+    }
+    e
+}
+
+fn atom_trusted(atom: &str, commenters: bool) -> bool {
+    let low = atom.to_lowercase();
+    if commenters
+        && rx!(r"github\.event\.(issue|pull_request)\.(author_association|user\.login)|head\.repo\.").is_match(&low)
+        && !rx!(r"github\.event\.(comment|review)\.(author_association|user\.login)|github\.(triggering_)?actor|sender\.login")
+            .is_match(&low)
+    {
+        return false; // vouches for the issue / PR author, but a commenter wrote the text
+    }
+    if low.starts_with('!') {
+        return rx!(r"^!\s*github\.event\.pull_request\.head\.repo\.fork$").is_match(&low);
+    }
+    if low.contains("author_association") {
+        let values: Vec<String> =
+            rx!(r#"['"]([A-Z_]+)['"]"#).find_all(atom).iter().map(|m| m.get(1).unwrap_or("").to_string()).collect();
+        return !values.is_empty()
+            && values.iter().all(|v| ["OWNER", "MEMBER", "COLLABORATOR"].contains(&v.as_str()))
+            && !atom.contains("!=");
+    }
+    if let Some(m) = rx!(r"github\.(?:triggering_)?actor\s*==\s*'([^']+)'|'([^']+)'\s*==\s*github\.(?:triggering_)?actor").find(atom)
+    {
+        return !m.get(1).or(m.get(2)).unwrap_or("").ends_with("[bot]");
+    }
+    if rx!(r"github\.event\.(sender|comment\.user|issue\.user|pull_request\.user)\.login\s*==\s*'[^']+'").is_match(&low) {
+        return !low.contains("[bot]");
+    }
+    if rx!(r"github\.(triggering_)?actor\s*==\s*github\.repository_owner|github\.repository_owner\s*==\s*github\.(triggering_)?actor")
+        .is_match(&low)
+    {
+        return true;
+    }
+    if rx!(r"head\.repo\.full_name\s*==\s*github\.repository|github\.repository\s*==\s*github\.event\.pull_request\.head\.repo\.full_name")
+        .is_match(&low)
+    {
+        return true;
+    }
+    rx!(r"head\.repo\.fork\s*==\s*false").is_match(&low)
+}
+
+fn trusted(expr: &str, commenters: bool) -> bool {
+    let e = strip_parens(expr);
+    let ors = split_top(e, "||");
+    if ors.len() > 1 {
+        return ors.iter().all(|o| trusted(o, commenters));
+    }
+    let ands = split_top(e, "&&");
+    if ands.len() > 1 {
+        return ands.iter().any(|a| trusted(a, commenters));
+    }
+    atom_trusted(e, commenters)
+}
+
+fn body(cond: &str) -> String {
+    let b = cond.trim();
+    match rx!(r"(?s)^\$\{\{(.*?)\}\}$").find(b) {
+        Some(m) => m.get(1).unwrap_or("").trim().to_string(),
+        None => b.to_string(),
+    }
+}
+
+/// Events on which this `if:` lets only trusted users through (or never runs at all).
+///
+/// A branch of the form `github.event_name == 'issues' && ...` is only held against that event,
+/// so one condition can guard comments while leaving newly opened issues open.
+pub fn gated_events(cond: &str, triggers: &BTreeSet<String>) -> BTreeSet<String> {
+    let b = body(cond);
+    if b.is_empty() {
+        return BTreeSet::new();
+    }
+    if b.to_lowercase() == "false" {
+        return triggers.clone();
+    }
+    let branches = split_top(strip_parens(&b), "||");
+    let mut gated = BTreeSet::new();
+    for event in triggers {
+        let commenters = COMMENTER_EVENTS.contains(&event.as_str());
+        let ok = branches.iter().all(|br| {
+            let named: Vec<String> = rx!(r"github\.event_name\s*==\s*'([\w-]+)'")
+                .find_all(br)
+                .iter()
+                .map(|m| m.get(1).unwrap_or("").to_string())
+                .collect();
+            let relevant = named.is_empty() || named.contains(event);
+            !relevant || trusted(br, commenters)
+        });
+        if ok {
+            gated.insert(event.clone());
+        }
+    }
+    gated
+}
+
+/// Reason text when an `if:` only lets trusted users through on every external event, else None.
+pub fn trust_gate(cond: &str, triggers: &BTreeSet<String>) -> Option<String> {
+    let b = body(cond);
+    if b.is_empty() {
+        return None;
+    }
+    if b.to_lowercase() == "false" {
+        return Some("`if: false` means this never runs".to_string());
+    }
+    let external: BTreeSet<String> = triggers.iter().filter(|t| is_external(t)).cloned().collect();
+    let ok = if external.is_empty() { trusted(&b, false) } else { external.is_subset(&gated_events(cond, &external)) };
+    if !ok {
+        return None;
+    }
+    let flat = b.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = flat.chars().take(80).collect();
+    Some(format!("`if:` only lets trusted users through ({short})"))
+}
+
+/// An `if:` that leans on a home-made authorisation result the scanner cannot evaluate.
+pub fn soft_gate(cond: &str) -> Option<String> {
+    rx!(r"(?i)(?:needs|steps)\.[\w-]+\.outputs\.[\w-]*(?:authoriz|allowed|permitted|trusted|is_maintainer|is_member|has_permission|has_write|has_access|approved)[\w-]*")
+        .find(cond)
+        .map(|m| m.as_str().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tr(items: &[&str]) -> BTreeSet<String> {
+        set(items)
+    }
+
+    #[test]
+    fn trust_gate_table() {
+        let cases: &[(&str, bool)] = &[
+            ("github.event.comment.author_association == 'OWNER'", true),
+            ("${{ github.event.comment.author_association == 'MEMBER' && contains(github.event.comment.body, '/go') }}", true),
+            ("contains(fromJSON('[\"OWNER\",\"MEMBER\"]'), github.event.issue.author_association)", true),
+            ("github.event.comment.author_association == 'OWNER' || contains(github.event.comment.body, '/ai')", false),
+            ("(github.event.comment.author_association == 'OWNER' || github.actor == 'alice') && github.event.issue.pull_request", true),
+            ("github.event.comment.author_association != 'NONE'", false),
+            ("contains(fromJSON('[\"OWNER\",\"CONTRIBUTOR\"]'), github.event.comment.author_association)", false),
+            ("github.actor == 'dependabot[bot]'", false),
+            ("github.actor == github.repository_owner", true),
+            ("github.event.pull_request.head.repo.full_name == github.repository", true),
+            ("contains(github.event.comment.body, '@bot')", false),
+            ("", false),
+        ];
+        for (cond, gated) in cases {
+            assert_eq!(trust_gate(cond, &BTreeSet::new()).is_some(), *gated, "{cond}");
+        }
+    }
+
+    #[test]
+    fn refs_ignore_string_literals_and_normalise_brackets() {
+        assert_eq!(
+            refs("contains(github.event['issue'].body, 'steps.x.outputs.y') && steps.A.outputs.B"),
+            vec!["github.event.issue.body", "steps.a.outputs.b"]
+        );
+    }
+
+    #[test]
+    fn guard_on_issue_author_does_not_vouch_for_commenters() {
+        let cond = "github.event.issue.author_association == 'OWNER'";
+        assert!(trust_gate(cond, &tr(&["issues"])).is_some());
+        assert!(trust_gate(cond, &tr(&["issue_comment"])).is_none());
+        assert!(trust_gate("github.event.comment.author_association == 'OWNER'", &tr(&["issue_comment"])).is_some());
+    }
+
+    #[test]
+    fn disabled_job_and_custom_gate() {
+        assert!(trust_gate("false", &BTreeSet::new()).is_some());
+        assert!(soft_gate("needs.authorize.outputs.IS_AUTHORIZED == 'true'").is_some());
+        assert!(soft_gate("needs.build.outputs.version != ''").is_none());
+    }
+}

@@ -1,0 +1,1084 @@
+//! Taint propagation over GitHub Actions workflows.
+//!
+//! Sources are fields of the triggering event an outsider writes (issue body, PR title, ...).
+//! Taint moves through `env:`, step outputs, job outputs, reusable-workflow inputs and outputs,
+//! composite-action inputs and outputs, shell variables, files and called scripts. When it enters
+//! an AI agent it comes out the other side as "agent output steered by the attacker", and that is
+//! what the sinks look for.
+
+use crate::model::{merge, merge2, sev_rank, sev_shift, Finding, Hop, Taint};
+use crate::omap::OMap;
+use crate::shell::{self, TMap};
+use crate::yaml::{load, YMap, Y};
+use crate::{expr, rx, scripts, specs};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+const MAX_DEPTH: usize = 5;
+
+const FIX_AGENT: &str = "Keep outsiders away from this agent: gate the job on `author_association` being OWNER, MEMBER or COLLABORATOR, or remove the agent's tools, secrets and write permissions and treat what it returns as untrusted.";
+const FIX_CODE: &str = "Never execute model output. Pass it through `env:` and use it as a quoted \"$VAR\" argument, and check it against a fixed allow-list first.";
+const FIX_WRITE: &str = "Check the model's output against a fixed allow-list (for example the repository's known labels) before passing it on, and give the job only the one permission that operation needs.";
+
+/// Third-party actions whose inputs change the repository.
+const SINK_ACTIONS: &[(&str, &str)] = &[
+    ("peter-evans/create-or-update-comment", "comment"),
+    ("marocchino/sticky-pull-request-comment", "comment"),
+    ("thollander/actions-comment-pull-request", "comment"),
+    ("actions-ecosystem/action-create-comment", "comment"),
+    ("peter-evans/create-pull-request", "github-write"),
+    ("peter-evans/create-issue-from-file", "github-write"),
+    ("actions-ecosystem/action-add-labels", "github-write"),
+    ("softprops/action-gh-release", "github-write"),
+    ("stefanzweifel/git-auto-commit-action", "git-write"),
+    ("ad-m/github-push-action", "git-write"),
+    ("ncipollo/release-action", "github-write"),
+];
+
+pub struct JobCtx {
+    pub writes: Vec<String>,
+    pub implicit_perms: bool,
+    pub secrets: BTreeSet<String>,
+}
+
+impl JobCtx {
+    /// Secrets beyond the key the agent needs to reach its model.
+    fn other_secrets(&self) -> bool {
+        let model = rx!(r"(?i)ANTHROPIC|CLAUDE|OPENAI|CODEX|GEMINI|GOOGLE_API|VERTEX|MISTRAL|OPENROUTER|LLM|MODEL");
+        self.secrets.iter().any(|s| !model.is_match(s))
+    }
+    pub fn privileged(&self) -> bool {
+        !self.writes.is_empty() || self.implicit_perms || self.other_secrets()
+    }
+    pub fn describe(&self) -> String {
+        let mut bits = Vec::new();
+        if !self.writes.is_empty() {
+            let mut w = self.writes.clone();
+            w.sort();
+            bits.push(format!("token with write access to {}", w.join(", ")));
+        } else if self.implicit_perms {
+            bits.push("no `permissions:` block, so the token has the repository's default (often write) access".to_string());
+        }
+        if !self.secrets.is_empty() {
+            bits.push(format!("secrets {}", self.secrets.iter().cloned().collect::<Vec<_>>().join(", ")));
+        }
+        bits.join("; ")
+    }
+    fn notes(&self) -> Vec<String> {
+        let d = self.describe();
+        if d.is_empty() {
+            Vec::new()
+        } else {
+            vec![format!("The job runs with: {d}.")]
+        }
+    }
+}
+
+/// Trigger name -> its `types:` list when it has one.
+pub type Triggers = OMap<Option<Vec<String>>>;
+
+/// What stays fixed while one list of steps runs.
+#[derive(Clone)]
+pub struct Ctx {
+    pub file: String,
+    pub triggers: Triggers,
+    pub unknown_caller: bool,
+    pub inputs: TMap,
+    pub needs: OMap<TMap>,
+    pub guard: Option<String>,
+    /// Custom authorisation check on the job that cannot be evaluated.
+    pub soft: Option<String>,
+    /// Events on which the job's `if:` keeps outsiders out.
+    pub gated: BTreeSet<String>,
+    /// Folder of the composite action being read, for `$GITHUB_ACTION_PATH`.
+    pub action_dir: Option<PathBuf>,
+}
+
+/// What changes as steps run.
+#[derive(Default)]
+pub struct Level {
+    pub env: TMap,
+    pub steps: OMap<TMap>,
+}
+
+struct Call {
+    inputs: TMap,
+    triggers: Triggers,
+    guard: Option<String>,
+    secrets: BTreeSet<String>,
+    gated: BTreeSet<String>,
+}
+
+struct WfState {
+    needs: OMap<TMap>,
+    job_gates: HashMap<String, BTreeSet<String>>,
+}
+
+pub struct Analyzer {
+    pub root: PathBuf,
+    /// owner/repo -> local checkout, so `uses: owner/repo/path@ref` can be followed offline.
+    pub repos: Vec<(String, PathBuf)>,
+    findings: RefCell<Vec<Finding>>,
+    pub unresolved: RefCell<BTreeSet<String>>,
+    pub files_scanned: RefCell<Vec<String>>,
+    pub agent_steps: Cell<usize>,
+    pub index: scripts::Index,
+    pub follow_scripts: bool,
+}
+
+fn canon(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| normalize(p))
+}
+
+/// Lexical clean-up of a path that may not exist.
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn origin_name(root: &Path) -> Option<String> {
+    let cfg = std::fs::read(root.join(".git").join("config")).ok()?;
+    let cfg = String::from_utf8_lossy(&cfg).to_string();
+    rx!(r#"(?ms)\[remote "origin"\][^\[]*?url\s*=\s*\S*?[:/]([\w.-]+/[\w.-]+?)(?:\.git)?\s*$"#)
+        .find(&cfg)
+        .and_then(|m| m.get(1).map(|s| s.to_string()))
+}
+
+fn guarded(ts: Vec<Taint>, guard: &Option<String>) -> Vec<Taint> {
+    match guard {
+        None => ts,
+        Some(g) => ts
+            .into_iter()
+            .map(|mut t| {
+                if t.guard.is_none() {
+                    t.guard = Some(g.clone());
+                }
+                t
+            })
+            .collect(),
+    }
+}
+
+fn triggers_of(wf: &Y) -> Triggers {
+    let mut out: Triggers = OMap::new();
+    match wf.get("on") {
+        Y::Str(s) => out.insert(s.s.clone(), None),
+        Y::Bool(b) => out.insert(if *b { "true" } else { "false" }, None),
+        Y::Seq(items, _) => items.iter().for_each(|e| out.insert(e.text().to_string(), None)),
+        Y::Map(m) => {
+            for (k, v) in m.iter() {
+                let types = v.get("types").as_seq().filter(|l| !l.is_empty()).map(|l| l.iter().map(|x| x.text().to_string()).collect());
+                out.insert(k.clone(), types);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn trigger_set(t: &Triggers) -> BTreeSet<String> {
+    t.iter().map(|(k, _)| k.clone()).collect()
+}
+
+fn needs_of(job: &Y) -> Vec<String> {
+    match job.get("needs") {
+        Y::Str(s) => vec![s.s.clone()],
+        Y::Seq(items, _) => items.iter().map(|x| x.text().to_string()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn perms(job: &Y, wf: &Y) -> (Vec<String>, bool) {
+    let p = match job.as_map().and_then(|m| m.get("permissions")) {
+        Some(p) => p,
+        None => match wf.as_map().and_then(|m| m.get("permissions")) {
+            Some(p) => p,
+            None => return (Vec::new(), true),
+        },
+    };
+    match p {
+        Y::Str(s) if s.s == "write-all" => (vec!["everything".to_string()], false),
+        Y::Map(m) => (m.iter().filter(|(_, v)| v.text() == "write").map(|(k, _)| k.clone()).collect(), false),
+        _ => (Vec::new(), false),
+    }
+}
+
+/// Does a prompt name this file (by its base name, as a whole word)?
+fn prompt_mentions(prompt: &str, fname: &str) -> bool {
+    let base = fname.rsplit('/').next().unwrap_or("");
+    if base.chars().count() < 4 || base.contains('$') || !base.contains('.') {
+        return false;
+    }
+    let ok = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    let mut from = 0;
+    while let Some(i) = prompt[from..].find(base) {
+        let (a, b) = (from + i, from + i + base.len());
+        let before = prompt[..a].chars().next_back().map(ok).unwrap_or(false);
+        let after = prompt[b..].chars().next().map(ok).unwrap_or(false);
+        if !before && !after {
+            return true;
+        }
+        from = a + base.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    false
+}
+
+impl Analyzer {
+    pub fn new(root: &Path, repos: &[(String, PathBuf)], name: Option<&str>) -> Analyzer {
+        let root = canon(root);
+        let mut map: Vec<(String, PathBuf)> = repos.iter().map(|(k, v)| (k.to_lowercase(), canon(v))).collect();
+        if let Some(n) = name.map(|s| s.to_string()).or_else(|| origin_name(&root)) {
+            if !map.iter().any(|(k, _)| *k == n.to_lowercase()) {
+                map.push((n.to_lowercase(), root.clone()));
+            }
+        }
+        let mut roots = vec![root.clone()];
+        for (_, p) in &map {
+            if !roots.contains(p) {
+                roots.push(p.clone());
+            }
+        }
+        Analyzer {
+            root,
+            repos: map,
+            findings: RefCell::new(Vec::new()),
+            unresolved: RefCell::new(BTreeSet::new()),
+            files_scanned: RefCell::new(Vec::new()),
+            agent_steps: Cell::new(0),
+            index: scripts::Index::new(roots),
+            follow_scripts: true,
+        }
+    }
+
+    // ------------------------------------------------------------------ entry
+
+    pub fn workflow_files(&self) -> Vec<PathBuf> {
+        let dir = self.root.join(".github").join("workflows");
+        let mut out: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("yml") | Some("yaml")))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    pub fn run(&self, files: Option<Vec<PathBuf>>) -> Vec<Finding> {
+        let files = files.filter(|f| !f.is_empty()).unwrap_or_else(|| self.workflow_files());
+        let mut called: Vec<PathBuf> = Vec::new();
+        let mut loaded: Vec<(PathBuf, Y)> = Vec::new();
+        for f in files {
+            let Some(wf) = load(&f) else { continue };
+            let Some(jobs) = wf.get("jobs").as_map() else { continue };
+            for (_, job) in jobs.iter() {
+                if let Some(target) = self.local(job.get("uses").text()) {
+                    called.push(target);
+                }
+            }
+            loaded.push((f, wf));
+        }
+        for (f, wf) in &loaded {
+            let triggers = triggers_of(wf);
+            let only_called = !triggers.is_empty() && triggers.iter().all(|(k, _)| k == "workflow_call");
+            if only_called && called.contains(&canon(f)) {
+                continue; // analysed through its callers, with their triggers and inputs
+            }
+            self.workflow(f, wf, None, 0);
+        }
+        let mut out = self.findings.borrow().clone();
+        out.sort_by(|a, b| {
+            sev_rank(b.severity).cmp(&sev_rank(a.severity)).then(a.file.cmp(&b.file)).then(a.line.cmp(&b.line))
+        });
+        out
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    pub fn rel(&self, path: &Path) -> String {
+        let path = canon(path);
+        if let Ok(r) = path.strip_prefix(&self.root) {
+            return r.to_string_lossy().to_string();
+        }
+        for (name, base) in &self.repos {
+            if let Ok(r) = path.strip_prefix(base) {
+                return format!("{}:{}", name, r.to_string_lossy());
+            }
+        }
+        path.to_string_lossy().to_string()
+    }
+
+    fn mark_scanned(&self, file: &str) {
+        let mut fs = self.files_scanned.borrow_mut();
+        if !fs.iter().any(|f| f == file) {
+            fs.push(file.to_string());
+        }
+    }
+
+    /// Local path of a `uses:` target: `./path`, or `owner/repo/path@ref` when that repo is known.
+    fn local(&self, uses: &str) -> Option<PathBuf> {
+        if uses.starts_with("./") {
+            return Some(canon(&self.root.join(uses.split('@').next().unwrap_or(""))));
+        }
+        let m = rx!(r"^([\w.-]+/[\w.-]+)/(.+?)(?:@.*)?$").find(uses)?;
+        let repo = m.get(1)?.to_lowercase();
+        let base = self.repos.iter().find(|(k, _)| *k == repo).map(|(_, p)| p)?;
+        Some(canon(&base.join(m.get(2)?)))
+    }
+
+    fn ref_taints(&self, r: &str, cx: &Ctx, lv: &Level, ln: usize) -> Vec<Taint> {
+        let parts: Vec<&str> = r.split('.').collect();
+        let head = parts[0];
+        let from_outs = |outs: Option<&TMap>, whole_ok: bool| -> Vec<Taint> {
+            let Some(outs) = outs else { return Vec::new() };
+            let empty: Vec<Taint> = Vec::new();
+            if parts.len() >= 4 && parts[2] == "outputs" {
+                return merge2(outs.get(parts[3]).unwrap_or(&empty), outs.get("*").unwrap_or(&empty));
+            }
+            if whole_ok {
+                return merge(outs.values().map(|v| &v[..]));
+            }
+            Vec::new()
+        };
+        if head == "env" && parts.len() >= 2 {
+            return lv.env.iter().find(|(k, _)| k.to_lowercase() == parts[1]).map(|(_, v)| v.clone()).unwrap_or_default();
+        }
+        if head == "steps" && parts.len() >= 2 {
+            let whole = (parts.len() == 3 && parts[2] == "outputs") || parts.len() == 2;
+            return from_outs(lv.steps.get(parts[1]), whole);
+        }
+        if (head == "needs" || head == "jobs") && parts.len() >= 2 {
+            let whole = parts.len() <= 3 && (parts.len() == 2 || parts[2] == "outputs");
+            return from_outs(cx.needs.get(parts[1]), whole);
+        }
+        if head == "inputs" && parts.len() >= 2 {
+            return cx.inputs.get(parts[1]).cloned().unwrap_or_default();
+        }
+        if r.starts_with("github.event.inputs.") && parts.len() >= 4 {
+            return cx.inputs.get(parts[3]).cloned().unwrap_or_default();
+        }
+        let Some(events) = expr::source_events(r) else { return Vec::new() };
+        let live: BTreeSet<String> =
+            if cx.unknown_caller { events } else { events.into_iter().filter(|e| cx.triggers.contains(e)).collect() };
+        if live.is_empty() {
+            return Vec::new();
+        }
+        let hops = vec![Hop { text: format!("an outsider writes `{r}`"), file: cx.file.clone(), line: ln }];
+        let open: BTreeSet<String> = live.difference(&cx.gated).cloned().collect();
+        if !open.is_empty() {
+            return vec![Taint { source: r.to_string(), events: open, hops, via_agent: false, guard: cx.guard.clone() }];
+        }
+        let why = cx.guard.clone().unwrap_or_else(|| {
+            format!("the job's `if:` keeps outsiders out on {}", live.iter().cloned().collect::<Vec<_>>().join(", "))
+        });
+        vec![Taint { source: r.to_string(), events: live, hops, via_agent: false, guard: Some(why) }]
+    }
+
+    /// Taints of every expression inside a YAML scalar, with correct line numbers.
+    fn value_taints(&self, value: &Y, cx: &Ctx, lv: &Level, guard: &Option<String>) -> Vec<Taint> {
+        let s = value.text();
+        if s.is_empty() {
+            return Vec::new();
+        }
+        let mut groups: Vec<Vec<Taint>> = Vec::new();
+        for (off, body) in expr::expressions(s) {
+            let ln = value.as_ystr().map(|y| y.line_of(s[..off].matches('\n').count())).unwrap_or(0);
+            for r in expr::refs(body) {
+                groups.push(self.ref_taints(&r, cx, lv, ln));
+            }
+        }
+        guarded(merge(groups.iter().map(|g| &g[..])), guard)
+    }
+
+    fn line_taints(&self, s: &str, ln: usize, cx: &Ctx, lv: &Level, guard: &Option<String>) -> Vec<Taint> {
+        let mut groups: Vec<Vec<Taint>> = Vec::new();
+        for (_, body) in expr::expressions(s) {
+            for r in expr::refs(body) {
+                groups.push(self.ref_taints(&r, cx, lv, ln));
+            }
+        }
+        guarded(merge(groups.iter().map(|g| &g[..])), guard)
+    }
+
+    // --------------------------------------------------------------- findings
+
+    fn grade(&self, base: &'static str, t: &Taint, cx: &Ctx, notes: &mut Vec<String>) -> &'static str {
+        let mut sev = base;
+        if !t.events.is_empty() && t.events.iter().all(|e| expr::FORK_LIMITED.contains(&e.as_str())) {
+            sev = sev_shift(sev, -1);
+            notes.push("Only reachable through pull_request-type events, where runs from forks get a read-only token and no secrets; it takes someone who can push a branch, or a repository that passes secrets to fork runs.".to_string());
+        }
+        let label_only = !t.events.is_empty()
+            && t.events.iter().all(|e| match cx.triggers.get(e) {
+                Some(Some(types)) => types.iter().all(|x| x == "labeled" || x == "unlabeled"),
+                _ => false,
+            });
+        if label_only {
+            sev = sev_shift(sev, -1);
+            notes.push("Runs only after someone with triage rights adds a label; the text it then reads is still the outsider's.".to_string());
+        }
+        sev
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn report(
+        &self,
+        rule: &'static str,
+        base: &'static str,
+        title: &str,
+        message: String,
+        taints: &[Taint],
+        cx: &Ctx,
+        file: &str,
+        ln: usize,
+        fix: &str,
+        notes: Vec<String>,
+        confidence: &'static str,
+    ) {
+        if taints.is_empty() {
+            return;
+        }
+        let open: Vec<&Taint> = taints.iter().filter(|t| t.guard.is_none()).collect();
+        let cands: Vec<&Taint> = if open.is_empty() { taints.iter().collect() } else { open.clone() };
+        // grade every way in and report the worst one (the first of equals)
+        let mut best: Option<(&'static str, &Taint, Vec<String>)> = None;
+        for cand in cands {
+            let mut cn = Vec::new();
+            let sev = self.grade(base, cand, cx, &mut cn);
+            if best.as_ref().map(|b| sev_rank(sev) > sev_rank(b.0)).unwrap_or(true) {
+                best = Some((sev, cand, cn));
+            }
+        }
+        let (mut sev, t, grade_notes) = best.unwrap();
+        let mut notes = notes;
+        notes.extend(grade_notes);
+        let others: BTreeSet<&str> = taints.iter().filter(|o| o.source != t.source).map(|o| o.source.as_str()).collect();
+        if !others.is_empty() {
+            notes.push(format!(
+                "Also reachable from: {}",
+                others.iter().map(|o| format!("`{o}`")).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        let mut confidence = confidence;
+        if let Some(soft) = &cx.soft {
+            sev = sev_shift(sev, -1);
+            confidence = "medium";
+            notes.push(format!("The job only runs when `{soft}` allows it. That looks like a home-made authorisation check; the scanner cannot tell who it lets through, so read it before trusting this result."));
+        }
+        if cx.unknown_caller {
+            sev = sev_shift(sev, -1);
+            confidence = "low";
+            notes.push("This workflow is only started by `workflow_call` and no caller is in this repository, so whether an outsider can reach it depends on the caller.".to_string());
+        }
+        let mut path = t.hops.clone();
+        path.push(Hop { text: message.clone(), file: file.to_string(), line: ln });
+        let f = Finding {
+            rule,
+            severity: sev,
+            title: title.to_string(),
+            file: file.to_string(),
+            line: ln,
+            message,
+            path,
+            fix: fix.to_string(),
+            source: t.source.clone(),
+            notes,
+            suppressed: if open.is_empty() { t.guard.clone() } else { None },
+            confidence,
+        };
+        let fp = f.fingerprint();
+        let mut all = self.findings.borrow_mut();
+        match all.iter_mut().find(|c| c.fingerprint() == fp) {
+            None => all.push(f),
+            Some(cur) => {
+                let better = (cur.suppressed.is_some() && f.suppressed.is_none())
+                    || (cur.suppressed.is_some() == f.suppressed.is_some() && sev_rank(f.severity) > sev_rank(cur.severity));
+                if better {
+                    *cur = f;
+                }
+            }
+        }
+    }
+
+    fn report_sink(&self, kind: &str, detail: &str, taints: &[Taint], cx: &Ctx, jc: &JobCtx, file: &str, ln: usize) {
+        let taints: Vec<Taint> = taints.iter().filter(|t| t.via_agent).cloned().collect();
+        if taints.is_empty() {
+            return;
+        }
+        let msg = format!("Text an AI agent produced from attacker-controlled input is {detail}.");
+        if matches!(kind, "shell-injection" | "shell-exec" | "env-injection" | "js-injection") {
+            let base = if jc.privileged() { "critical" } else { "high" };
+            self.report("AWI002", base, "AI agent output is executed as code", msg, &taints, cx, file, ln, FIX_CODE, jc.notes(), "high");
+        } else {
+            let base = match kind {
+                "comment" => "low",
+                "network" => "medium",
+                _ if jc.privileged() => "medium",
+                _ => "low",
+            };
+            self.report("AWI003", base, "AI agent output steers a privileged operation", msg, &taints, cx, file, ln, FIX_WRITE, jc.notes(), "high");
+        }
+    }
+
+    // ---------------------------------------------------------------- workflow
+
+    fn workflow(&self, path: &Path, wf: &Y, call: Option<Call>, depth: usize) -> TMap {
+        let file = self.rel(path);
+        self.mark_scanned(&file);
+        let own = triggers_of(wf);
+        let is_call = call.is_some();
+        let (triggers, guard, gated, inputs, call_secrets) = match call {
+            Some(c) => (c.triggers, c.guard, c.gated, c.inputs, Some(c.secrets)),
+            None => (own, None, BTreeSet::new(), OMap::new(), None),
+        };
+        let unknown = !is_call && !triggers.is_empty() && triggers.iter().all(|(k, _)| k == "workflow_call");
+        let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new() };
+        let base = Ctx {
+            file,
+            triggers,
+            unknown_caller: unknown,
+            inputs,
+            needs: OMap::new(),
+            guard,
+            soft: None,
+            gated,
+            action_dir: None,
+        };
+        let mut wf_level = Level::default();
+        self.env_into(wf.get("env"), &base, &Level::default(), &mut wf_level.env, &None);
+
+        let jobs: Vec<(&String, &Y)> =
+            wf.get("jobs").as_map().map(|m| m.iter().filter(|(_, v)| v.as_map().is_some()).collect()).unwrap_or_default();
+        let mut done: Vec<&str> = Vec::new();
+        while done.len() < jobs.len() {
+            let mut ready: Vec<usize> = (0..jobs.len())
+                .filter(|&i| {
+                    !done.contains(&jobs[i].0.as_str())
+                        && needs_of(jobs[i].1).iter().all(|n| done.contains(&n.as_str()) || !jobs.iter().any(|(k, _)| *k == n))
+                })
+                .collect();
+            if ready.is_empty() {
+                ready = (0..jobs.len()).filter(|&i| !done.contains(&jobs[i].0.as_str())).take(1).collect();
+            }
+            for i in ready {
+                self.job(jobs[i].0, jobs[i].1, wf, &base, &wf_level.env, &mut st, call_secrets.as_ref(), depth);
+                done.push(jobs[i].0.as_str());
+            }
+        }
+
+        let mut outputs: TMap = OMap::new();
+        let mut cx = base.clone();
+        cx.needs = st.needs.clone();
+        if let Some(outs) = wf.get("on").get("workflow_call").get("outputs").as_map() {
+            for (name, o) in outs.iter() {
+                let v = if o.as_map().is_some() { o.get("value") } else { o };
+                let ts = self.value_taints(v, &cx, &wf_level, &None);
+                if !ts.is_empty() {
+                    outputs.insert(name.to_lowercase(), ts);
+                }
+            }
+        }
+        outputs
+    }
+
+    fn env_into(&self, env: &Y, cx: &Ctx, lv: &Level, into: &mut TMap, guard: &Option<String>) {
+        let Some(m) = env.as_map() else { return };
+        for (k, v) in m.iter() {
+            let ts = self.value_taints(v, cx, lv, guard);
+            if ts.is_empty() {
+                into.remove(k);
+            } else {
+                let ln = v.line();
+                into.insert(k.clone(), ts.iter().map(|t| t.then(format!("stored in environment variable {k}"), &cx.file, ln)).collect());
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn job(&self, jid: &str, job: &Y, wf: &Y, base: &Ctx, wf_env: &TMap, st: &mut WfState, call_secrets: Option<&BTreeSet<String>>, depth: usize) {
+        let (writes, implicit_perms) = perms(job, wf);
+        let mut strings = Vec::new();
+        job.strings(&mut strings);
+        let mut secrets: BTreeSet<String> = BTreeSet::new();
+        for s in strings {
+            for m in rx!(r"secrets\.([A-Za-z_]\w*)").find_all(s) {
+                secrets.insert(m.get(1).unwrap_or("").to_string());
+            }
+        }
+        secrets.remove("GITHUB_TOKEN");
+        if let Some(cs) = call_secrets {
+            secrets.extend(cs.iter().cloned());
+        }
+        let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone() };
+        let cond = job.get("if").text();
+        let tset = trigger_set(&base.triggers);
+        let mut gated = base.gated.clone();
+        gated.extend(expr::gated_events(cond, &tset));
+        if !rx!(r"always\(\)|cancelled\(\)|failure\(\)").is_match(cond) {
+            for n in needs_of(job) {
+                // a skipped job skips the jobs that need it
+                if let Some(g) = st.job_gates.get(&n.to_lowercase()) {
+                    gated.extend(g.iter().cloned());
+                }
+            }
+        }
+        st.job_gates.insert(jid.to_lowercase(), gated.clone());
+        let external: BTreeSet<String> = tset.iter().filter(|t| expr::is_external(t)).cloned().collect();
+        let mut guard = base.guard.clone();
+        if guard.is_none() && !external.is_empty() && external.is_subset(&gated) {
+            guard = Some(
+                expr::trust_gate(cond, &tset).unwrap_or_else(|| "a job this one needs only runs for trusted users".to_string()),
+            );
+        }
+        let mut cx = base.clone();
+        cx.guard = guard.clone();
+        cx.needs = st.needs.clone();
+        cx.gated = gated;
+        cx.soft = base.soft.clone().or_else(|| expr::soft_gate(cond));
+        let mut lv = Level { env: wf_env.clone(), steps: OMap::new() };
+        let before = Level { env: wf_env.clone(), steps: OMap::new() };
+        self.env_into(job.get("env"), &cx, &before, &mut lv.env, &guard);
+
+        let uses = job.get("uses").text();
+        if !uses.is_empty() {
+            let target = self.local(uses);
+            let callee = target.as_ref().filter(|t| t.is_file()).and_then(|t| load(t));
+            let ok = callee.as_ref().map(|c| c.get("jobs").as_map().is_some()).unwrap_or(false);
+            if !ok || depth >= MAX_DEPTH {
+                self.unresolved.borrow_mut().insert(uses.to_string());
+                return;
+            }
+            let (target, callee) = (target.unwrap(), callee.unwrap());
+            let mut inputs: TMap = OMap::new();
+            if let Some(with) = job.get("with").as_map() {
+                for (k, v) in with.iter() {
+                    let ts = self.value_taints(v, &cx, &lv, &None);
+                    if !ts.is_empty() {
+                        let text = format!("passed to input `{k}` of reusable workflow {}", self.rel(&target));
+                        inputs.insert(k.to_lowercase(), ts.iter().map(|t| t.then(text.clone(), &cx.file, v.line())).collect());
+                    }
+                }
+            }
+            let mut sec = secrets;
+            if job.get("secrets").text() == "inherit" {
+                sec.insert("(inherited secrets)".to_string());
+            }
+            let call = Call { inputs, triggers: cx.triggers.clone(), guard, secrets: sec, gated: cx.gated.clone() };
+            let outs = self.workflow(&target, &callee, Some(call), depth + 1);
+            if !outs.is_empty() {
+                st.needs.insert(jid.to_lowercase(), outs);
+            }
+            return;
+        }
+
+        let mut files: TMap = OMap::new();
+        self.steps(job.get("steps"), &cx, &mut lv, &mut files, &jc, depth);
+        let mut outs: TMap = OMap::new();
+        if let Some(m) = job.get("outputs").as_map() {
+            for (name, v) in m.iter() {
+                let ts = self.value_taints(v, &cx, &lv, &None);
+                if !ts.is_empty() {
+                    outs.insert(
+                        name.to_lowercase(),
+                        ts.iter().map(|t| t.then(format!("exported as job output `{name}`"), &cx.file, v.line())).collect(),
+                    );
+                }
+            }
+        }
+        if !outs.is_empty() {
+            st.needs.insert(jid.to_lowercase(), outs);
+        }
+    }
+
+    // ------------------------------------------------------------------- steps
+
+    fn steps(&self, steps: &Y, cx: &Ctx, lv: &mut Level, files: &mut TMap, jc: &JobCtx, depth: usize) {
+        let Some(list) = steps.as_seq() else { return };
+        for st in list {
+            if st.as_map().is_some() {
+                self.step(st, cx, lv, files, jc, depth);
+            }
+        }
+    }
+
+    fn step(&self, st: &Y, cx: &Ctx, lv: &mut Level, files: &mut TMap, jc: &JobCtx, depth: usize) {
+        let guard = cx.guard.clone().or_else(|| expr::trust_gate(st.get("if").text(), &trigger_set(&cx.triggers)));
+        let sid = st.get("id").text().to_lowercase();
+        let mut step_env: TMap = OMap::new();
+        self.env_into(st.get("env"), cx, lv, &mut step_env, &guard);
+        let mut env = lv.env.clone();
+        env.extend_from(&step_env);
+        if let Some(m) = st.get("env").as_map() {
+            for (k, _) in m.iter() {
+                if !step_env.contains(k) {
+                    env.remove(k);
+                }
+            }
+        }
+        let mut genv: TMap = OMap::new();
+        for (k, v) in env.iter() {
+            genv.insert(k.clone(), guarded(v.clone(), &guard));
+        }
+        let env = genv;
+        let with = st.get("with").as_map();
+        let uses = st.get("uses").text();
+        let ln = [st.get("uses").line(), st.get("run").line(), st.line()].into_iter().find(|l| *l > 0).unwrap_or(0);
+
+        if !uses.is_empty() {
+            if let Some(spec) = specs::match_action(uses) {
+                self.agent_action(spec, with, &sid, &step_env, cx, lv, files, jc, &guard, ln);
+            } else if self.local(uses).is_some() {
+                self.composite(uses, with, &sid, &env, cx, lv, files, jc, &guard, depth);
+            } else if uses.to_lowercase().starts_with("actions/github-script") {
+                self.github_script(with, &sid, &env, cx, lv, jc, &guard);
+            } else if let Some((_, kind)) = SINK_ACTIONS.iter().find(|(a, _)| uses.to_lowercase().starts_with(a)) {
+                if let Some(w) = with {
+                    for (k, v) in w.iter() {
+                        let ts = self.value_taints(v, cx, lv, &guard);
+                        let detail = format!("passed to input `{k}` of {}", uses.split('@').next().unwrap_or(""));
+                        let at = if v.line() > 0 { v.line() } else { ln };
+                        self.report_sink(kind, &detail, &ts, cx, jc, &cx.file, at);
+                    }
+                }
+            }
+            return;
+        }
+        if st.get("run").is_str() {
+            self.run_step(st, &sid, &env, cx, lv, files, jc, &guard, depth);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn agent_action(
+        &self,
+        spec: &specs::AgentSpec,
+        with: Option<&YMap>,
+        sid: &str,
+        step_env: &TMap,
+        cx: &Ctx,
+        lv: &mut Level,
+        files: &TMap,
+        jc: &JobCtx,
+        guard: &Option<String>,
+        ln: usize,
+    ) {
+        self.agent_steps.set(self.agent_steps.get() + 1);
+        let gate = guard.clone().or_else(|| spec.gate(with));
+        let get = |k: &str| with.and_then(|m| m.get(k)).unwrap_or(&crate::yaml::NULL);
+        let at = |v: &Y| if v.line() > 0 { v.line() } else { ln };
+        let mut fed: Vec<Vec<Taint>> = Vec::new();
+        let keys = spec.prompt_keys(with);
+        for k in &keys {
+            let v = get(k);
+            let ts = self.value_taints(v, cx, lv, &gate);
+            fed.push(ts.iter().map(|t| t.then(format!("placed in the `{k}` input of {}", spec.name), &cx.file, at(v))).collect());
+        }
+        let mut file_keys = keys.clone();
+        for x in ["prompt-file", "prompt_file"] {
+            if with.map(|m| m.has(x)).unwrap_or(false) {
+                file_keys.push(x.to_string());
+            }
+        }
+        for k in &file_keys {
+            let v = get(k);
+            for (fname, ts) in files.iter() {
+                if prompt_mentions(v.text(), fname) {
+                    fed.push(
+                        guarded(ts.clone(), &gate)
+                            .iter()
+                            .map(|t| t.then(format!("{} is pointed at that file by its `{k}` input", spec.name), &cx.file, at(v)))
+                            .collect(),
+                    );
+                }
+            }
+        }
+        let tools = spec.tools(with);
+        if tools {
+            for (k, ts) in step_env.iter() {
+                fed.push(
+                    guarded(ts.clone(), &gate)
+                        .iter()
+                        .map(|t| t.then(format!("exposed to {} as environment variable {k}", spec.name), &cx.file, ln))
+                        .collect(),
+                );
+            }
+        }
+        if spec.implicit_context {
+            let mut live: BTreeSet<String> = cx.triggers.iter().map(|(k, _)| k.clone()).filter(|k| expr::is_external(k)).collect();
+            if live.is_empty() && cx.unknown_caller {
+                live = expr::EXTERNAL_EVENTS.iter().map(|s| s.to_string()).collect();
+            }
+            let open: BTreeSet<String> = live.difference(&cx.gated).cloned().collect();
+            let gated_out = !live.is_empty() && open.is_empty();
+            let live = if open.is_empty() { live } else { open };
+            if !live.is_empty() {
+                let why = cx.guard.clone().or(gate.clone()).or(if gated_out {
+                    Some("the job's `if:` keeps outsiders out".to_string())
+                } else {
+                    None
+                });
+                fed.push(vec![Taint {
+                    source: "issue, pull request or comment text read by the action".to_string(),
+                    events: live,
+                    hops: vec![Hop {
+                        text: format!("{} reads the triggering issue, pull request or comment itself", spec.name),
+                        file: cx.file.clone(),
+                        line: ln,
+                    }],
+                    via_agent: false,
+                    guard: why,
+                }]);
+            }
+        }
+        let taints = merge(fed.iter().map(|g| &g[..]));
+        if taints.is_empty() {
+            return;
+        }
+        if tools {
+            let mut notes = jc.notes();
+            let mut base = if jc.privileged() { "high" } else { "medium" };
+            if let Some(locked) = spec.restricted(with) {
+                base = sev_shift(base, -1);
+                notes.push(format!("Rated one level lower because {locked}. Check that each allowed tool is safe when the agent passes it hostile arguments."));
+            }
+            self.report(
+                "AWI001",
+                base,
+                "Untrusted text reaches an AI agent that can act",
+                format!("Attacker-controlled text reaches {}, which can run tools in this job.", spec.name),
+                &taints,
+                cx,
+                &cx.file,
+                ln,
+                FIX_AGENT,
+                notes,
+                "high",
+            );
+        }
+        if !sid.is_empty() {
+            let derived: Vec<Taint> = taints
+                .iter()
+                .map(|t| t.then_agent(format!("{} writes its answer under that text's influence", spec.name), &cx.file, ln))
+                .collect();
+            let mut outs: TMap = OMap::new();
+            for o in spec.outputs {
+                outs.insert(o.to_lowercase(), derived.clone());
+            }
+            lv.steps.insert(sid, outs);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_step(&self, st: &Y, sid: &str, env: &TMap, cx: &Ctx, lv: &mut Level, files: &mut TMap, jc: &JobCtx, guard: &Option<String>, depth: usize) {
+        let run = st.get("run").as_ystr().unwrap();
+        let workdir = st.get("working-directory").text().to_string();
+        let res = {
+            let mut host = RunHost { an: self, cx, lv, guard, depth, stack: Vec::new(), workdir, script_dir: None, in_script: None };
+            shell::analyze(&run.s, &|off| run.line_of(off), env, &mut host, &cx.file, files)
+        };
+        files.extend_from(&res.files);
+        for call in &res.agents {
+            self.agent_steps.set(self.agent_steps.get() + 1);
+            if !call.tools {
+                continue;
+            }
+            let mut notes = jc.notes();
+            if call.unsafe_flags {
+                notes.push("The agent is started with its permission checks switched off.".to_string());
+            }
+            let (file, what) = match &call.file {
+                Some(f) => (f.as_str(), call.cli.clone()),
+                None => (cx.file.as_str(), format!("the `{}` command", call.cli)),
+            };
+            self.report(
+                "AWI001",
+                if jc.privileged() { "high" } else { "medium" },
+                "Untrusted text reaches an AI agent that can act",
+                format!("Attacker-controlled text reaches {what}, which can run tools in this job."),
+                &call.taints,
+                cx,
+                file,
+                call.line,
+                FIX_AGENT,
+                notes,
+                if call.same_line { "high" } else { "medium" },
+            );
+        }
+        for sink in &res.sinks {
+            self.report_sink(sink.kind, &sink.detail, &sink.taints, cx, jc, sink.file.as_deref().unwrap_or(&cx.file), sink.line);
+        }
+        if !sid.is_empty() && !res.outputs.is_empty() {
+            let mut outs: TMap = OMap::new();
+            for (k, v) in res.outputs.iter() {
+                outs.insert(
+                    k.to_lowercase(),
+                    v.iter()
+                        .map(|t| {
+                            let (f, l) = t.hops.last().map(|h| (h.file.clone(), h.line)).unwrap_or((cx.file.clone(), 0));
+                            let f = if f.is_empty() { cx.file.clone() } else { f };
+                            let _ = f;
+                            t.then(format!("written to step output `{k}`"), &cx.file, l)
+                        })
+                        .collect(),
+                );
+            }
+            lv.steps.insert(sid, outs);
+        }
+        for (k, v) in res.env_writes.iter() {
+            if k != "*" {
+                lv.env.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn github_script(&self, with: Option<&YMap>, sid: &str, env: &TMap, cx: &Ctx, lv: &mut Level, jc: &JobCtx, guard: &Option<String>) {
+        let Some(script) = with.and_then(|m| m.get("script")) else { return };
+        let s = script.text();
+        if s.is_empty() {
+            return;
+        }
+        let direct = self.value_taints(script, cx, lv, guard);
+        let dline = direct.first().and_then(|t| t.hops.last()).map(|h| h.line).unwrap_or(0);
+        self.report_sink("js-injection", "pasted into the JavaScript of actions/github-script by ${{ }}", &direct, cx, jc, &cx.file, dline);
+        let mut groups: Vec<&[Taint]> = Vec::new();
+        for (k, ts) in env.iter() {
+            let dot = format!("process.env.{k}");
+            let hit = s.match_indices(&dot).any(|(i, _)| {
+                !s[i + dot.len()..].chars().next().map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false)
+            }) || s.contains(&format!("process.env['{k}']"))
+                || s.contains(&format!("process.env[\"{k}\"]"));
+            if hit {
+                groups.push(ts);
+            }
+        }
+        let used: Vec<Taint> =
+            merge(groups).iter().map(|t| t.then("read from process.env in actions/github-script", &cx.file, script.line())).collect();
+        if !used.is_empty() && rx!(r"github\.(rest|graphql|request)|octokit|exec\.(exec|getExecOutput)").is_match(s) {
+            let kind = if rx!(r"createComment|createReview|updateComment").is_match(s)
+                && !rx!(r"addLabels|merge|update\(|createRelease|dispatch").is_match(s)
+            {
+                "comment"
+            } else {
+                "github-write"
+            };
+            self.report_sink(kind, "passed to a GitHub API call in actions/github-script", &used, cx, jc, &cx.file, script.line());
+        }
+        if !sid.is_empty() {
+            let flowing = merge2(&direct, &used);
+            let names: Vec<String> = rx!(r#"core\.setOutput\(\s*['"]([\w-]+)['"]"#)
+                .find_all(s)
+                .iter()
+                .map(|m| m.get(1).unwrap_or("").to_string())
+                .collect();
+            let returns = s.contains("return");
+            if !flowing.is_empty() && (!names.is_empty() || returns) {
+                let mut outs: TMap = OMap::new();
+                for n in names {
+                    outs.insert(n.to_lowercase(), flowing.clone());
+                }
+                if returns {
+                    outs.insert("result", flowing.clone());
+                }
+                lv.steps.insert(sid, outs);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composite(&self, uses: &str, with: Option<&YMap>, sid: &str, env: &TMap, cx: &Ctx, lv: &mut Level, files: &mut TMap, jc: &JobCtx, guard: &Option<String>, depth: usize) {
+        let base = self.local(uses);
+        let action_file = base.as_ref().and_then(|b| ["action.yml", "action.yaml"].iter().map(|n| b.join(n)).find(|p| p.is_file()));
+        let action = action_file.as_ref().and_then(|f| load(f));
+        let runs = action.as_ref().map(|a| a.get("runs"));
+        let is_composite = runs.map(|r| r.as_map().is_some() && r.get("using").text() == "composite").unwrap_or(false);
+        if !is_composite || depth >= MAX_DEPTH {
+            if action_file.is_none() {
+                self.unresolved.borrow_mut().insert(uses.to_string());
+            }
+            return;
+        }
+        let (action_file, action) = (action_file.unwrap(), action.unwrap());
+        let afile = self.rel(&action_file);
+        self.mark_scanned(&afile);
+        let mut inputs: TMap = OMap::new();
+        if let Some(w) = with {
+            for (k, v) in w.iter() {
+                let ts = self.value_taints(v, cx, lv, guard);
+                if !ts.is_empty() {
+                    let text = format!("passed to input `{k}` of composite action {afile}");
+                    inputs.insert(k.to_lowercase(), ts.iter().map(|t| t.then(text.clone(), &cx.file, v.line())).collect());
+                }
+            }
+        }
+        let mut inner_cx = cx.clone();
+        inner_cx.file = afile.clone();
+        inner_cx.inputs = inputs;
+        inner_cx.needs = OMap::new();
+        inner_cx.guard = guard.clone();
+        inner_cx.action_dir = action_file.parent().map(|p| p.to_path_buf());
+        let mut inner = Level { env: env.clone(), steps: OMap::new() };
+        self.steps(action.get("runs").get("steps"), &inner_cx, &mut inner, files, jc, depth + 1);
+        let mut outs: TMap = OMap::new();
+        if let Some(m) = action.get("outputs").as_map() {
+            for (name, o) in m.iter() {
+                let v = if o.as_map().is_some() { o.get("value") } else { &crate::yaml::NULL };
+                let ts = self.value_taints(v, &inner_cx, &inner, &None);
+                if !ts.is_empty() {
+                    outs.insert(
+                        name.to_lowercase(),
+                        ts.iter().map(|t| t.then(format!("returned as output `{name}` of {afile}"), &afile, o.line())).collect(),
+                    );
+                }
+            }
+        }
+        if !sid.is_empty() && !outs.is_empty() {
+            lv.steps.insert(sid, outs);
+        }
+    }
+}
+
+/// Connects the script reader to the workflow being analysed.
+pub struct RunHost<'a> {
+    pub an: &'a Analyzer,
+    pub cx: &'a Ctx,
+    pub lv: &'a Level,
+    pub guard: &'a Option<String>,
+    pub depth: usize,
+    /// Script files currently being read, to stop recursion.
+    pub stack: Vec<PathBuf>,
+    pub workdir: String,
+    pub script_dir: Option<PathBuf>,
+    /// Display path of the script being read, when inside one.
+    pub in_script: Option<String>,
+}
+
+impl<'a> shell::Host for RunHost<'a> {
+    fn expr_taints(&mut self, text: &str, line: usize) -> Vec<Taint> {
+        if self.in_script.is_some() {
+            return Vec::new(); // `${{ }}` means nothing inside a script file
+        }
+        self.an.line_taints(text, line, self.cx, self.lv, self.guard)
+    }
+    fn agent_hop(&mut self, t: &Taint, cli: &str, line: usize) -> Taint {
+        let file = self.in_script.as_deref().unwrap_or(&self.cx.file);
+        t.then_agent(format!("`{cli}` writes its answer under that text's influence"), file, line)
+    }
+    fn call(&mut self, text: &str, line: usize, vars: &TMap, files: &mut TMap, here: &[Taint]) -> Option<shell::Nested> {
+        if !self.an.follow_scripts {
+            return None;
+        }
+        scripts::follow(self, text, line, vars, files, here)
+    }
+}

@@ -1,0 +1,458 @@
+//! Light, line-based reading of shell scripts: which variables carry tainted text and where it lands.
+
+use crate::model::{merge, merge2, Taint};
+use crate::omap::OMap;
+use crate::{rx, specs};
+
+pub type TMap = OMap<Vec<Taint>>;
+
+#[derive(Clone, Debug)]
+pub struct Sink {
+    /// shell-injection | shell-exec | env-injection | github-write | git-write | network | comment
+    pub kind: &'static str,
+    pub line: usize,
+    pub detail: String,
+    pub taints: Vec<Taint>,
+    /// Set when the sink is inside a called script rather than the workflow file itself.
+    pub file: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentCall {
+    pub cli: String,
+    pub line: usize,
+    pub taints: Vec<Taint>,
+    pub same_line: bool,
+    pub unsafe_flags: bool,
+    pub tools: bool,
+    pub file: Option<String>,
+}
+
+#[derive(Default)]
+pub struct ScriptResult {
+    pub sinks: Vec<Sink>,
+    pub agents: Vec<AgentCall>,
+    pub outputs: TMap,
+    pub env_writes: TMap,
+    /// Files left holding tainted text.
+    pub files: TMap,
+    pub all_taints: Vec<Taint>,
+}
+
+/// What a called script did, as seen from the line that called it.
+#[derive(Default)]
+pub struct Nested {
+    pub sinks: Vec<Sink>,
+    pub agents: Vec<AgentCall>,
+    pub outputs: TMap,
+    pub env_writes: TMap,
+    /// Text an agent inside the script produced under the attacker's influence (its stdout).
+    pub produced: Vec<Taint>,
+}
+
+/// Everything `analyze` needs from its caller.
+pub trait Host {
+    /// Taints of the `${{ }}` expressions in a piece of text.
+    fn expr_taints(&mut self, text: &str, line: usize) -> Vec<Taint>;
+    /// Turns a taint that entered an agent CLI into the taint of that agent's output.
+    fn agent_hop(&mut self, t: &Taint, cli: &str, line: usize) -> Taint;
+    /// Follow a call to a script file on this line, if there is one.
+    fn call(&mut self, _text: &str, _line: usize, _vars: &TMap, _files: &mut TMap, _here: &[Taint]) -> Option<Nested> {
+        None
+    }
+}
+
+fn logical_lines(script: &str) -> Vec<(usize, String)> {
+    let (mut out, mut buf, mut start) = (Vec::new(), String::new(), 0);
+    for (i, raw) in script.split('\n').enumerate() {
+        if buf.is_empty() {
+            start = i;
+        }
+        let trimmed = raw.trim_end();
+        if let Some(head) = trimmed.strip_suffix('\\') {
+            buf.push_str(head);
+            buf.push(' ');
+            continue;
+        }
+        out.push((start, format!("{buf}{raw}")));
+        buf.clear();
+    }
+    if !buf.is_empty() {
+        out.push((start, buf));
+    }
+    out
+}
+
+fn var_names(text: &str) -> Vec<String> {
+    rx!(r"\$(?:\{[#!]?([A-Za-z_]\w*|[0-9@*])|([A-Za-z_]\w*|[0-9@*]))")
+        .find_all(text)
+        .iter()
+        .filter_map(|m| m.get(1).or(m.get(2)).map(|s| s.to_string()))
+        .collect()
+}
+
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '-')
+}
+
+/// Does `text` mention the file name as a whole word?
+pub fn mentions_file(text: &str, fname: &str) -> bool {
+    if fname.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(i) = text[from..].find(fname) {
+        let (a, b) = (from + i, from + i + fname.len());
+        let before = text[..a].chars().next_back().map(word_char).unwrap_or(false);
+        let after = text[b..].chars().next().map(word_char).unwrap_or(false);
+        if !before && !after {
+            return true;
+        }
+        from = a + fname.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    false
+}
+
+const SPECIAL_FILES: [&str; 4] = ["GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_STEP_SUMMARY"];
+
+fn ordinary_file(target: &str) -> bool {
+    !target.is_empty() && !SPECIAL_FILES.iter().any(|s| target.contains(s)) && !target.starts_with("/dev/")
+}
+
+fn redirect_targets(text: &str) -> Vec<String> {
+    rx!(r#"(?<![0-9&>])>{1,2}\s*"?([\w./${}-]+)"?|\|\s*tee\s+(?:-a\s+)?"?([\w./${}-]+)"?"#)
+        .find_all(text)
+        .iter()
+        .filter_map(|m| m.first_group().map(|s| s.to_string()))
+        .collect()
+}
+
+fn output_flag_targets(text: &str) -> Vec<String> {
+    rx!(r#"(?:--output(?:-file|-last-message)?|-o)[= ]"?([\w./${}-]+)"?"#)
+        .find_all(text)
+        .iter()
+        .filter_map(|m| m.first_group().map(|s| s.to_string()))
+        .collect()
+}
+
+/// False when the right-hand side is the result of a command that answers with its own data
+/// (`$(gh pr list --head "$BRANCH")`, `$(curl ...)`, `$(wc -l ...)`), not with the text it was given.
+fn passes_text(rhs: &str) -> bool {
+    const PASS: [&str; 20] = [
+        "echo", "printf", "cat", "sed", "tr", "awk", "head", "tail", "cut", "jq", "base64", "tee", "sort", "uniq",
+        "paste", "fold", "fmt", "envsubst", "python", "python3",
+    ];
+    let cmds: Vec<String> = rx!(r"\$\(\s*([\w./-]+)|`\s*([\w./-]+)")
+        .find_all(rhs)
+        .iter()
+        .filter_map(|m| m.get(1).or(m.get(2)).map(|s| s.to_string()))
+        .collect();
+    cmds.is_empty() || cmds.iter().any(|c| {
+        let base = c.rsplit('/').next().unwrap_or("");
+        PASS.contains(&base) || base == "node"
+    })
+}
+
+/// `FOO=bar claude ...` is an env prefix on a command, not an assignment we track.
+fn command_only(rhs: &str) -> bool {
+    if rhs.starts_with("$(") || rhs.starts_with('`') || rhs.starts_with("\"$(") || rhs.starts_with('\'') {
+        return false;
+    }
+    rx!(r"^\S+\s+\S").is_match(rhs) && !rhs.starts_with('"')
+}
+
+fn command_position(text: &str, tv: &TMap) -> bool {
+    rx!(r#"^\s*"?\$\{?([A-Za-z_]\w*)\}?"?(?:\s|$)"#).find(text).and_then(|m| m.get(1)).map(|v| tv.contains(v)).unwrap_or(false)
+}
+
+fn line_taints(host: &mut dyn Host, text: &str, ln: usize, tv: &TMap, files: &TMap, file: &str) -> (Vec<Taint>, Vec<Taint>) {
+    let direct = host.expr_taints(text, ln);
+    let mut via_var = Vec::new();
+    for name in var_names(text) {
+        if let Some(ts) = tv.get(&name) {
+            via_var.extend(ts.iter().map(|t| t.then(format!("read from shell variable ${name}"), file, ln)));
+        }
+    }
+    for (fname, ts) in files.iter() {
+        if mentions_file(text, fname) {
+            via_var.extend(ts.iter().map(|t| t.then(format!("read back from file {fname}"), file, ln)));
+        }
+    }
+    (direct, via_var)
+}
+
+/// Follow tainted text through one script.
+///
+/// `env`: tainted variables visible to the script. `line_of`: file line of the script's n-th line.
+pub fn analyze(
+    script: &str,
+    line_of: &dyn Fn(usize) -> usize,
+    env: &TMap,
+    host: &mut dyn Host,
+    file: &str,
+    files_in: &TMap,
+) -> ScriptResult {
+    let mut res = ScriptResult::default();
+    let mut tv: TMap = OMap::new();
+    for (k, v) in env.iter() {
+        if !v.is_empty() {
+            tv.insert(k.clone(), v.clone());
+        }
+    }
+    let mut files: TMap = files_in.clone();
+    let lines = logical_lines(script);
+    // Everything tainted the script mentions anywhere: the fallback input of an agent whose own
+    // line shows no tainted text (prompt built in a heredoc, a file, or an earlier variable).
+    let anywhere = {
+        let direct = host.expr_taints(script, line_of(0));
+        let empty: Vec<Taint> = Vec::new();
+        let names = var_names(script);
+        let mut groups: Vec<&[Taint]> = vec![&direct];
+        for n in &names {
+            groups.push(env.get(n).unwrap_or(&empty));
+        }
+        merge(groups)
+    };
+    let unsafe_flags = specs::cli_unsafe(script);
+
+    for (idx, (offset, text)) in lines.iter().enumerate() {
+        let stripped = text.trim();
+        if stripped.is_empty() || stripped.starts_with('#') {
+            continue;
+        }
+        let ln = line_of(*offset);
+        let (direct, via_var) = line_taints(host, text, ln, &tv, &files, file);
+        let here = merge2(&direct, &via_var);
+        res.all_taints = merge2(&res.all_taints, &here);
+        let mut body: Vec<Taint> = Vec::new();
+        if let Some(hm) = rx!(r#"<<-?\s*['"]?([A-Za-z_]\w*)['"]?"#).find(text) {
+            let delim = hm.get(1).unwrap_or("");
+            for (_, nxt) in lines.iter().skip(idx + 1).take(199) {
+                if nxt.trim() == delim {
+                    break;
+                }
+                let (d2, v2) = line_taints(host, nxt, ln, &tv, &files, file);
+                body = merge([&body[..], &d2[..], &v2[..]]);
+            }
+        }
+
+        let cli = specs::cli_in(text);
+        let mut produced: Vec<Taint> = Vec::new();
+        let mut agentish = false;
+        if let Some(cli) = &cli {
+            let fed = if here.is_empty() { anywhere.clone() } else { here.clone() };
+            produced = fed.iter().map(|t| host.agent_hop(t, cli, ln)).collect();
+            res.agents.push(AgentCall {
+                cli: cli.clone(),
+                line: ln,
+                taints: fed,
+                same_line: !here.is_empty(),
+                unsafe_flags,
+                tools: true,
+                file: None,
+            });
+            agentish = true;
+        } else if let Some(nested) = host.call(text, ln, &tv, &mut files, &here) {
+            res.agents.extend(nested.agents);
+            res.sinks.extend(nested.sinks);
+            for (k, v) in nested.outputs.iter() {
+                let cur = res.outputs.get(k).cloned().unwrap_or_default();
+                res.outputs.insert(k.clone(), merge2(&cur, v));
+            }
+            for (k, v) in nested.env_writes.iter() {
+                let cur = res.env_writes.get(k).cloned().unwrap_or_default();
+                res.env_writes.insert(k.clone(), merge2(&cur, v));
+                tv.insert(k.clone(), v.clone());
+            }
+            if !nested.produced.is_empty() {
+                produced = nested.produced;
+                agentish = true;
+            }
+        }
+        if agentish {
+            let mut targets = redirect_targets(text);
+            targets.extend(output_flag_targets(text));
+            for target in targets {
+                if ordinary_file(&target) {
+                    files.insert(target, produced.clone());
+                }
+            }
+        }
+
+        if !agentish && (!here.is_empty() || !body.is_empty()) {
+            for target in redirect_targets(text) {
+                if ordinary_file(&target) {
+                    let written: Vec<Taint> =
+                        merge2(&here, &body).iter().map(|t| t.then(format!("written to file {target}"), file, ln)).collect();
+                    let cur = files.get(&target).cloned().unwrap_or_default();
+                    files.insert(target, merge2(&cur, &written));
+                }
+            }
+        }
+
+        if let Some(m) =
+            rx!(r"(?s)^\s*(?:export\s+|local\s+|readonly\s+|declare\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)=(.*)$").find(text)
+        {
+            let (var, rhs) = (m.get(1).unwrap_or(""), m.get(2).unwrap_or(""));
+            if !command_only(rhs) {
+                if agentish {
+                    tv.insert(var, produced.clone());
+                } else {
+                    let (rd, rv) = line_taints(host, rhs, ln, &tv, &files, file);
+                    let rhs_t = if passes_text(rhs) { merge2(&rd, &rv) } else { Vec::new() };
+                    if rhs_t.is_empty() {
+                        tv.remove(var);
+                    } else {
+                        tv.insert(var, rhs_t);
+                    }
+                }
+            }
+        }
+
+        // outputs and env files
+        let (to_output, to_env) = (text.contains("GITHUB_OUTPUT"), text.contains("GITHUB_ENV"));
+        if to_output || to_env {
+            let om = rx!(r#"(?:echo|printf)\s+(?:-\w+\s+)*["']?([A-Za-z_][\w-]*)(=|<<)"#).find(text);
+            let mut entry: Option<(String, Vec<Taint>)> = None;
+            if let Some(om) = om {
+                let (name, form) = (om.get(1).unwrap_or(""), om.get(2).unwrap_or(""));
+                let mut ts = here.clone();
+                if form == "<<" {
+                    for (_, nxt) in lines.iter().skip(idx + 1).take(11) {
+                        let (d2, v2) = line_taints(host, nxt, ln, &tv, &files, file);
+                        ts = merge([&ts[..], &d2[..], &v2[..]]);
+                        if !nxt.contains("GITHUB_OUTPUT") && !nxt.contains("GITHUB_ENV") && nxt.contains('}') {
+                            break;
+                        }
+                    }
+                }
+                if !ts.is_empty() {
+                    entry = Some((name.to_string(), ts));
+                }
+            } else if !here.is_empty() {
+                entry = Some(("*".to_string(), here.clone()));
+            }
+            if let Some((name, ts)) = entry {
+                let target = if to_output { &mut res.outputs } else { &mut res.env_writes };
+                let cur = target.get(&name).cloned().unwrap_or_default();
+                target.insert(name, merge2(&cur, &ts));
+            }
+            if to_env && !here.is_empty() {
+                res.sinks.push(Sink {
+                    kind: "env-injection",
+                    line: ln,
+                    detail: "written to $GITHUB_ENV, which sets variables for every later step".into(),
+                    taints: here.clone(),
+                    file: None,
+                });
+            }
+        }
+
+        // sinks
+        if !direct.is_empty() && !agentish {
+            res.sinks.push(Sink {
+                kind: "shell-injection",
+                line: ln,
+                detail: "pasted into the script text by ${{ }} before the shell runs it".into(),
+                taints: direct.clone(),
+                file: None,
+            });
+        }
+        if !via_var.is_empty() && !agentish {
+            let found: Option<(&'static str, &str)> = if rx!(concat!(
+                r"\beval\b|\b(?:bash|sh|zsh|dash)\s+(?:-\w+\s+)*-c\b|\|\s*(?:sudo\s+)?(?:bash|sh|zsh)\b|\bsource\s|\bxargs\b",
+                r"|\bpython3?\s+-c\b|\bnode\s+-e\b|\bperl\s+-e\b"
+            ))
+            .is_match(text)
+                || command_position(text, &tv)
+            {
+                Some(("shell-exec", "run as a command"))
+            } else if rx!(r"\bgh\s+(?:issue|pr)\s+(?:comment|review)\b|\bgh\s+api\b[^\n]*/comments\b").is_match(text) {
+                Some(("comment", "posted as a comment"))
+            } else if rx!(concat!(
+                r"\bgh\s+(?:issue|pr)\s+(?:edit|close|reopen|merge|create|delete|lock|transfer|ready|develop)\b",
+                r"|\bgh\s+(?:release|label|secret|variable|repo|workflow|run|cache)\s+\w+",
+                r"|\bgh\s+api\b"
+            ))
+            .is_match(text)
+            {
+                Some(("github-write", "passed to a `gh` command that changes the repository"))
+            } else if rx!(r"\bgit\s+(?:push|commit|tag|merge|checkout\s+-b|branch|config|remote)\b").is_match(text) {
+                Some(("git-write", "passed to a git command that writes"))
+            } else if rx!(r"\b(?:curl|wget)\b").is_match(text) {
+                Some(("network", "sent in a network request"))
+            } else {
+                None
+            };
+            if let Some((kind, detail)) = found {
+                res.sinks.push(Sink { kind, line: ln, detail: detail.into(), taints: via_var.clone(), file: None });
+            }
+        }
+    }
+    res.files = files;
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Hop;
+
+    struct Plain;
+    impl Host for Plain {
+        fn expr_taints(&mut self, _: &str, _: usize) -> Vec<Taint> {
+            Vec::new()
+        }
+        fn agent_hop(&mut self, t: &Taint, _: &str, line: usize) -> Taint {
+            t.then_agent("agent", "w.yml", line)
+        }
+    }
+
+    fn t(via: bool) -> Taint {
+        Taint {
+            source: "github.event.issue.body".into(),
+            events: ["issues".to_string()].into_iter().collect(),
+            hops: vec![Hop { text: "src".into(), file: "w.yml".into(), line: 1 }],
+            via_agent: via,
+            guard: None,
+        }
+    }
+
+    fn run(script: &str, var: &str, via: bool) -> ScriptResult {
+        let mut env: TMap = OMap::new();
+        env.insert(var, vec![t(via)]);
+        analyze(script, &|off| off + 1, &env, &mut Plain, "w.yml", &OMap::new())
+    }
+
+    #[test]
+    fn tracks_agent_output_through_variable_and_file() {
+        let res = run("claude -p \"$BODY\" > out.txt\nANSWER=$(cat out.txt)\neval \"$ANSWER\"\n", "BODY", false);
+        assert_eq!(res.agents.iter().map(|a| a.cli.as_str()).collect::<Vec<_>>(), ["claude"]);
+        assert_eq!(res.sinks.iter().map(|s| (s.kind, s.line)).collect::<Vec<_>>(), [("shell-exec", 3)]);
+        assert!(res.sinks[0].taints.iter().all(|t| t.via_agent));
+    }
+
+    #[test]
+    fn clean_reassignment_drops_taint() {
+        let res = run("X=\"$BODY\"\nX=safe\nbash -c \"$X\"\n", "BODY", true);
+        assert!(res.sinks.is_empty());
+    }
+
+    #[test]
+    fn classifies_write_and_comment() {
+        let res = run("gh issue edit 1 --add-label \"$L\"\ngh issue comment 1 --body \"$L\"\n", "L", true);
+        assert_eq!(res.sinks.iter().map(|s| s.kind).collect::<Vec<_>>(), ["github-write", "comment"]);
+    }
+
+    #[test]
+    fn api_lookup_result_is_not_the_attackers_text() {
+        let res = run(
+            "N=$(gh pr list --head \"$BRANCH\" --json number --jq \".[0].number\")\necho \"n=$N\" >> $GITHUB_OUTPUT\n",
+            "BRANCH",
+            false,
+        );
+        assert!(res.outputs.is_empty());
+        let res = run("T=$(echo \"$BRANCH\" | tr a-z A-Z)\necho \"t=$T\" >> $GITHUB_OUTPUT\n", "BRANCH", false);
+        assert_eq!(res.outputs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["t"]);
+    }
+}
