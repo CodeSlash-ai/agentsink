@@ -1,6 +1,4 @@
 .git
-.venv
+target
 bench
 tests
-**/__pycache__
-*.egg-info

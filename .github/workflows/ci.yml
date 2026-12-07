@@ -12,10 +12,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python -m pip install -e '.[dev]'
-      - run: python -m pytest -q
+      - run: cargo build --locked --release
+      - run: cargo test --locked
       - name: Scan this repository's own workflows
-        run: agentsink scan .
+        run: ./target/release/agentsink scan .
+  oldest-supported-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.75.0 --profile minimal
+      - run: cargo +1.75.0 build --locked

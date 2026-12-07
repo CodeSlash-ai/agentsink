@@ -1,9 +1,4 @@
-__pycache__/
-*.egg-info/
-.venv/
-dist/
-.pytest_cache/
-bench/corpus-public/
-bench/out/
-bench/corpus-public-full/
 target/
+bench/corpus-public/
+bench/corpus-public-full/
+bench/out/

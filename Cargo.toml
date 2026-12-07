@@ -22,3 +22,7 @@ codegen-units = 1
 [[bin]]
 name = "agentsink"
 path = "src/main.rs"
+
+[[bin]]
+name = "agentsink-bench"
+path = "src/bin/bench.rs"
