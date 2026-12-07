@@ -250,8 +250,17 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
         n = NAMES
     ))
     .find(&text);
-    let sdk = rx!(r"claude_agent_sdk|claude_code_sdk|@anthropic-ai/claude-agent-sdk|@anthropic-ai/claude-code|openai[-_]agents|\bagents\s+import\s+Agent")
+    let mut sdk = rx!(r"claude_agent_sdk|claude_code_sdk|@anthropic-ai/claude-agent-sdk|@anthropic-ai/claude-code|openai[-_]agents|\bagents\s+import\s+Agent")
         .find(&text);
+    // an agent framework counts as an agent that can act only when it is handed tools
+    if sdk.is_none() && rx!(r"\btools\s*=\s*\[|\btools\s*:\s*\[|\.bind_tools\(").is_match(&text) {
+        sdk = rx!(concat!(
+            r"(?m)^\s*(?:from|import)\s+(?:agno|phi|crewai|autogen|autogen_agentchat|smolagents|pydantic_ai|langgraph|llama_index\.core\.agent|strands|google\.adk)\b",
+            r"|\bcreate_react_agent\b|\bAgentExecutor\b|\binitialize_agent\b",
+            r#"|(?:require\(|from\s+)["'](?:@langchain/langgraph|@openai/agents|@mastra/core)[\w/-]*["']"#
+        ))
+        .find(&text);
+    }
     let mut model = rx!(concat!(
         r"(?m)^\s*(?:import|from)\s+(anthropic|openai|google\.generativeai|google\.genai|litellm|langchain\w*|mistralai|cohere|boto3)\b",
         r#"|(?:require\(|from\s+)["'](@anthropic-ai/sdk|openai|@google/generative-ai|@google/genai|ai|@ai-sdk/[\w-]+|@aws-sdk/client-bedrock-runtime)["']"#,

@@ -226,5 +226,11 @@
     "rules": [
       "AWI002"
     ]
+  },
+  "real_script_agent_framework": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
   }
 }
