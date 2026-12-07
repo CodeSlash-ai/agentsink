@@ -42,7 +42,9 @@ pub fn open_list(value: &str) -> bool {
 }
 
 pub fn self_named(value: &str) -> bool {
+    // the login has to be the value, not something a condition compares
     value.contains("${{")
+        && !rx!(r"==|!=|contains\(|startsWith\(").is_match(value)
         && rx!(r"github\.(?:triggering_)?actor\b|github\.event\.(?:issue|pull_request|comment|review|discussion|sender)(?:\.user)?\.login|workflow_run\.(?:triggering_)?actor\.login").is_match(value)
 }
 
@@ -446,8 +448,9 @@ pub fn cli_limits(cli: &str, text: &str, settings: &str) -> Option<(i32, String)
         return None;
     }
     // flags held in a variable the script does not spell out: unknown
-    let hidden = text.lines().any(|l| {
-        l.contains(cli) && rx!(r#"\$\{?\w*(?i:ARGS|FLAGS|OPTS|OPTIONS|EXTRA|PARAMS)\w*(?:\[@\])?\}?"#).is_match(l)
+    let whole = text.replace("\\\n", " ");
+    let hidden = whole.lines().any(|l| {
+        l.contains(cli) && (rx!(r"\$\{\{\s*(?:inputs|vars|matrix|env)\.\w*(?i:arg|flag|opt|tool|param|extra)").is_match(l)) || l.contains(cli) && rx!(r#"\$\{?\w*(?i:ARGS|FLAGS|OPTS|OPTIONS|EXTRA|PARAMS)\w*(?:\[@\])?\}?"#).is_match(l)
     });
     match cli {
         "claude" => {

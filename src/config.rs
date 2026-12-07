@@ -76,10 +76,17 @@ fn upstream_text(an: &Analyzer, job: &Y, cx: &Ctx, found: &[Site]) {
     if !(text.contains("dependabot") || text.contains("renovate")) {
         return;
     }
-    let bot = rx!(r"(?i)dependabot\[bot\]|renovate\[bot\]|app/dependabot|app/renovate[\w-]*|dependabot/fetch-metadata").find(&text);
+    // the bot has to be what the job is for, and the approve or merge has to be a command, not a
+    // word in a list of things the agent may not do
+    let text: String = text.lines().filter(|l| !rx!(r"(?i)disallowed").is_match(l)).collect::<Vec<_>>().join("\n");
+    let bot = rx!(concat!(
+        r"==\s*'(?:dependabot|renovate)\[bot\]'|allowed_bots:[^\n]*(?:dependabot|renovate)|--author[= ]+['\x22]?app/(?:dependabot|renovate)[\w-]*",
+        r"|startsWith\([^)]*'(?:dependabot|renovate)/|dependabot/fetch-metadata"
+    ))
+    .find(&text);
     let acts = rx!(concat!(
-        r"\bgh\s+pr\s+review\b[^\n]*--approve|\bgh\s+pr\s+merge\b|createReview|event:\s*['\x22]?APPROVE|event=APPROVE",
-        r"|pulls\.merge\b|enablePullRequestAutoMerge|\bauto-?merge\b"
+        r"\bgh\s+pr\s+review\b[^\n]*--approve|\bgh\s+pr\s+merge\b|event:\s*['\x22]?APPROVE|event=APPROVE",
+        r"|pulls\.merge\b|enablePullRequestAutoMerge"
     ))
     .find(&text);
     let (Some(bot), Some(acts)) = (bot, acts) else { return };
@@ -170,13 +177,16 @@ pub fn check(an: &Analyzer, job: &Y, wf: &Y, cx: &Ctx, jc: &JobCtx) {
             .find(|k| with.get(k).text().contains('*'))
             .map(|k| format!("`{k}: \"*\"`"));
         let named = ["allowed_non_write_users", "allow-users"].iter().find(|k| specs::self_named(with.get(k).text())).copied();
-        if let (None, Some(k)) = (&open, named) {
+        // on pull_request alone a fork's run has no secrets; behind a check on the job it is a narrower door
+        let fork_only = cx.triggers.iter().all(|(k, _)| !expr::is_external(k) || k == "pull_request");
+        let behind = gated || cx.soft.is_some() || cx.needs_label.is_some() || !job.get("environment").text().is_empty();
+        if let (None, Some(k), false) = (&open, named, fork_only) {
             out.add(
                 "AWI102",
-                "medium",
-                "AI agent is open to every user",
+                if behind { "low" } else { "medium" },
+                "Allow-list names whoever started the run",
                 s.line,
-                format!("{} has `{k}` filled in from the event with whoever started the run, so its own check on that person always passes.", s.name),
+                format!("{} has `{k}` filled in from the event with whoever started the run, so its own check on that person passes for them.", s.name),
                 "List the users that may start the agent by name, or leave the setting out.",
             );
         }

@@ -22,6 +22,8 @@ const WORKSPACE: &str = "\u{0}workspace";
 const PR_FILES: &str = "files of the pull request's branch";
 const FETCHED: &str = "issue or pull request text fetched with `gh`";
 const COMMITS: &str = "commit messages of merged changes";
+const STORED: &str = "issues and pull requests anyone can open, read later by this job";
+const STORED_TITLES: &str = "titles of issues and pull requests anyone can open, listed by the agent";
 const ARTIFACT: &str = "artifacts of the run that triggered this workflow";
 const TOLD: &str = "issue or pull request text the agent fetches itself";
 const POINTED: &str = "issue or pull request the agent is pointed at by number";
@@ -479,16 +481,19 @@ impl Analyzer {
         }
         let path = uses.split('@').next().unwrap_or("").to_lowercase();
         let file = path.rsplit('/').next().unwrap_or("");
-        let named = rx!(r"claude|codex|gemini|opencode|copilot|\bai[-_]|[-_]ai\b|llm|gpt").is_match(file);
+        let strong = rx!(r"claude|gemini|opencode|llm|gpt").is_match(file);
+        let weak = rx!(r"codex|copilot|\bai[-_]|[-_]ai\b").is_match(file) && !file.contains("codex-preview");
         let mut text = Vec::new();
         job.get("secrets").strings(&mut text);
         let keyed = text.iter().any(|t| rx!(r"(?i)ANTHROPIC|OPENAI|CLAUDE|GEMINI|OPENCODE|CODEX|OPENROUTER").is_match(t));
-        if !named && !keyed {
+        let inherits = job.get("secrets").text() == "inherit";
+        if !(strong || keyed || (weak && inherits)) || uses.starts_with("$/") {
             return;
         }
         let line = job.get("uses").line();
         let Some(t) = self.event_taint("an event outsiders can fire", String::new(), cx, &None, &cx.file, line) else { return };
-        if t.guard.is_some() || cx.soft.is_some() || line == 0 {
+        // on pull_request alone a fork's run has no secrets, so a keyed agent cannot run for an outsider
+        if t.guard.is_some() || cx.soft.is_some() || line == 0 || t.events.iter().all(|e| e == "pull_request") {
             return;
         }
         let events = t.events.iter().cloned().collect::<Vec<_>>().join(", ");
@@ -787,8 +792,10 @@ impl Analyzer {
         // Commit messages read out of the history: on the default branch they include what
         // outside contributors wrote in changes that were merged. A format that prints only
         // hashes, dates or names carries none of that.
-        if text.contains("git ") && rx!(r"\bgit\s+(?:log|shortlog)\b").is_match(text) {
-            let line = text.lines().find(|l| rx!(r"\bgit\s+(?:log|shortlog)\b").is_match(l)).unwrap_or("");
+        let runs_log = |l: &str| rx!(r"\bgit\s+(?:log|shortlog)\b").is_match(l) && !rx!(r"Bash\(|allowed-?_?[Tt]ools|disallowed").is_match(l);
+        if text.contains("git ") && text.lines().any(runs_log) {
+            let joined = text.replace("\\\n", " ");
+            let line = joined.lines().find(|l| runs_log(l)).unwrap_or("");
             let format = rx!(r#"--(?:pretty|format)(?:=|\s+)(?:format:|tformat:)?("[^"]*"|'[^']*'|\S+)"#).find(line).and_then(|m| m.get(1));
             let words = format.map(|f| rx!(r"%[sbBN]|oneline|short|medium|full|raw").is_match(f)).unwrap_or(true);
             if words && !rx!(r"\|\s*wc\b|--count\b|-1\s+--format=%[HhcaC]").is_match(line) {
@@ -841,12 +848,20 @@ impl Analyzer {
             // On a timer nobody starts the job, but a prompt that sends the agent through the open
             // issues or pull requests has it read what anyone wrote. A list narrowed to one author
             // or to merged pull requests is not that.
-            let lists = text.lines().any(|l| {
-                rx!(r"\bgh\s+(?:issue|pr)\s+list\b|\bgh\s+search\s+(?:issues|prs)\b|\bgh\s+api\b[^\n]*/(?:issues|pulls)\b").is_match(l)
-                    && !rx!(r"--author\b|\bauthor:|--app\b|--state[= ]+merged|is:merged").is_match(l)
+            // read each command whole (continued lines joined); a list narrowed to an author, an
+            // app, a label, an assignee, merged items or another repository is not everyone's text
+            let joined = text.replace("\\\n", " ");
+            let line = joined.lines().find(|l| {
+                rx!(r"\bgh\s+(?:issue|pr)\s+list\b|\bgh\s+search\s+(?:issues|prs)\b|\bgh\s+api\b[^\n]*/(?:issues|pulls)(?:[?\s\x22']|$)").is_match(l)
+                    && !rx!(r"--author\b|(?:^|[\s\x22'])author:|--app\b|--state[= ]+merged|is:merged|--label\b|\s-l\s|\blabel:|--assignee\b|(?:--repo|\s-R)\s|(?:-X|--method)[= ]\s*(?i:post|patch|put|delete)").is_match(l)
             });
+            let lists = line.is_some();
+            // only titles unless the command asks for the text or the agent is also sent to read single items
+            let texty = line.map(|l| rx!(r"--json[= ]\s*\S*(?:body|comments|reviews)|\bgh\s+api\b").is_match(l)).unwrap_or(false)
+                || rx!(r"\bgh\s+(?:issue|pr)\s+(?:view|diff)\b").is_match(&joined);
+            let source = if texty { STORED } else { STORED_TITLES };
             return lists.then(|| Taint {
-                source: "issues and pull requests anyone can open, read later by this job".to_string(),
+                source: source.to_string(),
                 events: ["stored".to_string()].into_iter().collect(),
                 hops: vec![Hop {
                     text: format!("{name} is told to go through the open issues or pull requests, which anyone may have written"),
@@ -926,6 +941,13 @@ impl Analyzer {
         if label_only || cx.needs_label.is_some() {
             sev = sev_shift(sev, -1);
             notes.push("Runs only after someone with triage rights adds a label; the text it then reads is still the outsider's.".to_string());
+        }
+        if t.source == STORED_TITLES {
+            sev = sev_shift(sev, -1);
+            notes.push("The list the agent is sent to gives titles, not the full text.".to_string());
+        }
+        if t.source == FETCHED && !t.events.is_empty() && t.events.is_subset(&cx.gated) && sev == "high" && matches!(base, "critical") {
+            sev = "medium";
         }
         if t.source == COMMITS {
             sev = sev_shift(sev, -2);
@@ -1190,16 +1212,17 @@ impl Analyzer {
                 // The label being present is not the label being added: where the job also runs
                 // when the author pushes commits or edits the text, the approval given with the
                 // label covers whatever comes after it.
-                let presence = m.get(1).map(|g| !g.is_empty()).unwrap_or(false);
+                let negated = cond[..m.start].trim_end().trim_end_matches('(').trim_end().ends_with('!');
+                let presence = m.get(1).map(|g| !g.is_empty()).unwrap_or(false) && !negated;
                 let on_labelling = rx!(r"github\.event\.action\s*==\s*'labeled'|github\.event\.label\.name").is_match(cond);
                 let moving = cx.triggers.iter().any(|(k, types)| {
                     (k == "pull_request_target" || k == "issues")
                         && match types {
-                            None => k == "pull_request_target",
+                            None => true,
                             Some(ts) => ts.iter().any(|t| t == "synchronize" || t == "edited"),
                         }
                 });
-                if !label.is_empty() && !self.template_applies(&label) {
+                if !label.is_empty() && !negated && !self.template_applies(&label) {
                     if presence && !on_labelling && moving {
                         cx.sticky_label = Some(label);
                     } else {
@@ -1660,6 +1683,8 @@ impl Analyzer {
                 None => Some(run.s.clone()),
                 Some(f) => std::fs::read_to_string(self.root.join(f)).ok(),
             };
+            // files of an outsider's branch can carry agent settings of their own
+            let started = if from_tree.is_empty() { started } else { None };
             if let Some((by, why)) = started.and_then(|text| specs::cli_limits(&call.cli, &text, &self.agent_settings())) {
                 base = sev_shift(base, -by);
                 notes.push(format!("Rated {} lower because {why}.", if by == 1 { "one level" } else { "two levels" }));
@@ -1778,7 +1803,7 @@ impl Analyzer {
             // the issue or pull request read back through the API is its author's text all the
             // same, though no `github.event` field is named
             if (s.contains("issues.") || s.contains("pulls.")) && rx!(r"\b(?:body|title)\b").is_match(s) {
-                if let Some(m) = rx!(r"\b(?:issues|pulls)\.(?:get|listComments|listReviews|listReviewComments|listForRepo|list|listCommits)\s*\(").find(s) {
+                if let Some(m) = rx!(r"\b(?:issues|pulls)\.(?:get|listComments|listReviews|listReviewComments|listForRepo|list)\b\s*[(,]").find(s) {
                     let ln = script.as_ystr().map(|y| y.line_of(s[..m.start].matches('\n').count())).unwrap_or(script.line());
                     let mut api = self.fetched_taints("gh issue view 0 --json body", ln, cx, lv, guard, &cx.file);
                     for t in api.iter_mut() {
@@ -1790,11 +1815,18 @@ impl Analyzer {
                         let texty = rx!(r"(?i)body|title|text|content|comment|context|description|prompt|details|issue|diff|message|data");
                         let names: Vec<String> =
                             rx!(r#"core\.setOutput\(\s*['"]([\w-]+)['"]"#).find_all(s).iter().map(|m| m.get(1).unwrap_or("").to_string()).collect();
-                        for n in names.into_iter().filter(|n| texty.is_match(n)) {
+                        // an output carries the text only when its value is the text: not a count, a flag or a number
+                        let carries = |n: &str| {
+                            s.lines().any(|l| {
+                                l.contains("setOutput") && l.contains(n) && rx!(r"\.body\b|\.title\b|\bbody\b|\btitle\b|\.data\b|JSON\.stringify").is_match(l)
+                                    && !rx!(r"\.length\b|\.includes\(|\.test\(|\.match\(|\.number\b").is_match(l)
+                            })
+                        };
+                        for n in names.into_iter().filter(|n| texty.is_match(n) && carries(n)) {
                             let cur = outs.get(&n.to_lowercase()).cloned().unwrap_or_default();
                             outs.insert(n.to_lowercase(), merge2(&cur, &api));
                         }
-                        if rx!(r"\breturn\b[^;\n]*(?:\{|\.data|body|title)").is_match(s) {
+                        if rx!(r"\breturn\s+[^;\n]*(?:\.data\b|\.body\b|\.title\b|\bbody\b|\btitle\b)").is_match(s) && !rx!(r"\breturn\s+[^;\n]*(?:\.length|\.includes\(|\.number\b|\.id\b)").is_match(s) {
                             let cur = outs.get("result").cloned().unwrap_or_default();
                             outs.insert("result", merge2(&cur, &api));
                         }
