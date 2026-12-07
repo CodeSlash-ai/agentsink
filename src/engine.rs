@@ -638,7 +638,10 @@ impl Analyzer {
             && rx!(r"github\.event\.(?:issue|pull_request)\.(?:number|html_url)|github\.event\.issue\.pull_request\.url").is_match(text);
         if pointed {
             let how = format!("{name} is given the number of the issue or pull request and can look it up");
-            return self.event_taint(POINTED, how, cx, gate, &cx.file, ln);
+            // too weak a sign to hold against runs from forks, which get no secrets and a read-only token
+            let mut t = self.event_taint(POINTED, how, cx, gate, &cx.file, ln)?;
+            t.events.retain(|e| !expr::FORK_LIMITED.contains(&e.as_str()));
+            return (!t.events.is_empty()).then_some(t);
         }
         None
     }
