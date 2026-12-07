@@ -41,7 +41,7 @@ def as_text(findings: list[Finding], stats: dict) -> str:
     out.append(f"{len(findings)} finding(s) in {stats['files']} file(s), {stats['agent_steps']} AI agent step(s) seen"
                + (f"; {hidden} guarded path(s) hidden (--show-guarded)" if hidden else ""))
     for u in stats.get("unresolved", []):
-        out.append(f"not followed (outside this repository): {u}")
+        out.append(f"not followed (not found here, or in another repository): {u}")
     return "\n".join(out)
 
 

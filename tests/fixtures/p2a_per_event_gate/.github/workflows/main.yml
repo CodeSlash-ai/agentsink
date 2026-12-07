@@ -1,0 +1,23 @@
+name: Comments are gated, new issues are not
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+jobs:
+  agent:
+    if: |-
+      (
+        github.event_name == 'issues'
+      ) || (
+        github.event_name == 'issue_comment' &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: google-github-actions/run-gemini-cli@v0
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          prompt: "Handle: ${{ github.event.comment.body || github.event.issue.body }}"

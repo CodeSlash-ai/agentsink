@@ -5,3 +5,4 @@ dist/
 .pytest_cache/
 bench/corpus-public/
 bench/out/
+bench/corpus-public-full/

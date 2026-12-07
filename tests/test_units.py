@@ -116,3 +116,10 @@ def test_disabled_job_and_custom_gate():
     assert expr.trust_gate("false")
     assert expr.soft_gate("needs.authorize.outputs.IS_AUTHORIZED == 'true'")
     assert not expr.soft_gate("needs.build.outputs.version != ''")
+
+
+def test_guard_on_issue_author_does_not_vouch_for_commenters():
+    cond = "github.event.issue.author_association == 'OWNER'"
+    assert expr.trust_gate(cond, {"issues": {}})
+    assert not expr.trust_gate(cond, {"issue_comment": {}})
+    assert expr.trust_gate("github.event.comment.author_association == 'OWNER'", {"issue_comment": {}})

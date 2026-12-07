@@ -28,12 +28,30 @@ class AgentSpec:
     implicit_context: bool = False  # the action itself reads the triggering issue / PR / comment
     tools: Callable[[With], bool] = lambda w: True  # can the agent run commands or call write APIs
     gate: Callable[[With], str | None] = lambda w: None  # reason if the action itself refuses outsiders
+    restricted: Callable[[With], str | None] = lambda w: None  # reason if its tools are locked to an allow-list
 
 
 def _claude_gate(w: With) -> str | None:
     if "*" in text(w.get("allowed_non_write_users")):
         return None
     return "claude-code-action only runs for users with write access (allowed_non_write_users is not '*')"
+
+
+def _claude_restricted(w: With) -> str | None:
+    args = text(w.get("claude_args")) + " " + text(w.get("allowed_tools"))
+    m = re.search(r"--allowed-?[Tt]ools[= ]+(\"[^\"]*\"|'[^']*'|\S+)", args) or re.search(r"\S+", text(w.get("allowed_tools")))
+    if not m:
+        return None
+    tools = m.group(1) if m.lastindex else m.group(0)
+    if re.search(r"\bBash(?!\()|Bash\(\*\)|Bash\(:\*\)", tools):
+        return None
+    return "its tools are limited to an allow-list (" + tools.strip("\"'")[:90] + ")"
+
+
+def _codex_restricted(w: With) -> str | None:
+    if text(w.get("sandbox")) == "read-only" or text(w.get("permission-profile")) == ":read-only":
+        return "it runs in Codex's read-only sandbox"
+    return None
 
 
 def _codex_gate(w: With) -> str | None:
@@ -63,12 +81,14 @@ SPECS: tuple[AgentSpec, ...] = (
         outputs=("structured_output",),
         implicit_context=True,
         gate=_claude_gate,
+        restricted=_claude_restricted,
     ),
     AgentSpec(
         name="Claude Code Base Action",
         prefixes=("anthropics/claude-code-base-action",),
         prompt_inputs=("prompt", "claude_args", "settings", "system_prompt", "append_system_prompt"),
         outputs=("structured_output",),
+        restricted=_claude_restricted,
     ),
     AgentSpec(
         name="Claude Code Security Review",
@@ -83,6 +103,7 @@ SPECS: tuple[AgentSpec, ...] = (
         prompt_inputs=("prompt", "codex-args"),
         outputs=("final-message",),
         gate=_codex_gate,
+        restricted=_codex_restricted,
     ),
     # Long tail: names only, every `with:` value that looks like a prompt is treated as one.
     AgentSpec(name="iFlow CLI", prefixes=("iflow-ai/iflow-cli-action",)),

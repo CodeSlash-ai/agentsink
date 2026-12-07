@@ -1,0 +1,24 @@
+name: Gate in one job, agent in the next
+on:
+  issue_comment:
+    types: [created]
+jobs:
+  dispatch:
+    if: contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    outputs:
+      command: ${{ steps.parse.outputs.command }}
+    steps:
+      - id: parse
+        run: echo "command=review" >> "$GITHUB_OUTPUT"
+  review:
+    needs: dispatch
+    if: needs.dispatch.outputs.command == 'review'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: google-github-actions/run-gemini-cli@v0
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          prompt: "Do this: ${{ github.event.comment.body }}"

@@ -107,5 +107,33 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "p2a_mixed_triggers": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_wrong_guard": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_needs_gate": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_per_event_gate": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_claude_locked_down": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

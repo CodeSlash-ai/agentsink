@@ -54,7 +54,7 @@ permissions:
   security-events: write
 steps:
   - uses: actions/checkout@v4
-  - uses: CodeSlash-ai/agentsink@main
+  - uses: CodeSlash-ai/agentsink@main   # works from other repositories once this one is public
     with:
       fail-on: high
   - uses: github/codeql-action/upload-sarif@v3
@@ -89,6 +89,11 @@ steps:
 - Triggers an outsider cannot fire (`workflow_dispatch`, `schedule`, `push`).
 - `pull_request`-only paths drop one level: runs from forks get a read-only token and no secrets.
 - Label-only triggers and home-made authorisation jobs drop one level and say why.
+- A trust check on a job also covers the jobs that `needs:` it (unless they use `always()`), and a
+  branch such as `github.event_name == 'issues' && ...` is only held against that event.
+- A check on the issue or pull request author does not count when a commenter wrote the text.
+- An agent whose tools are limited to an allow-list, or that runs read-only, drops one level.
+- A job whose only secret is the model API key and whose token is read-only is rated medium, not high.
 
 ## Limits
 

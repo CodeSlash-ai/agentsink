@@ -113,8 +113,20 @@ def _strip_parens(expr: str) -> str:
     return expr
 
 
-def _atom_trusted(atom: str) -> bool:
+# Events whose text is written by someone other than the issue or pull request author.
+_COMMENTER_EVENTS = {"issue_comment", "pull_request_review", "pull_request_review_comment", "discussion_comment",
+                     "commit_comment"}
+_SUBJECT_RE = re.compile(r"github\.event\.(issue|pull_request)\.(author_association|user\.login)|head\.repo\.")
+
+
+_COMMENTER_REF_RE = re.compile(r"github\.event\.(comment|review)\.(author_association|user\.login)|github\.(triggering_)?actor|sender\.login")
+_EVENT_NAME_RE = re.compile(r"github\.event_name\s*==\s*'([\w-]+)'")
+
+
+def _atom_trusted(atom: str, commenters: bool = False) -> bool:
     low = atom.lower()
+    if commenters and _SUBJECT_RE.search(low) and not _COMMENTER_REF_RE.search(low):
+        return False  # vouches for the issue / PR author, but a commenter wrote the text
     if low.startswith("!"):
         return bool(re.fullmatch(r"!\s*github\.event\.pull_request\.head\.repo\.fork", low))
     if "author_association" in low:
@@ -134,33 +146,59 @@ def _atom_trusted(atom: str) -> bool:
     return False
 
 
-def _trusted(expr: str) -> bool:
+def _trusted(expr: str, commenters: bool = False) -> bool:
     expr = _strip_parens(expr)
     ors = _split_top(expr, "||")
     if len(ors) > 1:
-        return all(_trusted(o) for o in ors)
+        return all(_trusted(o, commenters) for o in ors)
     ands = _split_top(expr, "&&")
     if len(ands) > 1:
-        return any(_trusted(a) for a in ands)
-    inner = _strip_parens(expr)
-    if inner != expr:
-        return _trusted(inner)
-    return _atom_trusted(expr)
+        return any(_trusted(a, commenters) for a in ands)
+    return _atom_trusted(expr, commenters)
 
 
-def trust_gate(cond) -> str | None:
-    """Reason text when an `if:` only lets trusted users through on every branch, else None."""
-    if not isinstance(cond, str) or not cond.strip():
-        return None
+def _body(cond) -> str:
+    if not isinstance(cond, str):
+        return ""
     body = cond.strip()
     m = EXPR_RE.fullmatch(body)
-    if m:
-        body = m.group(1)
-    if body.strip().lower() == "false":
+    return m.group(1).strip() if m else body
+
+
+def gated_events(cond, triggers) -> set[str]:
+    """Events on which this `if:` lets only trusted users through (or never runs at all).
+
+    A branch of the form `github.event_name == 'issues' && ...` is only held against that event,
+    so one condition can guard comments while leaving newly opened issues open.
+    """
+    body = _body(cond)
+    if not body:
+        return set()
+    if body.lower() == "false":
+        return set(triggers)
+    branches = _split_top(_strip_parens(body), "||")
+    gated = set()
+    for event in triggers:
+        relevant = []
+        for b in branches:
+            named = _EVENT_NAME_RE.findall(b)
+            if not named or event in named:
+                relevant.append(b)
+        if all(_trusted(b, event in _COMMENTER_EVENTS) for b in relevant):
+            gated.add(event)
+    return gated
+
+
+def trust_gate(cond, triggers=()) -> str | None:
+    """Reason text when an `if:` only lets trusted users through on every external event, else None."""
+    body = _body(cond)
+    if not body:
+        return None
+    if body.lower() == "false":
         return "`if: false` means this never runs"
-    if _trusted(body):
-        return "`if:` only lets trusted users through (" + " ".join(body.split())[:80] + ")"
-    return None
+    external = set(triggers) & EXTERNAL_EVENTS
+    ok = external <= gated_events(cond, external) if external else _trusted(body)
+    return "`if:` only lets trusted users through (" + " ".join(body.split())[:80] + ")" if ok else None
 
 
 _SOFT_RE = re.compile(

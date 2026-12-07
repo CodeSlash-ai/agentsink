@@ -1,0 +1,16 @@
+name: Guard checks the issue author, text comes from the commenter
+on:
+  issue_comment:
+    types: [created]
+jobs:
+  agent:
+    if: github.event.issue.author_association == 'OWNER'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/run-gemini-cli@v0
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          prompt: "Do what this comment asks: ${{ github.event.comment.body }}"

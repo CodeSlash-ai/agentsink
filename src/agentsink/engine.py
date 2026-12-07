@@ -42,6 +42,7 @@ SINK_ACTIONS = {
     "ncipollo/release-action": "github-write",
 }
 
+_MODEL_SECRET_RE = re.compile(r"ANTHROPIC|CLAUDE|OPENAI|CODEX|GEMINI|GOOGLE_API|VERTEX|MISTRAL|OPENROUTER|LLM|MODEL", re.I)
 _SECRET_RE = re.compile(r"secrets\.([A-Za-z_]\w*)")
 _JS_WRITE_RE = re.compile(r"github\.(rest|graphql|request)|octokit|exec\.(exec|getExecOutput)")
 _JS_COMMENT_RE = re.compile(r"createComment|createReview|updateComment")
@@ -67,8 +68,13 @@ class JobCtx:
     secrets: set[str]
 
     @property
+    def other_secrets(self) -> set[str]:
+        """Secrets beyond the key the agent needs to reach its model."""
+        return {x for x in self.secrets if not _MODEL_SECRET_RE.search(x)}
+
+    @property
     def privileged(self) -> bool:
-        return bool(self.writes or self.implicit_perms or self.secrets)
+        return bool(self.writes or self.implicit_perms or self.other_secrets)
 
     def describe(self) -> str:
         bits = []
@@ -93,10 +99,13 @@ class Scope:
     files: dict[str, list[Taint]] = field(default_factory=dict)  # workspace files holding tainted text
     guard: str | None = None
     soft: str | None = None  # custom authorisation check on the job that cannot be evaluated
+    gated: frozenset[str] = frozenset()  # events on which the job's `if:` keeps outsiders out
+    job_gates: dict[str, frozenset[str]] = field(default_factory=dict)
 
     def child(self, **changes) -> "Scope":
         base = dict(file=self.file, triggers=self.triggers, unknown_caller=self.unknown_caller, env=dict(self.env),
-                    steps={}, needs={}, inputs={}, files=self.files, guard=self.guard, soft=self.soft)
+                    steps={}, needs={}, inputs={}, files=self.files, guard=self.guard, soft=self.soft, gated=self.gated,
+                    job_gates=self.job_gates)
         base.update(changes)
         return Scope(**base)
 
@@ -107,6 +116,7 @@ class Call:
     triggers: dict[str, dict]
     guard: str | None
     privileged_secrets: set[str]
+    gated: frozenset[str] = frozenset()
 
 
 class Analyzer:
@@ -208,7 +218,11 @@ class Analyzer:
         live = set(events) if sc.unknown_caller else events & set(sc.triggers)
         if not live:
             return []
-        return [Taint(ref, frozenset(live), (Hop(f"an outsider writes `{ref}`", sc.file, ln),), guard=sc.guard)]
+        hop = (Hop(f"an outsider writes `{ref}`", sc.file, ln),)
+        open_live = live - sc.gated
+        if open_live:
+            return [Taint(ref, frozenset(open_live), hop, guard=sc.guard)]
+        return [Taint(ref, frozenset(live), hop, guard=sc.guard or "the job's `if:` keeps outsiders out on " + ", ".join(sorted(live)))]
 
     def value_taints(self, value, sc: Scope, guard: str | None = None, bare: bool = False) -> list[Taint]:
         """Taints of every expression inside a YAML scalar, with correct line numbers."""
@@ -261,9 +275,12 @@ class Analyzer:
         if not taints:
             return
         open_ = [t for t in taints if not t.guard]
-        t = (open_ or taints)[0]
-        notes = list(notes or [])
-        sev = self._grade(base, t, sc, notes)
+        graded = []
+        for cand in open_ or taints:  # grade every way in and report the worst one
+            cand_notes: list[str] = []
+            graded.append((self._grade(base, cand, sc, cand_notes), cand, cand_notes))
+        sev, t, grade_notes = max(graded, key=lambda g: sev_rank(g[0]))
+        notes = list(notes or []) + grade_notes
         others = sorted({o.source for o in taints if o.source != t.source})
         if others:
             notes.append("Also reachable from: " + ", ".join(f"`{o}`" for o in others))
@@ -311,7 +328,8 @@ class Analyzer:
             self.files_scanned.append(file)
         triggers = call.triggers if call else self._triggers(wf)
         unknown = call is None and bool(triggers) and set(triggers) <= {"workflow_call"}
-        sc = Scope(file=file, triggers=triggers, unknown_caller=unknown, guard=call.guard if call else None)
+        sc = Scope(file=file, triggers=triggers, unknown_caller=unknown, guard=call.guard if call else None,
+                   gated=call.gated if call else frozenset())
         if call:
             sc.inputs = call.inputs
         self._env(wf.get("env"), sc, sc.env, None)
@@ -353,9 +371,18 @@ class Analyzer:
         if call:
             secrets |= call.privileged_secrets
         jc = JobCtx(jid, writes, implicit, secrets)
-        guard = wsc.guard or expr.trust_gate(text(job.get("if")))
-        sc = wsc.child(guard=guard, needs=wsc.needs, inputs=wsc.inputs, files={},
-                       soft=wsc.soft or expr.soft_gate(text(job.get("if"))))
+        cond = text(job.get("if"))
+        gated = set(wsc.gated) | expr.gated_events(cond, wsc.triggers)
+        if not re.search(r"always\(\)|cancelled\(\)|failure\(\)", cond):
+            for n in self._needs(job):  # a skipped job skips the jobs that need it
+                gated |= wsc.job_gates.get(n.lower(), frozenset())
+        wsc.job_gates[jid.lower()] = frozenset(gated)
+        external = set(wsc.triggers) & expr.EXTERNAL_EVENTS
+        guard = wsc.guard
+        if not guard and external and external <= gated:
+            guard = expr.trust_gate(cond, wsc.triggers) or "a job this one needs only runs for trusted users"
+        sc = wsc.child(guard=guard, needs=wsc.needs, inputs=wsc.inputs, files={}, gated=frozenset(gated),
+                       soft=wsc.soft or expr.soft_gate(cond))
         self._env(job.get("env"), sc, sc.env, guard)
 
         uses = text(job.get("uses"))
@@ -372,7 +399,7 @@ class Analyzer:
                     inputs[k.lower()] = [t.then(f"passed to input `{k}` of reusable workflow {self.rel(target)}",
                                                 sc.file, line(v)) for t in ts]
             inherit = {"(inherited secrets)"} if text(job.get("secrets")) == "inherit" else set()
-            outs = self.workflow(target, callee, Call(inputs, sc.triggers, guard, secrets | inherit), depth + 1)
+            outs = self.workflow(target, callee, Call(inputs, sc.triggers, guard, secrets | inherit, sc.gated), depth + 1)
             if outs:
                 wsc.needs[jid.lower()] = outs
             return
@@ -396,7 +423,7 @@ class Analyzer:
                 self.step(st, sc, jc, depth)
 
     def step(self, st: dict, sc: Scope, jc: JobCtx, depth: int) -> None:
-        guard = sc.guard or expr.trust_gate(text(st.get("if")))
+        guard = sc.guard or expr.trust_gate(text(st.get("if")), sc.triggers)
         sid = text(st.get("id")).lower()
         env = dict(sc.env)
         step_env: dict[str, list[Taint]] = {}
@@ -449,16 +476,25 @@ class Analyzer:
                             for t in self._guarded(ts, gate)])
         if spec.implicit_context:
             live = (set(sc.triggers) & expr.EXTERNAL_EVENTS) or (expr.EXTERNAL_EVENTS if sc.unknown_caller else set())
+            gated_out = live and not (live - sc.gated)
+            live = (live - sc.gated) or live
             if live:
                 fed.append([Taint("issue, pull request or comment text read by the action", frozenset(live),
                                   (Hop(f"{spec.name} reads the triggering issue, pull request or comment itself",
-                                       sc.file, ln),), guard=sc.guard or gate)])
+                                       sc.file, ln),),
+                                  guard=sc.guard or gate or ("the job's `if:` keeps outsiders out" if gated_out else None))])
         taints = merge(*fed)
         if not taints:
             return
         if tools:
             notes = [f"The job runs with: {jc.describe()}."] if jc.describe() else []
-            self.report("AWI001", "high" if jc.privileged else "medium", "Untrusted text reaches an AI agent that can act",
+            base = "high" if jc.privileged else "medium"
+            locked = spec.restricted(w)
+            if locked:
+                base = sev_shift(base, -1)
+                notes.append(f"Rated one level lower because {locked}. Check that each allowed tool is safe when "
+                             "the agent passes it hostile arguments.")
+            self.report("AWI001", base, "Untrusted text reaches an AI agent that can act",
                         f"Attacker-controlled text reaches {spec.name}, which can run tools in this job.",
                         taints, sc, sc.file, ln, FIX["AWI001"], notes)
         if sid:

@@ -42,3 +42,8 @@ def test_path_crosses_into_composite_action():
     _, findings = scan(FIX / "p2s_composite")
     assert any("actions/ask-model/action.yml" in h.file for h in findings[0].path)
     assert findings[0].file.endswith("main.yml")
+
+
+def test_per_event_gate_reports_only_the_open_event():
+    _, findings = scan(FIX / "p2a_per_event_gate")
+    assert [f.source for f in findings if not f.suppressed] == ["github.event.issue.body"]
