@@ -54,7 +54,7 @@ permissions:
   security-events: write
 steps:
   - uses: actions/checkout@v4
-  - uses: CodeSlash-ai/agentsink@main   # works from other repositories once this one is public
+  - uses: CodeSlash-ai/agentsink@main
     with:
       fail-on: high
   - uses: github/codeql-action/upload-sarif@v3
@@ -115,3 +115,7 @@ uv venv .venv && uv pip install -p .venv/bin/python -e '.[dev]'
 
 Each directory under `tests/fixtures/` is a small repository; `expected.json` says which rules must
 fire and whether the scan must fail.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
