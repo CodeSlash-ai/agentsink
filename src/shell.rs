@@ -167,6 +167,24 @@ fn command_only(rhs: &str) -> bool {
     rx!(r"^\S+\s+\S").is_match(rhs) && !rhs.starts_with('"')
 }
 
+/// Is tainted text run as code on this line? Piped into a shell or handed to `xargs <command>`
+/// counts wherever it sits; for `eval`, `bash -c`, `python -c` and the like it has to come after
+/// the construct, because text that is only piped in as data is not executed.
+fn runs_tainted(text: &str, tv: &TMap, files: &TMap) -> bool {
+    if rx!(r"\|\s*(?:sudo\s+)?(?:bash|sh|zsh)\b|\bxargs\s+(?:-\S+\s+)*[A-Za-z./]").is_match(text) {
+        return true;
+    }
+    let Some(m) = rx!(concat!(
+        r"\beval\b|\b(?:bash|sh|zsh|dash)\s+(?:-\w+\s+)*-c\b|\bsource\s",
+        r"|\bpython3?\s+-c\b|\bnode\s+-e\b|\bperl\s+-e\b"
+    ))
+    .find(text) else {
+        return false;
+    };
+    let rest = &text[m.end..];
+    var_names(rest).iter().any(|n| tv.contains(n)) || files.iter().any(|(f, _)| mentions_file(rest, f))
+}
+
 fn command_position(text: &str, tv: &TMap) -> bool {
     rx!(r#"^\s*"?\$\{?([A-Za-z_]\w*)\}?"?(?:\s|$)"#).find(text).and_then(|m| m.get(1)).map(|v| tv.contains(v)).unwrap_or(false)
 }
@@ -404,13 +422,7 @@ pub fn analyze(
             });
         }
         if !via_var.is_empty() && !agentish && !in_body {
-            let found: Option<(&'static str, &str)> = if rx!(concat!(
-                r"\beval\b|\b(?:bash|sh|zsh|dash)\s+(?:-\w+\s+)*-c\b|\|\s*(?:sudo\s+)?(?:bash|sh|zsh)\b|\bsource\s|\bxargs\b",
-                r"|\bpython3?\s+-c\b|\bnode\s+-e\b|\bperl\s+-e\b"
-            ))
-            .is_match(text)
-                || command_position(text, &tv)
-            {
+            let found: Option<(&'static str, &str)> = if runs_tainted(text, &tv, &files) || command_position(text, &tv) {
                 Some(("shell-exec", "run as a command"))
             } else if rx!(r"\bgh\s+(?:issue|pr)\s+(?:comment|review)\b|\bgh\s+api\b[^\n]*/comments\b").is_match(text) {
                 Some(("comment", "posted as a comment"))

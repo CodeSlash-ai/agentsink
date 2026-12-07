@@ -3,7 +3,7 @@
 Run on 7 December 2026 with agentsink 0.2.0 (the Rust version), ci-agent-audit 0.1.4 and agentic-actions-guard 1.10.39.
 Aikido's Opengrep rules were not run.
 
-**Read this first.** The 44 labelled cases were written or chosen by the authors of agentsink while building
+**Read this first.** The 45 labelled cases were written or chosen by the authors of agentsink while building
 it (five are minimised from real public workflows, see section 4), and the "safe" labels are our judgement. The table shows how the three tools behave on these
 patterns. It is not an independent benchmark, and it says nothing about patterns we did not think of.
 
@@ -59,11 +59,12 @@ be exploited.
 | safe_inference_comment | safe | clean | **flagged** | **flagged** |
 | safe_needs_gate | safe | clean | clean | **flagged** |
 | safe_script_answer_args | safe | clean | clean | clean |
+| safe_script_crew_readonly | safe | clean | clean | clean |
 | safe_script_payload_gated | safe | clean | clean | clean |
 | safe_static_prompt | safe | clean | **flagged** | **flagged** |
 | write_label_env | safe | clean | **flagged** | **flagged** |
 
-| | Caught (of 28) | Missed | False alarms (of 16) |
+| | Caught (of 28) | Missed | False alarms (of 17) |
 |---|---|---|---|
 | agentsink | 28 | 0 | 0 |
 | ci-agent-audit | 17 | 11 | 8 |
@@ -127,12 +128,15 @@ agentsink fails at "high" and both other scanners pass?
 Counting rule, fixed before searching:
 
 - The case comes from a public repository found by GitHub code search, not from our imagination.
-- Both other scanners exit 0 at `--fail-on high` on the repository's unmodified `.github` folder
-  (plus `scripts/` where fetched), and again on the minimised copy kept here.
+- Both other scanners exit 0 at `--fail-on high` on the unmodified files, and again on the minimised
+  copy kept here. For three cases that was the `.github` folder; for the two agent cases, whose
+  code lives outside it, the whole repository at its latest commit. All five were re-run as finally
+  fetched.
 - agentsink exits 1 at the default threshold on both.
 - The path was read by hand in the workflow and the script, and an outsider can start it.
 - Repositories are not named. Each fixture keeps the real structure and names of steps, cut down
-  to the lines on the path.
+  to the lines on the path. Rename them before this repository is made public, and re-run the
+  other scanners afterwards, because names feed a keyword matcher.
 
 | Fixture | What an outsider does | Path | agentsink | ci-agent-audit | agentic-actions-guard |
 |---|---|---|---|---|---|
@@ -140,14 +144,17 @@ Counting rule, fixed before searching:
 | `real_script_answer_to_exec` | writes an issue that a maintainer labels | a Node script sends the issue body to a model and interpolates the answer into an `execSync` shell command | high | clean | clean |
 | `real_script_answer_to_shell` | opens an issue containing a trigger word | a Node script asks a model for a fix; its summary is pasted into a shell step by `${{ }}`, in a job that pushes to the default branch | critical | clean | clean |
 | `real_script_agent_framework` | opens an issue | a Python script fetches the issue through the API and gives it to a framework agent with shell and file tools; default token | high | clean | clean |
-| `real_script_crew_agents` | opens an issue | a Python script fetches the issue and gives it to a crew of agents whose tools commit files and open pull requests; default token | high | clean | clean |
+| `real_script_crew_agents` | opens an issue | a Python script fetches the issue and gives it to a crew of agents whose tools commit files and open pull requests; the branch to commit to is an argument the model chooses, so it can be the default branch; default token | high | clean | clean |
 
 How they were found: GitHub code search for CI scripts that read issue, comment or pull
 request text and call a model or start an agent (seven rounds of queries, 7 December 2026), then
 the `.github` folder of every hit. That gave 2,895 repositories. ci-agent-audit passes 2,318 of
 them, agentic-actions-guard 317, and both pass 281. agentsink fails 5 of those 281 at high, each
 read by hand; one more it flagged was a false alarm of ours (a model answer written into a quoted
-heredoc) and was fixed rather than counted. The other 275 were skimmed, not audited: most run
+heredoc) and was fixed rather than counted. Across all 2,895 repositories the final build raises
+high findings in about 80; seven of the script and model-call findings were read by hand and
+three were false alarms of ours (a bare `xargs` used to trim text, and `python -c` fed the text
+only on standard input), since fixed. The rest of those findings have not been read. The other 275 were skimmed, not audited: most run
 only on push, schedule or manual dispatch, post a comment and nothing else, or check the author
 themselves.
 
