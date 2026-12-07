@@ -206,6 +206,10 @@ pub fn gh_fetch(line: &str) -> Option<&'static str> {
     if rx!(r"\bgh\s+pr\s+diff\b").is_match(line) {
         return Some("gh pr diff");
     }
+    // logs of a run that executed a pull request's code hold whatever that code printed
+    if rx!(r"\bgh\s+run\s+view\b[^|;&\n]*--log|\bgh\s+run\s+download\b").is_match(line) {
+        return Some("gh run view --log");
+    }
     if let Some(m) = rx!(r"\bgh\s+api\b([^|;&\n]*)").find(line) {
         let rest = m.get(1).unwrap_or("");
         let reads = rx!(r"/(?:issues|pulls)/[^\s/]+(?:/(?:comments|reviews|commits|files))?(?=[\s\x22']|$)|/(?:issues|pulls)/comments/").is_match(rest);

@@ -17,6 +17,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 const MAX_DEPTH: usize = 5;
+/// Key under which a job's file map remembers that the workspace holds a pull request's files.
+const WORKSPACE: &str = "\u{0}workspace";
 
 const FIX_AGENT: &str = "Keep outsiders away from this agent: gate the job on `author_association` being OWNER, MEMBER or COLLABORATOR, or remove the agent's tools, secrets and write permissions and treat what it returns as untrusted.";
 const FIX_CODE: &str = "Never execute model output. Pass it through `env:` and use it as a quoted \"$VAR\" argument, and check it against a fixed allow-list first.";
@@ -812,8 +814,37 @@ impl Analyzer {
         }
     }
 
+    /// Does this step put a pull request's own files in the workspace? On a trigger that carries
+    /// secrets and a write token, an agent that then reads the workspace reads the outsider's files
+    /// (code comments, CLAUDE.md, AGENTS.md and the like) as if they were instructions.
+    fn untrusted_checkout(&self, st: &Y, cx: &Ctx, guard: &Option<String>, ln: usize) -> Option<Taint> {
+        let uses = st.get("uses").text().to_lowercase();
+        let how = if uses.starts_with("actions/checkout") {
+            let with = format!("{} {}", st.get("with").get("ref").text(), st.get("with").get("repository").text());
+            rx!(r"pull_request\.head\.|refs/pull/|github\.head_ref|workflow_run\.head_|merge_commit_sha").is_match(&with).then_some("actions/checkout with the pull request's ref")
+        } else {
+            let run = st.get("run").text();
+            (run.contains("git") || run.contains("gh "))
+                .then(|| rx!(r"\bgh\s+pr\s+checkout\b|\bgit\s+fetch\s+\S+\s+\+?(?:refs/)?pull/|\bgit\s+checkout\s+FETCH_HEAD").is_match(run))
+                .unwrap_or(false)
+                .then_some("a checkout of the pull request's branch")
+        }?;
+        // on pull_request alone a fork's run has no secrets and a read-only token
+        if !cx.unknown_caller && cx.triggers.iter().all(|(k, _)| !expr::is_external(k) || expr::FORK_LIMITED.contains(&k.as_str())) {
+            return None;
+        }
+        let text = format!("{how} puts files written by the pull request's author in the workspace");
+        let mut t = self.event_taint("files of the pull request's branch", text, cx, guard, &cx.file, ln)?;
+        t.events.retain(|e| !expr::FORK_LIMITED.contains(&e.as_str()));
+        (!t.events.is_empty()).then_some(t)
+    }
+
     fn step(&self, st: &Y, cx: &Ctx, lv: &mut Level, files: &mut TMap, jc: &JobCtx, depth: usize) {
         let guard = cx.guard.clone().or_else(|| expr::trust_gate(st.get("if").text(), &trigger_set(&cx.triggers)));
+        let first_line = [st.get("uses").line(), st.get("run").line(), st.line()].into_iter().find(|l| *l > 0).unwrap_or(0);
+        if let Some(t) = self.untrusted_checkout(st, cx, &guard, first_line) {
+            files.insert(WORKSPACE, vec![t]);
+        }
         let sid = st.get("id").text().to_lowercase();
         let mut step_env: TMap = OMap::new();
         self.env_into(st.get("env"), cx, lv, &mut step_env, &guard);
@@ -920,6 +951,14 @@ impl Analyzer {
                 fed.push(vec![t]);
             }
         }
+        if let Some(ws) = files.get(WORKSPACE) {
+            fed.push(
+                guarded(ws.clone(), &gate)
+                    .iter()
+                    .map(|t| t.then(format!("{} works in that checkout and reads its files", spec.name), &cx.file, ln))
+                    .collect(),
+            );
+        }
         let taints = merge(fed.iter().map(|g| &g[..]));
         if taints.is_empty() {
             return;
@@ -972,6 +1011,11 @@ impl Analyzer {
             if !call.tools {
                 continue;
             }
+            let from_tree: Vec<Taint> = files
+                .get(WORKSPACE)
+                .map(|ws| ws.iter().map(|t| t.then(format!("`{}` works in that checkout and reads its files", call.cli), &cx.file, call.line)).collect())
+                .unwrap_or_default();
+            let call_taints = merge2(&call.taints, &from_tree);
             let mut notes = jc.notes();
             if call.unsafe_flags {
                 notes.push("The agent is started with its permission checks switched off.".to_string());
@@ -983,7 +1027,7 @@ impl Analyzer {
                 if jc.privileged() { "high" } else { "medium" },
                 "Untrusted text reaches an AI agent that can act",
                 format!("Attacker-controlled text reaches {what}, which can run tools in this job."),
-                &call.taints,
+                &call_taints,
                 cx,
                 file,
                 call.line,
