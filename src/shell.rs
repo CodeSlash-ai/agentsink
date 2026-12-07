@@ -266,6 +266,20 @@ pub fn analyze(
                 what: None,
             });
             agentish = true;
+        } else if specs::model_api_in(text) {
+            let fed = merge2(&here, &body);
+            produced = fed.iter().map(|t| host.agent_hop(t, "a model API", ln)).collect();
+            res.agents.push(AgentCall {
+                cli: "a model API".to_string(),
+                line: ln,
+                taints: fed,
+                same_line: true,
+                unsafe_flags: false,
+                tools: false,
+                file: None,
+                what: None,
+            });
+            agentish = true;
         } else if let Some(nested) = host.call(text, ln, &tv, &mut files, &here) {
             res.agents.extend(nested.agents);
             res.sinks.extend(nested.sinks);

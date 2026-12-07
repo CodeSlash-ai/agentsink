@@ -220,5 +220,11 @@
       "AWI002",
       "AWI003"
     ]
+  },
+  "p2s_inline_model_api": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
   }
 }

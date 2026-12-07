@@ -211,3 +211,17 @@ mod tests {
         }
     }
 }
+
+/// A model called over HTTP from a shell line (`curl https://api.groq.com/...`): no tools, but
+/// what comes back is the model's answer.
+pub fn model_api_in(text: &str) -> bool {
+    rx!(r"\b(?:curl|wget|http|https|xh)\b").is_match(text)
+        && rx!(concat!(
+            r"api\.anthropic\.com|api\.openai\.com|generativelanguage\.googleapis\.com|models\.github\.ai|models\.inference\.ai\.azure\.com",
+            r"|openrouter\.ai/api|api\.groq\.com|api\.deepseek\.com|api\.mistral\.ai|api\.together\.(?:xyz|ai)|api\.perplexity\.ai|api\.x\.ai",
+            r"|api\.cohere\.(?:ai|com)|api\.fireworks\.ai|dashscope\.aliyuncs\.com|api\.cerebras\.ai|open\.bigmodel\.cn",
+            r"|/v1/chat/completions|/chat/completions\b|/v1/messages\b|/v1/responses\b|/v1/completions\b|:generateContent\b|/api/generate\b|/api/chat\b"
+        ))
+        .is_match(text)
+}
+
