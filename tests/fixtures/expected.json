@@ -524,5 +524,17 @@
   "safe_commit_log_hashes_only": {
     "vulnerable": false,
     "rules": []
+  },
+  "p2a_ghaw_roles_read": {
+    "vulnerable": true,
+    "rules": [
+      "AWI005"
+    ]
+  },
+  "p2a_ghaw_heredoc_config": {
+    "vulnerable": true,
+    "rules": [
+      "AWI005"
+    ]
   }
 }
