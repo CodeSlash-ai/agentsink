@@ -224,8 +224,24 @@ pub fn analyze(
     // Text fetched at run time on the lines read so far.
     let mut fetched: Vec<Taint> = Vec::new();
 
+    // Delimiter of the heredoc whose body is being read: its lines are text, not commands.
+    let mut heredoc: Option<String> = None;
+
     for (idx, (offset, text)) in lines.iter().enumerate() {
         let stripped = text.trim();
+        let in_body = match &heredoc {
+            Some(d) if stripped == d => {
+                heredoc = None;
+                continue;
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if !in_body {
+            if let Some(hm) = rx!(r#"(?<!<)<<-?(?!<)\s*['"]?([A-Za-z_]\w*)['"]?"#).find(text) {
+                heredoc = hm.get(1).map(|d| d.to_string());
+            }
+        }
         if stripped.is_empty() || stripped.starts_with('#') {
             continue;
         }
@@ -387,7 +403,7 @@ pub fn analyze(
                 file: None,
             });
         }
-        if !via_var.is_empty() && !agentish {
+        if !via_var.is_empty() && !agentish && !in_body {
             let found: Option<(&'static str, &str)> = if rx!(concat!(
                 r"\beval\b|\b(?:bash|sh|zsh|dash)\s+(?:-\w+\s+)*-c\b|\|\s*(?:sudo\s+)?(?:bash|sh|zsh)\b|\bsource\s|\bxargs\b",
                 r"|\bpython3?\s+-c\b|\bnode\s+-e\b|\bperl\s+-e\b"

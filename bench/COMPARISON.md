@@ -111,6 +111,40 @@ hand it to an agent with tools; each new finding was read by hand.
 Time for the 99 repositories, one process per repository on the same machine: agentsink 3.5 s
 (the earlier Python version took 20.4 s), ci-agent-audit 20 s, agentic-actions-guard 24 s.
 
+## 4. Real workflows the other two scanners pass
+
+Sections 1 to 3 use cases we wrote ourselves. This section asks a harder question: are there real
+public workflows with a path from an outsider to code execution or to an agent with tools that
+agentsink fails at "high" and both other scanners pass?
+
+Counting rule, fixed before searching:
+
+- The case comes from a public repository found by GitHub code search, not from our imagination.
+- Both other scanners exit 0 at `--fail-on high` on the repository's unmodified `.github` folder
+  (plus `scripts/` where fetched), and again on the minimised copy kept here.
+- agentsink exits 1 at the default threshold on both.
+- The path was read by hand in the workflow and the script, and an outsider can start it.
+- Repositories are not named. Each fixture keeps the real structure and names of steps, cut down
+  to the lines on the path.
+
+REAL_ROWS
+
+How they were found: REAL_METHOD
+
+What this shows, and its limits:
+
+- All of these have the same shape. The workflow file names no AI product, so a scanner that reads
+  only workflow YAML sees an ordinary script step. The model call, or the agent, is inside the
+  script. agentsink reads the script.
+- agentic-actions-guard passes them because the job contains none of its AI keywords, not because
+  it judged the path safe. It fails most other repositories in the harvest on keywords alone, so
+  the set where both pass is small by construction.
+- This is a search result, not a rate. Nothing here says how common the pattern is.
+- Candidates that were looked at and not counted: a model whose verdict merges pull requests
+  (reachable only from branches of the same repository), agents with their own membership check,
+  and agents behind a reusable workflow in another repository that the other scanners do flag when
+  given that repository.
+
 ## What this does and does not show
 
 - On these cases the other two scanners catch most vulnerable workflows. Each misses four or five,
