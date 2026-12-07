@@ -1,0 +1,22 @@
+name: t
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: write
+  issues: write
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: ctx
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BODY=$(gh issue view ${{ github.event.issue.number }} --json body -q .body)
+          echo "body<<EOF" >> "$GITHUB_OUTPUT"; echo "$BODY" >> "$GITHUB_OUTPUT"; echo "EOF" >> "$GITHUB_OUTPUT"
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: "Handle: ${{ steps.ctx.outputs.body }}"

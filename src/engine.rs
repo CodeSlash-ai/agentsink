@@ -1590,9 +1590,29 @@ impl Analyzer {
                 }
             }
         }
+        // The other way round for text the author wrote and a step fetched: where the author is the
+        // one who started the run (an issue or pull request event, not a comment on it), the
+        // action's check on that person does vouch for it.
+        let mut behind_commenter = false;
+        if let Some(own) = gate.as_ref() {
+            for t in taints.iter_mut() {
+                let by_author = !t.events.is_empty() && t.events.iter().all(|e| matches!(e.as_str(), "issues" | "pull_request" | "pull_request_target"));
+                if t.guard.is_none() && (t.source == FETCHED || t.source == PR_FILES) && by_author {
+                    t.guard = Some(own.clone());
+                }
+            }
+            // what is left open is the author's text on runs a checked commenter started
+            let open: Vec<&Taint> = taints.iter().filter(|t| t.guard.is_none()).collect();
+            behind_commenter = !open.is_empty()
+                && open.iter().all(|t| (t.source == FETCHED || t.source == PR_FILES) && !t.events.is_empty() && !t.events.is_subset(&cx.gated) && t.events.iter().all(|e| e != "stored"));
+        }
         if tools {
             let mut notes = jc.notes();
             let mut base = if jc.privileged() { "high" } else { "medium" };
+            if behind_commenter {
+                base = sev_shift(base, -1);
+                notes.push("The action only runs for a commenter or reviewer with write access; the issue or pull request it is then handed was still written by its author.".to_string());
+            }
             if let Some(locked) = spec.restricted(with) {
                 base = sev_shift(base, -1);
                 notes.push(format!("Rated one level lower because {locked}. Check that each allowed tool is safe when the agent passes it hostile arguments."));

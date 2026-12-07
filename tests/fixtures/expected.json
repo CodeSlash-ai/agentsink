@@ -542,5 +542,15 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "p2a_fetch_then_action_on_comment": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_fetch_then_action_on_issue": {
+    "vulnerable": false,
+    "rules": []
   }
 }
