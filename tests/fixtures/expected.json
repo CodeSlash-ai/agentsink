@@ -434,7 +434,7 @@
   "p2a_ghaw_open_to_all": {
     "vulnerable": true,
     "rules": [
-      "AWI001"
+      "AWI005"
     ]
   },
   "safe_ghaw_role_checked": {

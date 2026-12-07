@@ -123,6 +123,9 @@ steps:
 | AWI001 | Outsider text reaches the prompt of an agent that has tools in the job. |
 | AWI002 | The answer of an agent that read outsider text is executed: pasted into a `run:` script or `actions/github-script`, passed to `eval` / `bash -c`, or written to `$GITHUB_ENV`. |
 | AWI003 | The answer of an agent that read outsider text is passed to something that writes: `gh`, git, a network request, or an action such as create-pull-request. Comment-only uses are rated low. |
+| AWI004 | A workflow posts an agent mention (`@claude ...`) as a comment under a personal or app token, for an item outsiders can open. The comment starts the agent's own workflow as a trusted user. |
+| AWI005 | A compiled GitHub Agentic Workflow (gh-aw) that anyone can start, graded by the writes its agent may ask for. |
+| AWI101–AWI111 | Configuration notes, medium at most, so they never fail a scan at the default threshold: permission checks switched off (101), an agent open to every user (102), an unpinned agent action (103), a broad token on an outsider trigger (104), no egress block (105), an unpinned MCP server (106), a checkout that keeps credentials (107), `pull_request_target` (108), a privileged `workflow_run` (109), a push to the default branch after an agent (110), an agent workflow in another repository that the scan cannot read (111). |
 
 ## What it follows
 
@@ -151,6 +154,25 @@ steps:
 - Agent actions: GitHub AI Inference, Gemini CLI, Claude Code Action, Claude Code Base Action,
   Claude Code Security Review, OpenAI Codex Action, plus a short list of others by name.
 - Agent command-line tools started from `run:` (`claude`, `gemini`, `codex`, `aider`, `goose`, ...).
+- Compiled GitHub Agentic Workflows (`gh aw compile` output, `*.lock.yml`). The agent sits behind a
+  firewall wrapper and generated jobs, so agentsink reads what the compiler writes in fixed places:
+  the triggers, whether activation checks the actor's role, the engine, the allowed tools, the safe
+  outputs and the agent job's permissions. A workflow anyone can start is reported, graded by what
+  its agent can ask for; a role-checked one is kept as a guarded path.
+- An issue or pull request read back through the API in `actions/github-script` (`issues.get`,
+  `pulls.get`, `listComments`) and passed on through `core.setOutput` or the return value.
+- A scheduled agent whose prompt sends it through the open issues or pull requests (`gh pr list`,
+  `gh issue list`, `gh search`): nobody starts the job, but the agent reads what anyone wrote.
+- Files left by the run that triggered a `workflow_run` workflow, when a fork's pull request can
+  start that run; `repository_dispatch` payloads; an agent that is given only the number or URL of
+  the issue, pull request or comment.
+- Programs written inline in a step (heredocs, `python -c`, `node -e`) that call a model or run
+  its answer.
+- A model verdict that reaches an approve or merge command.
+- Commit messages read with `git log`, as a low-trust source (two levels down): outside
+  contributors wrote some of them.
+- An agent that handles a dependency bot's pull requests in a job that can approve or merge: the
+  pull request quotes release notes written upstream.
 
 ## What lowers or removes a finding
 
@@ -172,6 +194,15 @@ steps:
 - A condition on an output of another job that checks who is asking (an allow-list, a permission
   lookup) is treated like a home-made authorisation job.
 - An agent whose tools are limited to an allow-list, or that runs read-only, drops one level.
+- An agent command started without any tool grant (`claude -p` with no `--allowedTools` and no
+  permission mode, the Copilot CLI without `--allow-tool`, Codex in its read-only sandbox,
+  `--tools ""`) drops one or two levels, and the note says why.
+- A step that only runs when an earlier permission-lookup or approval step said so, a check in the
+  job that calls a reusable workflow, and a merged pull request are treated like home-made
+  authorisation: at most one level down, never below medium.
+- A label counts only when the job runs on the labelling itself. A job that tests for the label's
+  presence and also runs when the author pushes commits or edits the text gets no reduction.
+- Text that arrives with a push, and counters, costs and run states among an agent's outputs.
 - A job whose only secret is the model API key and whose token is read-only is rated medium, not high.
 
 ## Limits
@@ -183,22 +214,27 @@ steps:
   script, a Makefile target, a path built at run time, a JavaScript action's `dist/index.js`) is not read.
 - Python and JavaScript are summarised, not traced: when a program starts an agent and also reads a
   tainted input, the scanner assumes the two are connected and marks the finding medium confidence.
-  A model called from code written inline in a `run:` block is not seen.
 - A called shell script is given every tainted variable of the calling step, exported or not.
 - Shell reading is line-based. It does not understand functions or loops over data.
 - Issues listed from another repository (`--repo "$OTHER"`) are not assumed to be open to outsiders.
 - A check done inside a called script (a permission lookup, a fork test) is not seen.
-- In `actions/github-script`, `context.payload` is followed line by line into `core.setOutput` and
-  `return` only; text the script fetches through the API is not.
+- In `actions/github-script`, `context.payload` and API reads are followed into `core.setOutput` and
+  `return` only, not into files the script writes.
+- A workflow that drives megabytes of shell reaches the script budget (`--script-budget`): from
+  there on only the scripts the workflow calls directly are read. The report says when this happens.
+- Agents started through a wrapper the scanner does not know (a project's own binary, a command
+  named in a repository variable) are not seen.
+- A gh-aw finding rates what the agent may ask for. It does not weigh that system's own output
+  sanitising and threat-detection pass.
 - A file written in one job and downloaded as an artifact in another is not followed.
 - Actions outside the list above are not recognised as agents.
-- It cannot see what tools an agent's own settings allow, so AWI001 says the agent is exposed, not that it is exploitable.
+- It reads the tool flags on the command line and Claude Code's settings files, not every way an agent can be configured, so AWI001 says the agent is exposed, not that it is exploitable.
 - A clean report does not mean a workflow is safe.
 
 ## How it compares
 
-See [bench/COMPARISON.md](bench/COMPARISON.md) for a run against ci-agent-audit and agentic-actions-guard,
-with its caveats.
+See [bench/COMPARISON.md](bench/COMPARISON.md) for runs against thirteen other open-source scanners,
+with their caveats.
 
 ## Development
 

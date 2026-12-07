@@ -18,7 +18,7 @@ const HEAVY: [&str; 12] = [
     "create_pull_request",
     "push_to_pull_request_branch",
     "dispatch_workflow",
-    "call_workflow",
+    "push_repo_memory",
     "assign_to_agent",
     "create_agent_session",
     "create_agent_task",
@@ -30,7 +30,7 @@ const HEAVY: [&str; 12] = [
 ];
 
 /// Safe outputs that only report on the run itself.
-const BOOKKEEPING: [&str; 12] = [
+const BOOKKEEPING: [&str; 11] = [
     "noop",
     "missing_tool",
     "missing_data",
@@ -39,7 +39,6 @@ const BOOKKEEPING: [&str; 12] = [
     "report_missing_data",
     "create_report_incomplete_issue",
     "mentions",
-    "mention_owners",
     "threat_detection",
     "max_bot_mentions",
     "upload_artifact",
@@ -54,12 +53,35 @@ fn line_of(text: &str, needle: &str) -> usize {
     text.lines().position(|l| l.contains(needle)).map(|i| i + 1).unwrap_or(0)
 }
 
-/// Names of the safe outputs switched on, read from the JSON the compiler embeds.
-fn safe_outputs(text: &str) -> Vec<String> {
-    let Some(m) = rx!(r#"GH_AW_SAFE_OUTPUTS_CONFIG:\s*"((?:[^"\\\n]|\\.)*)""#).find(text) else { return Vec::new() };
-    let Ok(inner) = serde_json::from_str::<String>(&format!("\"{}\"", m.get(1).unwrap_or(""))) else { return Vec::new() };
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&inner) else { return Vec::new() };
-    map.keys().cloned().collect()
+/// Names of the safe outputs switched on, read from the JSON the compiler embeds. Compilers have
+/// written it three ways: a double-quoted value, a single-quoted value, and a heredoc into
+/// `safeoutputs/config.json`. None when no form is found.
+fn safe_outputs(text: &str) -> Option<Vec<String>> {
+    let keys = |json: &str| match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(serde_json::Value::Object(map)) => Some(map.keys().cloned().collect::<Vec<String>>()),
+        _ => None,
+    };
+    for name in ["GH_AW_SAFE_OUTPUTS_CONFIG", "GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG"] {
+        if let Some(m) = rx!(&format!(r#"{name}:\s*"((?:[^"\\\n]|\\.)*)""#)).find(text) {
+            if let Some(k) = serde_json::from_str::<String>(&format!("\"{}\"", m.get(1).unwrap_or(""))).ok().and_then(|inner| keys(&inner)) {
+                return Some(k);
+            }
+        }
+        if let Some(m) = rx!(&format!(r"{name}:\s*'(\{{[^\n]*\}})'")).find(text) {
+            if let Some(k) = keys(&m.get(1).unwrap_or("").replace("''", "'")) {
+                return Some(k);
+            }
+        }
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, l) in lines.iter().enumerate() {
+        if l.contains("config.json") && l.contains("<<") {
+            if let Some(k) = lines.get(i + 1).map(|n| n.trim()).filter(|n| n.starts_with('{')).and_then(keys) {
+                return Some(k);
+            }
+        }
+    }
+    None
 }
 
 pub fn check(an: &Analyzer, file: &str, text: &str, wf: &Y, triggers: &[String]) {
@@ -77,28 +99,22 @@ pub fn check(an: &Analyzer, file: &str, text: &str, wf: &Y, triggers: &[String])
         .unwrap_or_else(|| "agent".to_string());
     // the activation gate: a role lookup, or a condition on who wrote the triggering text
     let roles = rx!(r#"GH_AW_REQUIRED_ROLES:\s*"?([\w, -]+)"#).find(text).and_then(|m| m.get(1).map(|s| s.trim().to_string()));
-    let checked = text.contains("check_membership") && roles.as_deref().map(|r| !r.split(',').any(|x| x.trim() == "all")).unwrap_or(true);
-    let mut gate_if = String::new();
-    for id in ["pre_activation", "activation"] {
-        gate_if.push_str(wf.get("jobs").get(id).get("if").text());
-        gate_if.push('\n');
-    }
-    let by_author = gate_if.contains("author_association");
-    let suppressed = if checked {
-        Some(format!("gh-aw activation only lets users with a role through ({})", roles.clone().unwrap_or_else(|| "admin, maintainer, write".to_string())))
-    } else if by_author {
-        Some("gh-aw activation checks the author's association with the repository".to_string())
-    } else {
-        None
-    };
+    // a role list that includes `read` (or `all`) lets every signed-in user through on a public repository
+    let checked = text.contains("check_membership")
+        && roles.as_deref().map(|r| !r.split(',').any(|x| matches!(x.trim(), "all" | "read"))).unwrap_or(true);
+    let suppressed = checked
+        .then(|| format!("gh-aw activation only lets users with a role through ({})", roles.clone().unwrap_or_else(|| "admin, maintainer, write".to_string())));
 
-    let outputs = safe_outputs(text);
+    let known = safe_outputs(text);
+    let unknown_outputs = known.is_none() && text.contains("\n  safe_outputs:");
+    let outputs = known.unwrap_or_default();
     let heavy: Vec<&String> = outputs.iter().filter(|o| HEAVY.contains(&o.as_str())).collect();
     let writes: Vec<&String> = outputs.iter().filter(|o| !HEAVY.contains(&o.as_str()) && !BOOKKEEPING.contains(&o.as_str())).collect();
     let tools: Vec<String> = rx!(r"(?m)^\s*#\s*--allow-tool\s+(\S+)").find_all(text).iter().filter_map(|m| m.get(1).map(|s| s.to_string())).collect();
     let free_shell = tools.iter().any(|t| t == "shell" || t == "shell(*)")
         || rx!(r"(?m)^[^#\n]*--allow-all-tools").is_match(text)
-        || rx!(r#"--allowed-tools[= ]\S*\bBash(?:[,\s"']|$)"#).is_match(text);
+        || rx!(r#"--allowed-tools[= ]\S*\bBash(?:[,\s"']|$)"#).is_match(text)
+        || text.contains("--dangerously-bypass-approvals-and-sandbox");
     let firewall = text.contains("awf --") || text.contains("gh-aw-firewall");
     let perms = wf.get("jobs").get("agent").get("permissions");
     let agent_writes: Vec<String> = perms
@@ -110,7 +126,7 @@ pub fn check(an: &Analyzer, file: &str, text: &str, wf: &Y, triggers: &[String])
     let strong = !heavy.is_empty() || !agent_writes.is_empty() || write_all || (!firewall && free_shell);
     let severity = if strong {
         "high"
-    } else if !writes.is_empty() {
+    } else if !writes.is_empty() || unknown_outputs {
         "medium"
     } else {
         "low"
@@ -129,6 +145,9 @@ pub fn check(an: &Analyzer, file: &str, text: &str, wf: &Y, triggers: &[String])
     }
     if !writes.is_empty() {
         notes.push(format!("Other writes it can ask for: {}.", writes.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+    }
+    if unknown_outputs {
+        notes.push("The list of writes the agent can ask for could not be read from this compiled file.".to_string());
     }
     if !agent_writes.is_empty() || write_all {
         notes.push(format!(
@@ -154,9 +173,9 @@ pub fn check(an: &Analyzer, file: &str, text: &str, wf: &Y, triggers: &[String])
         format!("Anyone can start this agentic workflow ({engine} engine) with text they write: the {events} trigger has no role check.")
     };
     an.keep(Finding {
-        rule: "AWI001",
+        rule: "AWI005",
         severity,
-        title: "Untrusted text reaches an AI agent that can act".to_string(),
+        title: "Agentic workflow takes its task from anyone".to_string(),
         file: file.to_string(),
         line,
         message: message.clone(),
