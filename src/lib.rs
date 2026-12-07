@@ -43,12 +43,41 @@ impl Default for Options {
     }
 }
 
+/// Repositories with at least this many workflow files are analysed on several threads.
+const PARALLEL_FROM: usize = 24;
+
 /// Scan a repository, or one workflow file inside it.
 pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Finding>) {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let root = opts.root.clone().unwrap_or_else(|| root_for(&path));
     let mut an = engine::Analyzer::new(&root, &opts.repos, opts.name.as_deref());
     an.follow_scripts = opts.follow_scripts;
-    let findings = an.run(if path.is_file() { Some(vec![path]) } else { None });
+    let files = if path.is_file() { vec![path] } else { an.workflow_files() };
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+    if files.len() < PARALLEL_FROM || threads < 2 {
+        let findings = an.run(Some(files));
+        return (an, findings);
+    }
+    // Many workflow files: each thread analyses every n-th one with its own analyzer.
+    let called = an.called_workflows(&files);
+    let (files, called, root_ref) = (&files, &called, &root);
+    let parts: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|i| {
+                s.spawn(move || {
+                    let mut part = engine::Analyzer::new(root_ref, &opts.repos, opts.name.as_deref());
+                    part.follow_scripts = opts.follow_scripts;
+                    let mine: Vec<PathBuf> = files.iter().skip(i).step_by(threads).cloned().collect();
+                    part.run_part(&mine, called);
+                    part.take()
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    for (findings, unresolved, scanned, agent_steps) in parts {
+        an.absorb(findings, unresolved, scanned, agent_steps);
+    }
+    let findings = an.sorted_findings();
     (an, findings)
 }

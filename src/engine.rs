@@ -296,31 +296,83 @@ impl Analyzer {
 
     pub fn run(&self, files: Option<Vec<PathBuf>>) -> Vec<Finding> {
         let files = files.filter(|f| !f.is_empty()).unwrap_or_else(|| self.workflow_files());
+        let called = self.called_workflows(&files);
+        self.run_part(&files, &called);
+        self.sorted_findings()
+    }
+
+    /// Local workflows that some job in `files` calls with `uses:`.
+    pub fn called_workflows(&self, files: &[PathBuf]) -> Vec<PathBuf> {
         let mut called: Vec<PathBuf> = Vec::new();
-        let mut loaded: Vec<(PathBuf, Y)> = Vec::new();
         for f in files {
-            let Some(wf) = load(&f) else { continue };
-            let Some(jobs) = wf.get("jobs").as_map() else { continue };
-            for (_, job) in jobs.iter() {
-                if let Some(target) = self.local(job.get("uses").text()) {
-                    called.push(target);
+            let Ok(text) = std::fs::read_to_string(f) else { continue };
+            if !text.contains("uses:") {
+                continue;
+            }
+            for m in rx!(r#"(?m)^\s*(?:-\s*)?uses:\s*["']?([^\s"'#]+)"#).find_all(&text) {
+                if let Some(target) = self.local(m.get(1).unwrap_or("")) {
+                    if !called.contains(&target) {
+                        called.push(target);
+                    }
                 }
             }
-            loaded.push((f, wf));
         }
-        for (f, wf) in &loaded {
-            let triggers = triggers_of(wf);
+        called
+    }
+
+    /// Analyse some of the workflow files; `called` lists the workflows reached through a caller.
+    pub fn run_part(&self, files: &[PathBuf], called: &[PathBuf]) {
+        for f in files {
+            let Some(wf) = load(f) else { continue };
+            if wf.get("jobs").as_map().is_none() {
+                continue;
+            }
+            let triggers = triggers_of(&wf);
             let only_called = !triggers.is_empty() && triggers.iter().all(|(k, _)| k == "workflow_call");
             if only_called && called.contains(&canon(f)) {
                 continue; // analysed through its callers, with their triggers and inputs
             }
-            self.workflow(f, wf, None, 0);
+            self.workflow(f, &wf, None, 0);
         }
+    }
+
+    pub fn sorted_findings(&self) -> Vec<Finding> {
         let mut out = self.findings.borrow().clone();
         out.sort_by(|a, b| {
             sev_rank(b.severity).cmp(&sev_rank(a.severity)).then(a.file.cmp(&b.file)).then(a.line.cmp(&b.line))
         });
         out
+    }
+
+    /// Take in what another analyzer of the same repository found (files are analysed in parallel).
+    pub fn absorb(&self, findings: Vec<Finding>, unresolved: BTreeSet<String>, scanned: Vec<String>, agent_steps: usize) {
+        for f in findings {
+            self.keep(f);
+        }
+        self.unresolved.borrow_mut().extend(unresolved);
+        for f in scanned {
+            self.mark_scanned(&f);
+        }
+        self.agent_steps.set(self.agent_steps.get() + agent_steps);
+    }
+
+    pub fn take(&self) -> (Vec<Finding>, BTreeSet<String>, Vec<String>, usize) {
+        (self.findings.take(), self.unresolved.take(), self.files_scanned.take(), self.agent_steps.get())
+    }
+
+    fn keep(&self, f: Finding) {
+        let fp = f.fingerprint();
+        let mut all = self.findings.borrow_mut();
+        match all.iter_mut().find(|c| c.fingerprint() == fp) {
+            None => all.push(f),
+            Some(cur) => {
+                let better = (cur.suppressed.is_some() && f.suppressed.is_none())
+                    || (cur.suppressed.is_some() == f.suppressed.is_some() && sev_rank(f.severity) > sev_rank(cur.severity));
+                if better {
+                    *cur = f;
+                }
+            }
+        }
     }
 
     // ---------------------------------------------------------------- helpers
@@ -635,18 +687,7 @@ impl Analyzer {
             suppressed: if open.is_empty() { t.guard.clone() } else { None },
             confidence,
         };
-        let fp = f.fingerprint();
-        let mut all = self.findings.borrow_mut();
-        match all.iter_mut().find(|c| c.fingerprint() == fp) {
-            None => all.push(f),
-            Some(cur) => {
-                let better = (cur.suppressed.is_some() && f.suppressed.is_none())
-                    || (cur.suppressed.is_some() == f.suppressed.is_some() && sev_rank(f.severity) > sev_rank(cur.severity));
-                if better {
-                    *cur = f;
-                }
-            }
-        }
+        self.keep(f);
     }
 
     fn report_sink(&self, kind: &str, detail: &str, taints: &[Taint], cx: &Ctx, jc: &JobCtx, file: &str, ln: usize) {

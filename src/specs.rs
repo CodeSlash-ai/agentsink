@@ -66,7 +66,18 @@ impl AgentSpec {
                 let args = format!("{} {}", w(with, "claude_args"), allowed);
                 let tools = match rx!(r#"--allowed-?[Tt]ools[= ]+("[^"]*"|'[^']*'|\S+)"#).find(&args) {
                     Some(m) => m.get(1).unwrap_or("").to_string(),
-                    None => rx!(r"\S+").find(allowed)?.as_str().to_string(),
+                    None => match rx!(r"\S+").find(allowed) {
+                        Some(m) => m.as_str().to_string(),
+                        None => {
+                            // no allow-list, but the tools that change files are switched off and
+                            // every other call still goes through the permission check
+                            let off = rx!(r#"--disallowed-?[Tt]ools[= ]+("[^"]*"|'[^']*'|\S+)"#).find(&args)?.get(1)?.to_string();
+                            let bypass = rx!(r"dangerously-skip-permissions|bypassPermissions").is_match(&args);
+                            let all_off = rx!(r"\bWrite\b").is_match(&off) && rx!(r"\bEdit\b").is_match(&off);
+                            return (all_off && !bypass)
+                                .then(|| "its file-writing tools are switched off and its other tool calls need permission".to_string());
+                        }
+                    },
                 };
                 if rx!(r"\bBash(?!\()|Bash\(\*\)|Bash\(:\*\)").is_match(&tools) {
                     return None;
