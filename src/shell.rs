@@ -337,7 +337,11 @@ pub fn analyze(
         let (direct, via_var) = line_taints(host, text, ln, &tv, &files, file);
         let here = merge2(&direct, &via_var);
         let now = host.runtime_taints(text, ln);
-        if !now.is_empty() {
+        // What a later agent may pick up without naming it. Text caught in a variable is followed
+        // by name instead, and text piped into a yes-or-no test goes nowhere.
+        let caught = rx!(r"^\s*(?:export\s+|local\s+|readonly\s+|declare\s+(?:-\w+\s+)*)?[A-Za-z_]\w*=").is_match(text);
+        let tested = text.contains('|') && rx!(r"\|\s*(?:grep\s+-\w*[qc]|wc\b)").is_match(text);
+        if !now.is_empty() && !caught && !tested {
             fetched = merge2(&fetched, &now);
         }
         res.all_taints = merge2(&res.all_taints, &here);

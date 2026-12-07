@@ -69,6 +69,13 @@ impl AgentSpec {
                     None => match rx!(r"\S+").find(allowed) {
                         Some(m) => m.as_str().to_string(),
                         None => {
+                            // settings that deny the shell and the file tools outright
+                            let settings = w(with, "settings");
+                            if let Some(deny) = rx!(r#"(?s)"deny"\s*:\s*\[(.*?)\]"#).find(settings).and_then(|m| m.get(1)) {
+                                if deny.contains("\"Bash\"") && deny.contains("\"Write\"") && deny.contains("\"Edit\"") {
+                                    return Some("its settings deny the shell and the file-writing tools".to_string());
+                                }
+                            }
                             // no allow-list, but the tools that change files are switched off and
                             // every other call still goes through the permission check
                             let off = rx!(r#"--disallowed-?[Tt]ools[= ]+("[^"]*"|'[^']*'|\S+)"#).find(&args)?.get(1)?.to_string();
