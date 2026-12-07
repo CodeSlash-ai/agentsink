@@ -253,6 +253,10 @@ fn verdict(expr: &str, event: &str, who: u8) -> Verdict {
             Verdict::Open
         };
     }
+    // `false && (...)`: a job switched off by hand
+    if e.eq_ignore_ascii_case("false") {
+        return Verdict::Dead;
+    }
     if let Some(m) = rx!(r"^github\.event_name\s*(==|!=)\s*'([\w-]+)'$").find(e) {
         let same = m.get(2) == Some(event);
         return if (m.get(1) == Some("==")) == same { Verdict::Open } else { Verdict::Dead };

@@ -20,6 +20,7 @@ const MAX_DEPTH: usize = 5;
 /// Key under which a job's file map remembers that the workspace holds a pull request's files.
 const WORKSPACE: &str = "\u{0}workspace";
 const PR_FILES: &str = "files of the pull request's branch";
+const ARTIFACT: &str = "artifacts of the run that triggered this workflow";
 const TOLD: &str = "issue or pull request text the agent fetches itself";
 const POINTED: &str = "issue or pull request the agent is pointed at by number";
 
@@ -1054,11 +1055,47 @@ impl Analyzer {
         }
     }
 
+    /// Does this step fetch what the run that triggered this workflow left behind? On
+    /// `workflow_run` that run may have been started by a fork's pull request, so its artifacts
+    /// are an outsider's files, and here they meet this job's token and secrets.
+    fn untrusted_artifact(&self, st: &Y, cx: &Ctx, guard: &Option<String>, ln: usize) -> Option<Taint> {
+        if !cx.triggers.iter().any(|(k, _)| k == "workflow_run") {
+            return None;
+        }
+        let uses = st.get("uses").text().to_lowercase();
+        let with = st.get("with");
+        let from_trigger = |v: &str| v.contains("workflow_run");
+        let fetched = if uses.starts_with("actions/download-artifact") {
+            from_trigger(with.get("run-id").text())
+        } else if uses.starts_with("dawidd6/action-download-artifact") {
+            from_trigger(with.get("run_id").text()) || !with.get("workflow").text().is_empty()
+        } else {
+            let run = st.get("run").text();
+            run.contains("gh run download") || (run.contains("actions/runs/") && run.contains("/artifacts"))
+        };
+        if !fetched {
+            return None;
+        }
+        let text = "files downloaded here were written by the run that triggered this workflow, which a fork's pull request can start".to_string();
+        let mut t = self.event_taint(ARTIFACT, text, cx, guard, &cx.file, ln)?;
+        t.events.retain(|e| e == "workflow_run");
+        (!t.events.is_empty()).then_some(t)
+    }
+
     fn step(&self, st: &Y, cx: &Ctx, lv: &mut Level, files: &mut TMap, jc: &JobCtx, depth: usize) {
         let guard = cx.guard.clone().or_else(|| expr::trust_gate(st.get("if").text(), &trigger_set(&cx.triggers)));
         let first_line = [st.get("uses").line(), st.get("run").line(), st.line()].into_iter().find(|l| *l > 0).unwrap_or(0);
         if let Some(t) = self.untrusted_checkout(st, cx, &guard, first_line) {
             files.insert(WORKSPACE, vec![t]);
+        }
+        if let Some(t) = self.untrusted_artifact(st, cx, &guard, first_line) {
+            // the folder it was unpacked into, for steps that read single files out of it
+            let dir = st.get("with").get("path").text().trim_start_matches("./").trim_end_matches('/').to_string();
+            if !dir.is_empty() && !dir.contains('$') && dir != "." {
+                files.insert(format!("{dir}/"), vec![t.clone()]);
+            }
+            let cur = files.get(WORKSPACE).cloned().unwrap_or_default();
+            files.insert(WORKSPACE, merge2(&cur, &[t]));
         }
         // a model's verdict deciding whether a pull request is approved or merged
         let cond = st.get("if").text();

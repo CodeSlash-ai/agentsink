@@ -367,5 +367,15 @@
   "safe_inline_program_args": {
     "vulnerable": false,
     "rules": []
+  },
+  "p2a_artifact_from_fork_run": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_artifact_same_repo": {
+    "vulnerable": false,
+    "rules": []
   }
 }

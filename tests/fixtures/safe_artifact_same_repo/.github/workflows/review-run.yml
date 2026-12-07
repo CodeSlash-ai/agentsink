@@ -1,0 +1,26 @@
+name: Review (privileged half)
+on:
+  workflow_run:
+    workflows: ["Review (collect)"]
+    types: [completed]
+permissions:
+  pull-requests: write
+  actions: read
+jobs:
+  review:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pr-context
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: pr-context
+      - name: Review
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          claude -p "Review this change: $(cat pr-context/description.md) $(cat pr-context/diff.patch)" --allowedTools "Read,Bash(gh pr comment:*)"
