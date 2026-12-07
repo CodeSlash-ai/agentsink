@@ -1,9 +1,9 @@
 # Comparison with other scanners
 
-Run on 7 December 2026 with agentsink 0.1.0, ci-agent-audit 0.1.4 and agentic-actions-guard 1.10.39.
+Run on 7 December 2026 with agentsink 0.2.0 (the Rust version), ci-agent-audit 0.1.4 and agentic-actions-guard 1.10.39.
 Aikido's Opengrep rules were not run.
 
-**Read this first.** The 25 labelled cases were written by the authors of agentsink while building
+**Read this first.** The 37 labelled cases were written by the authors of agentsink while building
 it, and the "safe" labels are our judgement. The table shows how the three tools behave on these
 patterns. It is not an independent benchmark, and it says nothing about patterns we did not think of.
 
@@ -11,60 +11,79 @@ patterns. It is not an independent benchmark, and it says nothing about patterns
 
 A case counts as flagged when the scanner exits 1 with its fail threshold set to high. "Safe" means
 "should not fail a build at high", not "nothing worth mentioning": agentsink itself reports findings
-below high on three of the safe cases (`write_label_env` at medium, `safe_inference_comment` and
+below high on some of the safe cases (`write_label_env` at medium, `safe_inference_comment` and
 `safe_claude_locked_down` lower). Many of the other tools' flags on the safe cases come from hygiene
 rules such as a write token or an unpinned action version; they are not claims that the workflow can
 be exploited.
 
 | Case | Truth | agentsink | ci-agent-audit | agentic-actions-guard |
 |---|---|---|---|---|
+| p2a_called_python | vulnerable | flagged | **clean** | flagged |
+| p2a_called_reads_event | vulnerable | flagged | **clean** | **clean** |
+| p2a_called_shell | vulnerable | flagged | **clean** | flagged |
 | p2a_claude_open | vulnerable | flagged | flagged | flagged |
 | p2a_cli_env | vulnerable | flagged | flagged | flagged |
 | p2a_codex_open | vulnerable | flagged | flagged | flagged |
 | p2a_context_file | vulnerable | flagged | flagged | flagged |
+| p2a_event_file | vulnerable | flagged | flagged | flagged |
 | p2a_gemini_issue | vulnerable | flagged | flagged | flagged |
+| p2a_gh_fetch | vulnerable | flagged | flagged | **clean** |
 | p2a_mixed_triggers | vulnerable | flagged | flagged | flagged |
 | p2a_or_guard | vulnerable | flagged | flagged | flagged |
 | p2a_per_event_gate | vulnerable | flagged | flagged | flagged |
+| p2a_script_payload | vulnerable | flagged | flagged | **clean** |
 | p2a_wrong_guard | vulnerable | flagged | **clean** | flagged |
+| p2s_called_model_output | vulnerable | flagged | **clean** | flagged |
 | p2s_cli_var | vulnerable | flagged | flagged | flagged |
 | p2s_composite | vulnerable | flagged | flagged | **clean** |
 | p2s_cross_job | vulnerable | flagged | flagged | flagged |
 | p2s_inference_env_eval | vulnerable | flagged | flagged | flagged |
 | p2s_inference_shell | vulnerable | flagged | flagged | flagged |
 | p2s_reusable | vulnerable | flagged | flagged | flagged |
+| safe_called_gated | safe | clean | clean | **flagged** |
+| safe_called_no_agent | safe | clean | clean | clean |
 | safe_claude_default | safe | clean | **flagged** | **flagged** |
 | safe_claude_locked_down | safe | clean | **flagged** | clean |
 | safe_codex_default | safe | clean | **flagged** | **flagged** |
 | safe_dispatch | safe | clean | clean | **flagged** |
+| safe_event_file_gated | safe | clean | **flagged** | **flagged** |
 | safe_fork_pr | safe | clean | **flagged** | **flagged** |
+| safe_gh_fetch_gated | safe | clean | clean | clean |
 | safe_guarded_assoc | safe | clean | clean | **flagged** |
 | safe_inference_comment | safe | clean | **flagged** | **flagged** |
 | safe_needs_gate | safe | clean | clean | **flagged** |
+| safe_script_payload_gated | safe | clean | clean | clean |
 | safe_static_prompt | safe | clean | **flagged** | **flagged** |
 | write_label_env | safe | clean | **flagged** | **flagged** |
 
-| | Caught (of 15) | Missed | False alarms (of 10) |
+| | Caught (of 22) | Missed | False alarms (of 15) |
 |---|---|---|---|
-| agentsink | 15 | 0 | 0 |
-| ci-agent-audit | 14 | 1 | 7 |
-| agentic-actions-guard | 14 | 1 | 9 |
+| agentsink | 22 | 0 | 0 |
+| ci-agent-audit | 17 | 5 | 8 |
+| agentic-actions-guard | 18 | 4 | 11 |
 
-## 2. Where the agent's answer is executed: is that line reported?
+Twelve of these cases were added with the features they test: scripts that a step calls
+(`*_called_*`) and text read while the job runs (`*_event_file*`, `*_script_payload*`, `*_gh_fetch*`).
+Both other tools miss one of them (`p2a_called_reads_event`: the workflow file names neither an
+agent nor any outsider text; a Python script reads the event file and starts the agent). The other
+new cases are caught by at least one of them.
 
-For the six cases where an agent's answer is executed, a tool gets "yes" when one of its findings
-is within one line of the place it happens.
+## 2. Where the agent's answer is executed: is that place reported?
+
+For the seven cases where an agent's answer is executed, a tool gets "yes" when one of its findings
+is at most three lines above the place it happens (the start of the step) or one line below.
 
 | Case | ci-agent-audit | agentic-actions-guard |
 |---|---|---|
+| p2s_called_model_output | no | yes |
 | p2s_cli_var | yes | yes |
 | p2s_composite | yes | no |
 | p2s_cross_job | yes | no |
-| p2s_inference_env_eval | no | no |
+| p2s_inference_env_eval | yes | yes |
 | p2s_inference_shell | yes | yes |
-| p2s_reusable | yes | yes |
+| p2s_reusable | yes | no |
 
-ci-agent-audit 5 of 6, agentic-actions-guard 3 of 6. agentsink is 6 of 6 by construction, because the
+ci-agent-audit 6 of 7, agentic-actions-guard 4 of 7. agentsink is 7 of 7 by construction, because the
 cases were chosen from what it reports.
 
 ## 3. Public workflows: how often does each tool fail a repository?
@@ -80,14 +99,22 @@ its full `.github` folder, findings that were low-confidence here became four hi
 
 | | Repositories failing at "high" (of 99) |
 |---|---|
-| agentsink | 8 |
-| ci-agent-audit | 63 |
+| agentsink | 11 |
+| ci-agent-audit | 63 (and could not read 3) |
 | agentic-actions-guard | 93 |
+
+Only workflow files were downloaded for this set, so no called script could be followed here. The
+three repositories agentsink newly fails (it was 8 before run-time sources were added) are
+workflows that fetch issue or pull request text with `gh`, or read it from `context.payload`, and
+hand it to an agent with tools; each new finding was read by hand.
+
+Time for the 99 repositories, one process per repository on the same machine: agentsink 3.5 s
+(the earlier Python version took 20.4 s), ci-agent-audit 20 s, agentic-actions-guard 24 s.
 
 ## What this does and does not show
 
-- On these cases the other two scanners catch almost every vulnerable workflow. agentsink does not
-  find a class of problem they are blind to here; each misses one case.
+- On these cases the other two scanners catch most vulnerable workflows. Each misses four or five,
+  mostly where the agent is started inside a called script; only one case is missed by both.
 - The measured difference is in the safe cases. The other tools flag an agent whenever untrusted
   text is near it, including when the action's own access check, an `if:` on the job, a job it
   depends on, or the trigger keeps outsiders out. agentsink follows the path and drops the finding
@@ -107,11 +134,15 @@ its full `.github` folder, findings that were low-confidence here became four hi
 uv venv others && uv pip install -p others/bin/python ci-agent-audit \
   "git+https://github.com/sho-tado/agentic-actions-guard@v1.10.39"
 
-python bench/run.py \
+cargo build --release
+
+./target/release/agentsink-bench cases \
   --tool ci-agent-audit="$PWD/others/bin/ci-agent-audit scan --fail-on high" \
   --tool agentic-actions-guard="$PWD/others/bin/agentic-actions-guard scan {path} --fail-on high"
 
-python bench/sink_check.py --bin-dir "$PWD/others/bin"
+./target/release/agentsink-bench sinks --bin-dir "$PWD/others/bin"
+
+./target/release/agentsink-bench corpus path/to/folder-of-repositories   # same --tool options
 ```
 
 The public workflow set is not stored in this repository.

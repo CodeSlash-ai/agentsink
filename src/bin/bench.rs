@@ -2,7 +2,7 @@
 //!
 //!   agentsink-bench cases  [--tool NAME=COMMAND]...          labelled fixtures in tests/fixtures
 //!   agentsink-bench corpus DIR [--tool NAME=COMMAND]...      every repository folder inside DIR
-//!   agentsink-bench sinks  --bin-dir DIR                     do the other scanners point at the sink line?
+//!   agentsink-bench sinks  --bin-dir DIR                     do the other scanners point at the sink?
 //!
 //! A case counts as flagged when the scanner exits 1 at its "high" threshold. agentsink is always
 //! run; add others with --tool, where {path} is replaced by the case folder:
@@ -150,6 +150,7 @@ fn corpus(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("{dir}: {e}"))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir())
+        .filter_map(|p| std::fs::canonicalize(p).ok())
         .collect();
     repos.sort();
     for (t, cmd) in &tools {
@@ -182,8 +183,8 @@ fn lines_from(argv: &[&str], case: &Path, file_key: &str, line_key: &str) -> Vec
         .unwrap_or_default()
 }
 
-/// For the fixtures where an agent's answer is executed, does each scanner point at the line
-/// where that happens (within one line), not only at the prompt?
+/// For the fixtures where an agent's answer is executed, does each scanner point at the place
+/// where that happens (up to three lines above it or one below), not only at the prompt?
 fn sinks(args: &[String]) -> Result<(), String> {
     let bin = match args {
         [flag, dir, ..] if flag == "--bin-dir" => PathBuf::from(dir),
@@ -207,7 +208,8 @@ fn sinks(args: &[String]) -> Result<(), String> {
         let (_, findings) = agentsink::scan(&d, &agentsink::Options::default());
         let Some(sink) = findings.iter().find(|f| f.rule == "AWI002") else { continue };
         let want = (sink.file.rsplit('/').next().unwrap_or("").to_string(), sink.line as i64);
-        let near = |got: &[(String, i64)]| got.iter().any(|(f, l)| *f == want.0 && (l - want.1).abs() <= 1);
+        // the step that holds the sink starts a few lines above it (`uses:`, `with:`, `script: |`)
+        let near = |got: &[(String, i64)]| got.iter().any(|(f, l)| *f == want.0 && (-3..=1).contains(&(l - want.1)));
         let ci = near(&lines_from(
             &[&bin.join("ci-agent-audit").to_string_lossy(), "scan", "--format", "json", "--fail-on", "none"],
             &d,

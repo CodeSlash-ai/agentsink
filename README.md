@@ -11,25 +11,28 @@ what the agent says. agentsink reads your workflow files and reports every path 
 issue / PR / comment text  ->  AI agent  ->  shell, script, `gh`, git or another action
 ```
 
-It only reads YAML. It never runs a workflow, calls a model or touches the network.
+It only reads files: the workflow and action YAML, and the scripts they call. It never runs a
+workflow, calls a model or touches the network. It is one small binary, written in Rust.
 
 ## Install and run
 
 ```
-pip install -e .
+cargo install --locked --path .
 agentsink scan path/to/repo
 ```
+
+It builds with Rust 1.75 or newer. Without installing: `cargo run --release -- scan path/to/repo`.
 
 Example output:
 
 ```
 CRITICAL  AWI002  AI agent output is executed as code
-  .github/workflows/ai-review.yml:15
+  .github/workflows/ai-review.yml:21
     1. .github/workflows/main.yml:9        an outsider writes `github.event.issue.body`
     2. .github/workflows/main.yml:9        passed to input `text` of reusable workflow .github/workflows/ai-review.yml
     3. .github/workflows/ai-review.yml:17  placed in the `prompt` input of GitHub AI Inference
     4. .github/workflows/ai-review.yml:15  GitHub AI Inference writes its answer under that text's influence
-    5. .github/workflows/ai-review.yml:15  ... pasted into the JavaScript of actions/github-script by ${{ }}.
+    5. .github/workflows/ai-review.yml:21  ... pasted into the JavaScript of actions/github-script by ${{ }}.
   note: The job runs with: token with write access to issues; secrets (inherited secrets).
   fix: Never execute model output. Pass it through `env:` and use it as a quoted "$VAR" argument ...
 ```
@@ -43,6 +46,7 @@ Options:
 | `--fail-on LEVEL` | Exit 1 when a finding is at least this severe. Default `high`; `never` always exits 0. |
 | `--min-severity LEVEL` | Hide findings below this level. Default `low`. |
 | `--show-guarded` | Also show paths that a trust check already blocks. |
+| `--no-follow-scripts` | Read only the YAML, not the script files that steps call. |
 
 Exit codes: 0 nothing at the fail level, 1 a finding at the fail level, 2 the scan itself failed.
 
@@ -122,6 +126,14 @@ steps:
 
 - `${{ }}` expressions, `env:` at workflow, job and step level, step outputs, job outputs across `needs`.
 - Shell variables, `$GITHUB_OUTPUT`, `$GITHUB_ENV`, and files a step writes that a later prompt names.
+- Text read while the job runs: the event file (`jq -r .issue.body "$GITHUB_EVENT_PATH"`),
+  `context.payload.issue.body` and the like in `actions/github-script` on its way to an output, and
+  what `gh issue view`, `gh pr view`, `gh pr diff` and `gh api .../issues/N` print.
+- Scripts a step calls (`./scripts/triage.sh "$TITLE"`, `python3 .github/scripts/review.py`,
+  `node scripts/ask.mjs`, `python -m tools.review`). Shell scripts are read like a `run:` block, with
+  the arguments and environment they are given. Python and JavaScript are summarised: does the file,
+  or a local module it imports, start an agent or call a model, and which environment variables,
+  arguments, standard input or event data does it read. The finding points into the script.
 - Reusable workflows and composite actions inside the repository, including their inputs and outputs.
 - Agent actions: GitHub AI Inference, Gemini CLI, Claude Code Action, Claude Code Base Action,
   Claude Code Security Review, OpenAI Codex Action, plus a short list of others by name.
@@ -130,7 +142,8 @@ steps:
 ## What lowers or removes a finding
 
 - An `if:` that lets only trusted users through on every branch (`author_association` in OWNER /
-  MEMBER / COLLABORATOR, a named actor, not-a-fork checks). `trusted || anything-else` does not count.
+  MEMBER / COLLABORATOR, a named actor or a fixed list of user names, not-a-fork checks).
+  `trusted || anything-else` does not count.
 - The agent action's own access check (Claude Code Action and Codex Action refuse users without write
   access unless `allowed_non_write_users` / `allow-users` is `*`).
 - Triggers an outsider cannot fire (`workflow_dispatch`, `schedule`, `push`).
@@ -147,9 +160,17 @@ steps:
 - GitHub Actions only.
 - Reusable workflows and actions in other repositories are not fetched. They are listed as "not followed"
   unless you give a local checkout with `--repo-map`.
-- An agent started through a wrapper script or a program of your own (`bash run_review.sh`,
-  `python review.py`) is not seen: the scanner reads workflow and action YAML, not the scripts they call.
-- Shell reading is line-based. It does not understand functions, loops over data, or scripts in other files.
+- Called scripts are found by their path on the command line. A script reached another way (an npm
+  script, a Makefile target, a path built at run time, a JavaScript action's `dist/index.js`) is not read.
+- Python and JavaScript are summarised, not traced: when a program starts an agent and also reads a
+  tainted input, the scanner assumes the two are connected and marks the finding medium confidence.
+  A model called from code written inline in a `run:` block is not seen.
+- A called shell script is given every tainted variable of the calling step, exported or not.
+- Shell reading is line-based. It does not understand functions or loops over data.
+- Text fetched with `gh` is only treated as an outsider's on triggers an outsider can fire. A
+  scheduled job that fetches open issues and hands them to an agent is not reported.
+- In `actions/github-script`, `context.payload` is followed line by line into `core.setOutput` and
+  `return` only; text the script fetches through the API is not.
 - A file written in one job and downloaded as an artifact in another is not followed.
 - Actions outside the list above are not recognised as agents.
 - It cannot see what tools an agent's own settings allow, so AWI001 says the agent is exposed, not that it is exploitable.
@@ -163,10 +184,15 @@ with its caveats.
 ## Development
 
 ```
-uv venv .venv && uv pip install -p .venv/bin/python -e '.[dev]'
-.venv/bin/python -m pytest tests/test_units.py tests/test_fixtures.py
-.venv/bin/python bench/run.py          # fixture table; add other scanners with --tool
+cargo build --release
+cargo test --test fixtures             # the labelled cases
+cargo test --lib                       # unit tests
+./target/release/agentsink-bench cases # fixture table; add other scanners with --tool
 ```
+
+The source is in `src/`: `yaml.rs` (loading with line numbers), `expr.rs` (`${{ }}` and `if:`),
+`specs.rs` (known agents), `shell.rs` (script reading), `scripts.rs` (called scripts), `engine.rs`
+(the walk over workflows, jobs and steps), `report.rs` (output formats).
 
 Each directory under `tests/fixtures/` is a small repository; `expected.json` says which rules must
 fire and whether the scan must fail.
