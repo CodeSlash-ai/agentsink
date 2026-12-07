@@ -5,6 +5,7 @@ pub mod cache;
 pub mod config;
 pub mod engine;
 pub mod expr;
+pub mod ghaw;
 pub mod model;
 pub mod omap;
 pub mod report;

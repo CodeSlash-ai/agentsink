@@ -160,7 +160,7 @@ pub static SPECS: &[AgentSpec] = &[
         &[
             "pgup-ai/jbot-review-action", "shaftoe/pi-coding-agent-action", "menil/issue-and-pr-agent-actions", "codescene-oss/pr-refactoring-agent",
             "google-labs-code/jules-invoke", "google-labs-code/jules-action", "coderabbitai/ai-pr-reviewer", "coderabbitai/openai-pr-reviewer",
-            "continuedev/continue", "warpdotdev/warp-agent-action", "opendevin/opendevin",
+            "continuedev/continue", "warpdotdev/warp-agent-action", "opendevin/opendevin", "pullfrog/pullfrog", "max-sixty/tend/claude",
         ],
         &["prompt"],
         &["*"],

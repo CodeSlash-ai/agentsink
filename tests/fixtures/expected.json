@@ -430,5 +430,15 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "p2a_ghaw_open_to_all": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_ghaw_role_checked": {
+    "vulnerable": false,
+    "rules": []
   }
 }

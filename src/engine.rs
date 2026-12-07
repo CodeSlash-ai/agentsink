@@ -371,6 +371,12 @@ impl Analyzer {
                 continue; // analysed through its callers, with their triggers and inputs
             }
             self.script_work.set(0);
+            if f.to_string_lossy().ends_with(".lock.yml") {
+                if let Ok(text) = std::fs::read_to_string(f) {
+                    let names: Vec<String> = triggers.iter().map(|(k, _)| k.to_string()).collect();
+                    crate::ghaw::check(self, &self.rel(f), &text, &wf, &names);
+                }
+            }
             self.workflow(f, &wf, None, 0);
             if std::env::var("AGENTSINK_WORK").is_ok() {
                 eprintln!("WORK {} {}", self.script_work.get(), f.display());
