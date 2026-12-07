@@ -120,12 +120,27 @@ class Call:
 
 
 class Analyzer:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, repos: dict[str, Path] | None = None, name: str | None = None):
         self.root = root.resolve()
+        # owner/repo -> local checkout, so `uses: owner/repo/path@ref` can be followed offline
+        self.repos = {k.lower(): Path(v).resolve() for k, v in (repos or {}).items()}
+        name = name or self._origin_name(self.root)
+        if name:
+            self.repos.setdefault(name.lower(), self.root)
         self.findings: dict[str, Finding] = {}
         self.unresolved: set[str] = set()
         self.files_scanned: list[str] = []
         self.agent_steps = 0
+
+    @staticmethod
+    def _origin_name(root: Path) -> str | None:
+        """owner/repo of the checkout, read from .git/config, so references to itself resolve."""
+        try:
+            cfg = (root / ".git" / "config").read_text(errors="replace")
+        except OSError:
+            return None
+        m = re.search(r'\[remote "origin"\][^\[]*?url\s*=\s*\S*?[:/]([\w.-]+/[\w.-]+?)(?:\.git)?\s*$', cfg, re.M | re.S)
+        return m.group(1) if m else None
 
     # ------------------------------------------------------------------ entry
 
@@ -157,15 +172,28 @@ class Analyzer:
     # ---------------------------------------------------------------- helpers
 
     def rel(self, path: Path) -> str:
+        path = path.resolve()
         try:
-            return str(path.resolve().relative_to(self.root))
+            return str(path.relative_to(self.root))
         except ValueError:
-            return str(path)
+            pass
+        for name, base in self.repos.items():
+            try:
+                return f"{name}:{path.relative_to(base)}"
+            except ValueError:
+                continue
+        return str(path)
+
+    _REMOTE_RE = re.compile(r"^([\w.-]+/[\w.-]+)/(.+?)(?:@.*)?$")
 
     def _local(self, uses: str) -> Path | None:
-        if not uses.startswith("./"):
-            return None
-        return (self.root / uses.split("@")[0]).resolve()
+        """Local path of a `uses:` target: `./path`, or `owner/repo/path@ref` when that repo is known."""
+        if uses.startswith("./"):
+            return (self.root / uses.split("@")[0]).resolve()
+        m = self._REMOTE_RE.match(uses)
+        if m and m.group(1).lower() in self.repos:
+            return (self.repos[m.group(1).lower()] / m.group(2)).resolve()
+        return None
 
     @staticmethod
     def _triggers(wf: dict) -> dict[str, dict]:
@@ -441,7 +469,7 @@ class Analyzer:
             spec = specs.match(uses)
             if spec:
                 self._agent_action(spec, st, w, sid, step_env, sc, jc, guard, ln)
-            elif uses.startswith("./"):
+            elif self._local(uses):
                 self._composite(uses, st, w, sid, env, sc, jc, guard, depth)
             elif uses.lower().startswith("actions/github-script"):
                 self._github_script(w, sid, env, sc, jc, guard)

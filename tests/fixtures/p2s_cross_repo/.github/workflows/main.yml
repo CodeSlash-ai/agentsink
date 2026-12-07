@@ -1,0 +1,10 @@
+name: Calls the organisation's shared AI workflow
+on:
+  issues:
+    types: [opened]
+jobs:
+  call:
+    uses: acme/shared/.github/workflows/ai-label.yml@main
+    with:
+      text: ${{ github.event.issue.title }}
+    secrets: inherit

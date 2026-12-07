@@ -46,6 +46,53 @@ Options:
 
 Exit codes: 0 nothing at the fail level, 1 a finding at the fail level, 2 the scan itself failed.
 
+## Run it in Docker, without installing anything
+
+Build the image once from a checkout of this repository:
+
+```
+docker build -t agentsink .
+```
+
+Scan a repository. The container gets no network, a read-only filesystem, no Linux capabilities, a
+non-root user, and your repository mounted read-only:
+
+```
+docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -v "$PWD":/repo:ro agentsink
+```
+
+That is the same as `agentsink scan /repo`. Any option can follow the image name:
+
+```
+docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -v "$PWD":/repo:ro agentsink scan /repo --show-guarded --fail-on medium
+```
+
+To keep a SARIF report, mount a folder the container may write to (it runs as user 10001):
+
+```
+mkdir -p out && chmod 777 out
+docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -v "$PWD":/repo:ro -v "$PWD/out":/out agentsink scan /repo --format sarif --output /out/agentsink.sarif
+```
+
+The exit code of `docker run` is the scanner's exit code.
+
+## Workflows that live in another repository
+
+Many organisations keep shared workflows and actions in one repository and call them with
+`uses: owner/repo/.github/workflows/x.yml@main`. agentsink does not download anything, so point it at
+a local checkout and it follows the call:
+
+```
+agentsink scan path/to/app --repo-map my-org/shared-workflows=path/to/shared-workflows
+```
+
+A repository's references to itself are followed automatically; the name is read from `.git/config`,
+or pass `--repo owner/name`. In Docker, mount the other checkout too and use its path inside the
+container (`-v "$HOME/src/shared":/shared:ro ... --repo-map my-org/shared-workflows=/shared`).
+
 ## As a GitHub Action
 
 ```yaml
@@ -98,12 +145,20 @@ steps:
 ## Limits
 
 - GitHub Actions only.
-- Reusable workflows and actions in other repositories are not fetched; they are listed as "not followed".
+- Reusable workflows and actions in other repositories are not fetched. They are listed as "not followed"
+  unless you give a local checkout with `--repo-map`.
+- An agent started through a wrapper script or a program of your own (`bash run_review.sh`,
+  `python review.py`) is not seen: the scanner reads workflow and action YAML, not the scripts they call.
 - Shell reading is line-based. It does not understand functions, loops over data, or scripts in other files.
 - A file written in one job and downloaded as an artifact in another is not followed.
 - Actions outside the list above are not recognised as agents.
 - It cannot see what tools an agent's own settings allow, so AWI001 says the agent is exposed, not that it is exploitable.
 - A clean report does not mean a workflow is safe.
+
+## How it compares
+
+See [bench/COMPARISON.md](bench/COMPARISON.md) for a run against ci-agent-audit and agentic-actions-guard,
+with its caveats.
 
 ## Development
 

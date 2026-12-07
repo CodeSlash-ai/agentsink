@@ -1,0 +1,14 @@
+name: Ask
+inputs:
+  question:
+    required: true
+outputs:
+  answer:
+    value: ${{ steps.ai.outputs.response }}
+runs:
+  using: composite
+  steps:
+    - id: ai
+      uses: actions/ai-inference@v1
+      with:
+        prompt: ${{ inputs.question }}

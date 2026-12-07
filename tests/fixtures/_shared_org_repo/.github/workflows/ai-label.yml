@@ -1,0 +1,20 @@
+name: Shared AI labeller
+on:
+  workflow_call:
+    inputs:
+      text:
+        type: string
+        required: true
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - id: ask
+        uses: acme/shared/actions/ask@main
+        with:
+          question: ${{ inputs.text }}
+      - run: gh issue edit "$NUMBER" --add-label ${{ steps.ask.outputs.answer }}
+        env:
+          NUMBER: ${{ github.event.issue.number }}
