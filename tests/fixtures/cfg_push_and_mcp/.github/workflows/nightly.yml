@@ -1,0 +1,23 @@
+name: Nightly upkeep
+on:
+  schedule:
+    - cron: "0 3 * * *"
+permissions:
+  contents: write
+jobs:
+  upkeep:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Tidy the docs
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          npx -y @modelcontextprotocol/server-filesystem . &
+          claude -p "Fix broken links in docs/." --allowedTools "Read,Edit"
+      - name: Publish
+        run: |
+          git commit -am "docs: nightly upkeep"
+          git push origin main

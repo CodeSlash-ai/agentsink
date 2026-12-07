@@ -2,6 +2,7 @@
 
 pub mod rx;
 pub mod cache;
+pub mod config;
 pub mod engine;
 pub mod expr;
 pub mod model;

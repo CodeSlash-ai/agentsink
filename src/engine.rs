@@ -377,7 +377,7 @@ impl Analyzer {
         (self.findings.take(), self.unresolved.take(), self.files_scanned.take(), self.agent_steps.get())
     }
 
-    fn keep(&self, f: Finding) {
+    pub fn keep(&self, f: Finding) {
         let fp = f.fingerprint();
         let mut all = self.findings.borrow_mut();
         match all.iter_mut().find(|c| c.fingerprint() == fp) {
@@ -922,6 +922,7 @@ impl Analyzer {
 
         let mut files: TMap = OMap::new();
         self.steps(job.get("steps"), &cx, &mut lv, &mut files, &jc, depth);
+        crate::config::check(self, job, wf, &cx, &jc);
         let mut outs: TMap = OMap::new();
         if let Some(m) = job.get("outputs").as_map() {
             for (name, v) in m.iter() {

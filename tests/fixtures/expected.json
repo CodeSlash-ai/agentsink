@@ -21,6 +21,13 @@
     "vulnerable": true,
     "rules": [
       "AWI001"
+    ],
+    "config": [
+      "AWI102",
+      "AWI103",
+      "AWI104",
+      "AWI105",
+      "AWI107"
     ]
   },
   "p2a_cli_env": {
@@ -58,6 +65,13 @@
     "vulnerable": true,
     "rules": [
       "AWI001"
+    ],
+    "config": [
+      "AWI102",
+      "AWI103",
+      "AWI105",
+      "AWI107",
+      "AWI108"
     ]
   },
   "p2a_or_guard": {
@@ -261,6 +275,11 @@
     "vulnerable": true,
     "rules": [
       "AWI001"
+    ],
+    "config": [
+      "AWI101",
+      "AWI105",
+      "AWI107"
     ]
   },
   "safe_pr_checkout_agent_gated": {
@@ -297,6 +316,14 @@
     "vulnerable": false,
     "rules": [
       "AWI001"
+    ]
+  },
+  "cfg_push_and_mcp": {
+    "vulnerable": false,
+    "rules": [],
+    "config": [
+      "AWI106",
+      "AWI110"
     ]
   }
 }

@@ -46,7 +46,13 @@ fn fixtures_match_expected() {
     for (case, want) in expected().as_object().unwrap() {
         let (_, findings) = scan(&fix(case), &Options::default());
         let live: Vec<_> = findings.iter().filter(|f| f.suppressed.is_none()).collect();
-        let got: BTreeSet<&str> = live.iter().map(|f| f.rule).collect();
+        // configuration rules (AWI1xx) are checked separately, where a fixture lists them
+        let got: BTreeSet<&str> = live.iter().map(|f| f.rule).filter(|r| !r.starts_with("AWI1")).collect();
+        if let Some(cfg) = want.get("config").and_then(|c| c.as_array()) {
+            let got_cfg: BTreeSet<&str> = live.iter().map(|f| f.rule).filter(|r| r.starts_with("AWI1")).collect();
+            let want_cfg: BTreeSet<&str> = cfg.iter().map(|r| r.as_str().unwrap()).collect();
+            assert_eq!(got_cfg, want_cfg, "{case} (configuration rules)");
+        }
         let rules: BTreeSet<&str> = want["rules"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
         assert_eq!(got, rules, "{case}");
         let code = i32::from(want["vulnerable"].as_bool().unwrap());
@@ -60,7 +66,7 @@ fn fixtures_match_expected() {
 #[test]
 fn guarded_paths_are_kept_but_suppressed() {
     let (_, findings) = scan(&fix("safe_guarded_assoc"), &Options::default());
-    assert_eq!(findings.iter().map(|f| f.rule).collect::<Vec<_>>(), ["AWI002"]);
+    assert_eq!(findings.iter().map(|f| f.rule).filter(|r| !r.starts_with("AWI1")).collect::<Vec<_>>(), ["AWI002"]);
     assert!(findings[0].suppressed.is_some());
 }
 
@@ -81,7 +87,8 @@ fn path_crosses_into_composite_action() {
 #[test]
 fn per_event_gate_reports_only_the_open_event() {
     let (_, findings) = scan(&fix("p2a_per_event_gate"), &Options::default());
-    let open: Vec<&str> = findings.iter().filter(|f| f.suppressed.is_none()).map(|f| f.source.as_str()).collect();
+    let open: Vec<&str> =
+        findings.iter().filter(|f| f.suppressed.is_none() && !f.rule.starts_with("AWI1")).map(|f| f.source.as_str()).collect();
     assert_eq!(open, ["github.event.issue.body"]);
 }
 
@@ -96,7 +103,7 @@ fn cross_repo_reference_is_followed_with_repo_map() {
     );
     let opts = Options { repos: vec![("acme/shared".to_string(), shared.clone())], ..Options::default() };
     let (an, findings) = scan(&case, &opts);
-    assert_eq!(findings.iter().map(|f| f.rule).collect::<Vec<_>>(), ["AWI002"]);
+    assert_eq!(findings.iter().map(|f| f.rule).filter(|r| !r.starts_with("AWI1")).collect::<Vec<_>>(), ["AWI002"]);
     assert!(an.unresolved.borrow().is_empty());
     let files: Vec<&str> = findings[0].path.iter().map(|h| h.file.as_str()).collect();
     assert_eq!(files[0], ".github/workflows/main.yml");
