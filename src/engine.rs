@@ -270,10 +270,11 @@ fn has_word(text: &str, name: &str) -> bool {
 /// workflows drive a large shell program can take.
 pub const SCRIPT_BUDGET: u64 = 4 * 1024 * 1024;
 
-/// Names of step outputs that carry bookkeeping (counts, costs, ids, states) rather than text.
+/// Names of step outputs that carry bookkeeping (counts, costs, run states) rather than text.
+/// Numbers, links and ids are left out on purpose: a model can be asked to write those.
 fn bookkeeping(name: &str) -> bool {
     let n = name.to_lowercase();
-    rx!(r"(?:^|[_-])(?:tokens?|cost|usage|duration|elapsed|count|total|exit[_-]?code|session[_-]?id|id|number|sha|url|success|conclusion|outcome|status[_-]?code|turns|num[_-]\w+)$").is_match(&n)
+    rx!(r"(?:^|[_-])(?:tokens?|cost|usage|duration|elapsed|count|total|exit[_-]?code|session[_-]?id|success|conclusion|outcome|turns|num[_-]\w+)$").is_match(&n)
 }
 
 impl Analyzer {
@@ -375,9 +376,9 @@ impl Analyzer {
                 eprintln!("WORK {} {}", self.script_work.get(), f.display());
             }
             if self.over_budget() {
-                self.unresolved.borrow_mut().insert(format!("shell scripts called from {} past the script budget (--script-budget)", self.rel(f)));
+                self.unresolved.borrow_mut().insert(format!("shell scripts called by other scripts in {}, past the script budget (--script-budget)", self.rel(f)));
                 eprintln!(
-                    "agentsink: {}: stopped following shell scripts after {} KB of them; findings past that point are not reported (raise with --script-budget KB, 0 for no limit)",
+                    "agentsink: {}: script budget of {} KB reached; from there on only the scripts the workflow calls directly were read, not the scripts they call (raise with --script-budget KB, 0 for no limit)",
                     self.rel(f),
                     self.script_budget / 1024
                 );

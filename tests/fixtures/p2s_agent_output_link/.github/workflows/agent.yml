@@ -1,0 +1,21 @@
+name: Coding agent
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+  issues: write
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run agent
+        id: pi
+        uses: shaftoe/pi-coding-agent-action@v2
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          prompt: ${{ github.event.comment.body }}
+      - name: Announce
+        run: |
+          echo "Opened ${{ steps.pi.outputs.branch_url }} as PR ${{ steps.pi.outputs.pr_number }}"

@@ -1,0 +1,26 @@
+name: Completion check
+on:
+  issues:
+    types: [opened]
+permissions:
+  issues: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ask the model
+        id: ask
+        env:
+          BODY: ${{ github.event.issue.body }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          RESPONSE=$(curl -s https://api.anthropic.com/v1/messages \
+            -H "x-api-key: $ANTHROPIC_API_KEY" -H "content-type: application/json" \
+            -d "$(jq -n --arg b "$BODY" '{model:"claude-sonnet-4-5",max_tokens:20,messages:[{role:"user",content:("Is this complete? " + $b)}]}')")
+          STATUS=$(echo "$RESPONSE" | jq -r '.content[0].text' | grep -oE 'status: .*' | head -1)
+          echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+      - name: Label
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue edit ${{ github.event.issue.number }} --add-label "status-${{ steps.ask.outputs.status }}"

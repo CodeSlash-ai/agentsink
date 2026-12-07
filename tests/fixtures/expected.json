@@ -377,5 +377,58 @@
   "safe_artifact_same_repo": {
     "vulnerable": false,
     "rules": []
+  },
+  "p2s_agent_output_link": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI002"
+    ]
+  },
+  "safe_fixed_word_filter": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2s_loose_word_filter": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "safe_scheduled_bot_prs": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_scheduled_not_bot": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_opencode_export": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_opencode_run": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_answer_to_temp_file": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2s_answer_rendered_to_exec": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "p2a_agent_counters": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

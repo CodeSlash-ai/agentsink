@@ -368,7 +368,7 @@ pub fn gh_stored(line: &str) -> Option<&'static str> {
         // a list narrowed to one named author or to the bot's own items is not outsider text
         // nor is a list from some other repository, named in a variable, known to be open to outsiders
         let elsewhere = rx!(r"(?:--repo|-R)[= ]\s*\S+").find(rest).map(|m| !m.as_str().to_lowercase().contains("github")).unwrap_or(false);
-        let own = elsewhere || rx!(r"--author[= ]|--app[= ]|--assignee[= ]|\bauthor:\S").is_match(rest);
+        let own = elsewhere || rx!(r"--author[= ]|--app[= ]|--assignee[= ]|(?:^|[\s\x22'=])author:\S").is_match(rest);
         if fields.map(|f| texty.is_match(f)).unwrap_or(false) && !own && !rest.contains("--web") {
             return Some(if m.get(1) == Some("issue") { "gh issue list" } else { "gh pr list" });
         }

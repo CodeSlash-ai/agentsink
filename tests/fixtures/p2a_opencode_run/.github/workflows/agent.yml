@@ -1,0 +1,17 @@
+name: Comment agent
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          NOTE: ${{ github.event.comment.body }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          npm install -g opencode-ai
+          opencode run "$NOTE"

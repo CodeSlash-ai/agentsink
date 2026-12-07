@@ -1,0 +1,24 @@
+name: Dependency review
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr list --state open --search "author:app/dependabot" --json number,title,body > bot_prs.json
+          oldest=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&labels=cleanup&per_page=100" \
+                     --jq '[.[] | select(.pull_request | not)] | .[0].number // empty')
+          echo "$oldest" > oldest.txt
+      - env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          npm install -g @anthropic-ai/claude-code
+          claude -p "Read bot_prs.json and oldest.txt, then group the dependency updates." --dangerously-skip-permissions

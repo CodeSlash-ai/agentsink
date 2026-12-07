@@ -568,6 +568,17 @@ fn reply_marks() -> &'static crate::rx::Rx {
 }
 
 /// Variables that hold the model's reply, followed through plain assignments.
+/// Is the right-hand side a call to a helper that puts its argument in a file (`writeTmp(...)`,
+/// `save_to_file(...)`, `mktemp`)? Judged by the helper's name, which has to start with the verb.
+fn writes_file(rhs: &str) -> bool {
+    let Some(m) = rx!(r"^\s*(?:await\s+)?(?:[\w$]+\.)*([A-Za-z_]\w*)\(").find(rhs) else { return false };
+    let name = m.get(1).unwrap_or("").to_lowercase();
+    ["write", "save"].iter().any(|v| name.starts_with(v) && name.len() > v.len())
+        || ["mktemp", "mkstemp", "mkdtemp", "tmpfile", "tempfile", "tmpname"].contains(&name.as_str())
+        || name.ends_with("tofile")
+        || name.ends_with("to_file")
+}
+
 fn held_vars(text: &str) -> Vec<String> {
     let reply = reply_marks();
     let assign = rx!(r"^\s*(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)\s*(?::\s*[\w\[\], .|]+)?\s*=(?!=)");
@@ -583,7 +594,7 @@ fn held_vars(text: &str) -> Vec<String> {
             }
             let rhs = &l[m.end..];
             // a helper that writes the reply to a file hands back the file's path, not the reply
-            if rx!(r"^\s*(?:await\s+)?[\w.]*(?i:write|save|tmp|temp|dump)\w*\(").is_match(rhs) {
+            if writes_file(rhs) {
                 continue;
             }
             if reply.is_match(rhs) || held.iter().any(|h| word_in(rhs, h)) {
@@ -1023,22 +1034,30 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
     let quiet_key = (path.to_path_buf(), format!("{}|{}|{:?}", host.stack.len(), host.workdir, host.cx.action_dir));
     // What following costs is counted per workflow, the same whether the answer is worked out
     // here or remembered (a remembered answer carries its cost), so that where the budget runs
-    // out does not depend on which thread got to a script first. Once it has run out nothing more
-    // is followed, and the directly called script that took it over is dropped whole.
-    if host.an.over_budget() {
+    // out does not depend on which thread got to a script first. Once it has run out, a script
+    // called from another script is not followed, and a script the workflow calls directly is
+    // read on its own: its lines, without the scripts it calls.
+    let top = host.stack.is_empty();
+    let mut alone = host.an.over_budget();
+    if alone && !top {
         return;
     }
     let work_before = host.an.script_work.get();
-    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) + 256;
-    if quiet_in {
-        if let Some(cost) = QUIET.get(&quiet_key) {
-            host.an.script_work.set(work_before + cost);
-            return;
+    if !alone {
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) + 256;
+        if quiet_in {
+            if let Some(cost) = QUIET.get(&quiet_key) {
+                host.an.script_work.set(work_before + cost);
+                return;
+            }
         }
-    }
-    host.an.script_work.set(work_before + size);
-    if host.an.over_budget() {
-        return;
+        host.an.script_work.set(work_before + size);
+        if host.an.over_budget() {
+            if !top {
+                return;
+            }
+            alone = true;
+        }
     }
     let reads_before = host.an.cx_reads.get();
     let key = (
@@ -1055,14 +1074,21 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
             signature_in(files, Some(&reach))
         ),
     );
-    let cached = SHELL_RUNS.take(&key);
-    let (res, produced) = match cached {
+    let (res, produced) = loop {
+        let key = if alone { (key.0.clone(), format!("{}|alone", key.1)) } else { key.clone() };
+        match SHELL_RUNS.take(&key) {
         Some((res, produced, cost)) => {
-            host.an.script_work.set(work_before + cost);
-            if host.an.over_budget() {
-                return;
+            if !alone {
+                host.an.script_work.set(work_before + cost);
+                if host.an.over_budget() {
+                    if !top {
+                        return;
+                    }
+                    alone = true;
+                    continue;
+                }
             }
-            (res, produced)
+            break (res, produced);
         }
         None => {
             let saved = (host.in_script.take(), host.script_dir.take());
@@ -1102,16 +1128,22 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
                 && res.files.is_empty()
                 && res.all_taints.is_empty()
                 && produced.is_empty();
-            if host.an.over_budget() {
+            if !alone && host.an.over_budget() {
+                // cut short part-way: not an answer to remember
                 SHELL_RUNS.release(&key);
-                return;
+                if !top {
+                    return;
+                }
+                alone = true;
+                continue;
             }
             let cost = host.an.script_work.get() - work_before;
-            if quiet_in && nothing && host.an.cx_reads.get() == reads_before {
-                QUIET.note(quiet_key, cost);
+            if !alone && quiet_in && nothing && host.an.cx_reads.get() == reads_before {
+                QUIET.note(quiet_key.clone(), cost);
             }
             SHELL_RUNS.put(key, (res.clone(), produced.clone(), cost));
-            (res, produced)
+            break (res, produced);
+        }
         }
     };
 
