@@ -149,6 +149,10 @@ pub struct Summary {
     pub unsafe_flags: bool,
     /// Where the model's answer is run as a command inside the program: file, line, the call.
     pub exec_sink: Option<(PathBuf, usize, String)>,
+    /// The agent comes from a general framework, so what it can do depends on the tools it is given.
+    pub framework: bool,
+    /// Code here can run commands, write files or change the repository.
+    pub acts: bool,
 }
 
 fn line_at(text: &str, pos: usize) -> usize {
@@ -260,7 +264,14 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
             r#"|(?:require\(|from\s+)["'](?:@langchain/langgraph|@openai/agents|@mastra/core)[\w/-]*["']"#
         ))
         .find(&text);
+        s.framework = sdk.is_some();
     }
+    s.acts = rx!(concat!(
+        r"ShellTools|PythonTools|CodeInterpreter|allow_code_execution|LocalPythonExecutor|\bsubprocess\b|os\.system|child_process|execSync",
+        r#"|FileTools|FileWriteTool|write_text\(|writeFileSync|writeFile\(|open\([^)\n]*,\s*["']w"#,
+        r"|\.update_file\(|\.create_file\(|\.create_pull\(|create_git_ref|createOrUpdateFileContents|pulls\.create|\.merge\(|git\s+push"
+    ))
+    .is_match(&text);
     let mut model = rx!(concat!(
         r"(?m)^\s*(?:import|from)\s+(anthropic|openai|google\.generativeai|google\.genai|litellm|langchain\w*|mistralai|cohere|boto3)\b",
         r#"|(?:require\(|from\s+)["'](@anthropic-ai/sdk|openai|@google/generative-ai|@google/genai|ai|@ai-sdk/[\w-]+|@aws-sdk/client-bedrock-runtime)["']"#,
@@ -298,6 +309,8 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
         s.writes_output |= sub.writes_output;
         s.unsafe_flags |= sub.unsafe_flags;
         s.reads_event |= sub.reads_event;
+        s.acts |= sub.acts;
+        s.framework |= sub.framework && sub.agent.is_some();
         if s.exec_sink.is_none() {
             s.exec_sink = sub.exec_sink;
         }
@@ -307,6 +320,14 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
             s.line = sub.line;
             s.agent_file = sub.agent_file;
         }
+    }
+    s
+}
+
+/// A framework agent whose tools only look things up is a model call, not an agent that can act.
+fn graded(mut s: Summary) -> Summary {
+    if s.framework && s.tools && !s.acts {
+        s.tools = false;
     }
     s
 }
@@ -654,7 +675,7 @@ fn program(
     out: &mut Nested,
 ) {
     let an = host.an;
-    let s = summarize(path, &an.index, &mut Vec::new());
+    let s = graded(summarize(path, &an.index, &mut Vec::new()));
     let Some(agent) = s.agent.clone() else { return };
     an.note_script(rel);
     let mut fed: Vec<Vec<Taint>> = Vec::new();

@@ -238,5 +238,9 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "safe_script_crew_readonly": {
+    "vulnerable": false,
+    "rules": []
   }
 }
