@@ -21,6 +21,7 @@ const MAX_DEPTH: usize = 5;
 const WORKSPACE: &str = "\u{0}workspace";
 const PR_FILES: &str = "files of the pull request's branch";
 const FETCHED: &str = "issue or pull request text fetched with `gh`";
+const COMMITS: &str = "commit messages of merged changes";
 const ARTIFACT: &str = "artifacts of the run that triggered this workflow";
 const TOLD: &str = "issue or pull request text the agent fetches itself";
 const POINTED: &str = "issue or pull request the agent is pointed at by number";
@@ -407,6 +408,68 @@ impl Analyzer {
         }
     }
 
+    /// A step that posts an agent mention (`@claude ...`) as a comment under a personal or app
+    /// token. A comment from that account starts the agent's own workflow as a trusted user, so
+    /// the agent's check on who asked passes for an item an outsider opened. (A comment posted
+    /// with the job's own token starts no workflow.)
+    fn summons(&self, st: &Y, cx: &Ctx, guard: &Option<String>, line: usize) {
+        let code = format!("{}\n{}", st.get("run").text(), st.get("with").get("script").text());
+        if !code.contains('@') || line == 0 {
+            return;
+        }
+        let Some(m) = rx!(r#"(?:--body(?:=|\s+)|-b\s+|\bbody\s*[:=]\s*)["'`]\s*(@(?:claude|codex|copilot|gemini-cli|gemini|opencode|cursoragent|cursor|jules|openhands-agent|openhands|devin|qwen)\b)"#).find(&code)
+        else {
+            return;
+        };
+        let mention = m.get(1).unwrap_or("@agent").to_string();
+        let token = [st.get("env").get("GH_TOKEN"), st.get("env").get("GITHUB_TOKEN"), st.get("with").get("github-token"), st.get("with").get("token")]
+            .iter()
+            .map(|v| v.text().to_string())
+            .find(|v| !v.is_empty())
+            .unwrap_or_default();
+        if token.is_empty() || rx!(r"github\.token|secrets\.GITHUB_TOKEN\b").is_match(&token) {
+            return;
+        }
+        let token = token.trim_matches(|c: char| c == '$' || c == '{' || c == '}' || c.is_whitespace()).to_string();
+        let reach = match self.event_taint("an event outsiders can fire", String::new(), cx, guard, &cx.file, line) {
+            Some(t) if t.guard.is_none() => format!("on {}", t.events.iter().cloned().collect::<Vec<_>>().join(", ")),
+            Some(_) => return,
+            None if cx.triggers.contains("schedule") && rx!(r"\bgh\s+(?:issue|pr)\s+list\b|issues\.listForRepo|pulls\.list\b").is_match(&code) => {
+                "on a timer, for the open issues or pull requests it lists".to_string()
+            }
+            None => return,
+        };
+        if cx.soft.is_some() {
+            return;
+        }
+        // is there a workflow here that answers that mention?
+        let answered = self.workflow_files().iter().any(|f| {
+            std::fs::read_to_string(f).map(|t| t.contains("issue_comment") && t.contains(&mention) && self.rel(f) != cx.file).unwrap_or(false)
+        });
+        let message = format!(
+            "This step posts `{mention}` as a comment with `{token}` {reach}. A comment from that account starts the agent's workflow as a trusted user, on an item anyone may have opened."
+        );
+        let mut notes = Vec::new();
+        if answered {
+            notes.push(format!("A workflow in this repository runs on comments that contain `{mention}`."));
+        }
+        self.keep(Finding {
+            rule: "AWI004",
+            severity: if answered { "high" } else { "medium" },
+            title: "Workflow calls an AI agent in under a trusted identity".to_string(),
+            file: cx.file.clone(),
+            line,
+            message: message.clone(),
+            path: vec![Hop { text: message, file: cx.file.clone(), line }],
+            fix: "Check who opened the item before posting the mention, or post it with the job's own token and start the agent from this workflow instead.".to_string(),
+            source: "an item outsiders can open".to_string(),
+            notes,
+            suppressed: None,
+            confidence: if answered { "high" } else { "medium" },
+            order: self.origin.get(),
+        });
+    }
+
     /// A job that hands an outsider-reachable event to a reusable workflow in another repository
     /// which, by its name or the secrets it is given, runs an agent. The scan cannot read it, so
     /// it says so instead of saying nothing.
@@ -721,6 +784,27 @@ impl Analyzer {
             }
             groups.extend(t.map(|t| vec![t]));
         }
+        // Commit messages read out of the history: on the default branch they include what
+        // outside contributors wrote in changes that were merged. A format that prints only
+        // hashes, dates or names carries none of that.
+        if text.contains("git ") && rx!(r"\bgit\s+(?:log|shortlog)\b").is_match(text) {
+            let line = text.lines().find(|l| rx!(r"\bgit\s+(?:log|shortlog)\b").is_match(l)).unwrap_or("");
+            let format = rx!(r#"--(?:pretty|format)(?:=|\s+)(?:format:|tformat:)?("[^"]*"|'[^']*'|\S+)"#).find(line).and_then(|m| m.get(1));
+            let words = format.map(|f| rx!(r"%[sbBN]|oneline|short|medium|full|raw").is_match(f)).unwrap_or(true);
+            if words && !rx!(r"\|\s*wc\b|--count\b|-1\s+--format=%[HhcaC]").is_match(line) {
+                groups.push(vec![Taint {
+                    source: COMMITS.to_string(),
+                    events: ["stored".to_string()].into_iter().collect(),
+                    hops: vec![Hop {
+                        text: "`git log` reads commit messages, some written by outside contributors whose changes were merged".to_string(),
+                        file: file.to_string(),
+                        line: ln,
+                    }],
+                    via_agent: false,
+                    guard: None,
+                }]);
+            }
+        }
         if let Some(what) = stored {
             groups.push(vec![Taint {
                 source: "issues and pull requests anyone can open, read later by this job".to_string(),
@@ -842,6 +926,10 @@ impl Analyzer {
         if label_only || cx.needs_label.is_some() {
             sev = sev_shift(sev, -1);
             notes.push("Runs only after someone with triage rights adds a label; the text it then reads is still the outsider's.".to_string());
+        }
+        if t.source == COMMITS {
+            sev = sev_shift(sev, -2);
+            notes.push("The text is commit messages of changes a maintainer merged: an outsider's words get in only through an accepted contribution.".to_string());
         }
         if let Some(label) = &cx.sticky_label {
             notes.push(format!("The job tests that the label `{label}` is on the item, and it also runs when the author pushes new commits or edits the text: the label was given to an earlier version, and nothing takes it off."));
@@ -1299,6 +1387,7 @@ impl Analyzer {
             _ => cx,
         };
         let first_line = [st.get("uses").line(), st.get("run").line(), st.line()].into_iter().find(|l| *l > 0).unwrap_or(0);
+        self.summons(st, cx, &guard, first_line);
         if let Some(t) = self.untrusted_checkout(st, cx, &guard, first_line) {
             files.insert(WORKSPACE, vec![t]);
         }

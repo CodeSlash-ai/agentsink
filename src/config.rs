@@ -65,6 +65,54 @@ impl Out<'_> {
     }
 }
 
+/// An agent that handles a dependency bot's pull requests and whose job can approve or merge on
+/// what it says. The bot is trusted, but the body of its pull request quotes release notes,
+/// changelogs and commit lists written by the upstream projects: third-party text with a say in
+/// what gets merged.
+fn upstream_text(an: &Analyzer, job: &Y, cx: &Ctx, found: &[Site]) {
+    let mut parts = Vec::new();
+    job.strings(&mut parts);
+    let text = parts.join("\n");
+    if !(text.contains("dependabot") || text.contains("renovate")) {
+        return;
+    }
+    let bot = rx!(r"(?i)dependabot\[bot\]|renovate\[bot\]|app/dependabot|app/renovate[\w-]*|dependabot/fetch-metadata").find(&text);
+    let acts = rx!(concat!(
+        r"\bgh\s+pr\s+review\b[^\n]*--approve|\bgh\s+pr\s+merge\b|createReview|event:\s*['\x22]?APPROVE|event=APPROVE",
+        r"|pulls\.merge\b|enablePullRequestAutoMerge|\bauto-?merge\b"
+    ))
+    .find(&text);
+    let (Some(bot), Some(acts)) = (bot, acts) else { return };
+    let Some(site) = found.first() else { return };
+    if site.line == 0 {
+        return;
+    }
+    let message = format!(
+        "{} reads the pull requests of `{}`, whose text quotes release notes and changelogs written by the upstream projects, and this job can act on its verdict (`{}`).",
+        site.name,
+        bot.as_str(),
+        acts.as_str().split_whitespace().collect::<Vec<_>>().join(" ")
+    );
+    an.keep(Finding {
+        rule: "AWI001",
+        severity: "medium",
+        title: "Untrusted text reaches an AI agent that can act".to_string(),
+        file: cx.file.clone(),
+        line: site.line,
+        message: message.clone(),
+        path: vec![
+            Hop { text: "a dependency update's pull request carries release notes, changelogs and commit lists from the upstream project".to_string(), file: cx.file.clone(), line: site.line },
+            Hop { text: message, file: cx.file.clone(), line: site.line },
+        ],
+        fix: "Let the agent comment only, and keep approving and merging to a rule that does not read free text (version range, passing checks, a list of allowed packages).".to_string(),
+        source: "release notes and changelogs quoted in a dependency bot's pull request".to_string(),
+        notes: vec!["It takes a hostile or compromised upstream release to use this; the bot itself is not the author of that text.".to_string()],
+        suppressed: None,
+        confidence: "medium",
+        order: an.origin.get(),
+    });
+}
+
 /// Flags and inputs that switch an agent's permission checks off.
 fn unchecked(text: &str) -> Option<String> {
     let m = rx!(concat!(
@@ -84,6 +132,7 @@ pub fn check(an: &Analyzer, job: &Y, wf: &Y, cx: &Ctx, jc: &JobCtx) {
         return;
     }
     let out = Out { an, file: &cx.file };
+    upstream_text(an, job, cx, &found);
     let outsider = cx.triggers.iter().any(|(k, _)| expr::is_external(k));
     let gated = cx.guard.is_some();
     let trig = |name: &str| cx.triggers.iter().any(|(k, _)| k == name);

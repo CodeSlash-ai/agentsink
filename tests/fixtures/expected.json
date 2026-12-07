@@ -494,5 +494,35 @@
   "safe_scheduled_told_bot_only": {
     "vulnerable": false,
     "rules": []
+  },
+  "p2a_mention_relay": {
+    "vulnerable": true,
+    "rules": [
+      "AWI004"
+    ]
+  },
+  "safe_mention_relay_same_repo": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_dependency_bot_merges": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_dependency_bot_comment_only": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2w_commit_log_release_notes": {
+    "vulnerable": false,
+    "rules": [
+      "AWI003"
+    ]
+  },
+  "safe_commit_log_hashes_only": {
+    "vulnerable": false,
+    "rules": []
   }
 }
