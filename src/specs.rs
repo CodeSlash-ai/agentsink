@@ -191,6 +191,10 @@ pub fn cli_in(line: &str) -> Option<String> {
     if rx!(r"^\s+(--version|-v|-V|--help|-h|update|upgrade|install|doctor|login|logout|mcp|config|api|auth|models|session|serve|completion|recipe\s+validate|recipe\s+list)\b").is_match(rest) {
         return None;
     }
+    // subcommands of opencode that read or move a session rather than run the agent
+    if name == "opencode" && rx!(r"^\s+(export|import|stats|debug|web|acp|attach|uninstall|agent\s+(?:list|create))\b").is_match(rest) {
+        return None;
+    }
     Some(name.to_string())
 }
 
@@ -324,30 +328,59 @@ fn gh_runs(line: &str) -> bool {
     })
 }
 
+/// The rest of one command from `start`: up to an unquoted `|`, `;`, `&` or the end of the line,
+/// carrying on over a backslash at the end of a line.
+fn command_rest(text: &str, start: usize) -> &str {
+    let b = text.as_bytes();
+    let (mut i, mut quote) = (start, 0u8);
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\\' {
+            i += 2;
+            continue;
+        }
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if matches!(c, b'|' | b';' | b'&' | b'\n') {
+            break;
+        }
+        i += 1;
+    }
+    let mut end = i.min(b.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[start..end]
+}
+
 pub fn gh_stored(line: &str) -> Option<&'static str> {
     if (!line.contains("gh ") && !line.contains("gh\t")) || !gh_runs(line) {
         return None;
     }
     let texty = rx!(r"\b(?:body|title|comments|reviews|commits|message)\b");
-    if let Some(m) = rx!(r"\bgh\s+(issue|pr)\s+list\b([^|;&\n]*)").find(line) {
-        let rest = m.get(2).unwrap_or("");
+    if let Some(m) = rx!(r"\bgh\s+(issue|pr)\s+list\b").find(line) {
+        let rest = command_rest(line, m.end);
         let fields = rx!(r"--json[= ]\s*(\S+)").find(rest).and_then(|j| j.get(1));
         // a list narrowed to one named author or to the bot's own items is not outsider text
         // nor is a list from some other repository, named in a variable, known to be open to outsiders
         let elsewhere = rx!(r"(?:--repo|-R)[= ]\s*\S+").find(rest).map(|m| !m.as_str().to_lowercase().contains("github")).unwrap_or(false);
-        let own = elsewhere || rx!(r"--author[= ]|--app[= ]|--assignee[= ]").is_match(rest);
+        let own = elsewhere || rx!(r"--author[= ]|--app[= ]|--assignee[= ]|\bauthor:\S").is_match(rest);
         if fields.map(|f| texty.is_match(f)).unwrap_or(false) && !own && !rest.contains("--web") {
             return Some(if m.get(1) == Some("issue") { "gh issue list" } else { "gh pr list" });
         }
     }
-    if let Some(m) = rx!(r"\bgh\s+search\s+(?:issues|prs)\b([^|;&\n]*)").find(line) {
-        let fields = rx!(r"--json[= ]\s*(\S+)").find(m.get(1).unwrap_or("")).and_then(|j| j.get(1));
+    if let Some(m) = rx!(r"\bgh\s+search\s+(?:issues|prs)\b").find(line) {
+        let fields = rx!(r"--json[= ]\s*(\S+)").find(command_rest(line, m.end)).and_then(|j| j.get(1));
         if fields.map(|f| texty.is_match(f)).unwrap_or(false) {
             return Some("gh search");
         }
     }
-    if let Some(m) = rx!(r"\bgh\s+api\b([^|;&\n]*)").find(line) {
-        let rest = m.get(1).unwrap_or("");
+    if let Some(m) = rx!(r"\bgh\s+api\b").find(line) {
+        let rest = command_rest(line, m.end);
         let reads = rx!(r"/(?:issues|pulls)(?:/comments)?(?=[\s\x22'?]|$)").is_match(rest);
         let writes = rx!(r"(?:-X|--method)[= ]\s*(?i:post|patch|put|delete)|\s(?:-f|-F|--field|--raw-field|--input)\b").is_match(rest);
         let filter = rx!(r"(?:--jq|-q)[= ]\s*(\x22[^\x22]*\x22|'[^']*'|\S+)").find(rest).and_then(|j| j.get(1));

@@ -261,6 +261,12 @@ fn has_word(text: &str, name: &str) -> bool {
     })
 }
 
+/// Names of step outputs that carry bookkeeping (counts, costs, ids, states) rather than text.
+fn bookkeeping(name: &str) -> bool {
+    let n = name.to_lowercase();
+    rx!(r"(?:^|[_-])(?:tokens?|cost|usage|duration|elapsed|count|total|exit[_-]?code|session[_-]?id|id|number|sha|url|success|conclusion|outcome|status[_-]?code|turns|num[_-]\w+)$").is_match(&n)
+}
+
 impl Analyzer {
     pub fn new(root: &Path, repos: &[(String, PathBuf)], name: Option<&str>) -> Analyzer {
         let root = canon(root);
@@ -468,7 +474,9 @@ impl Analyzer {
             let Some(outs) = outs else { return Vec::new() };
             let empty: Vec<Taint> = Vec::new();
             if parts.len() >= 4 && parts[2] == "outputs" {
-                return merge2(outs.get(parts[3]).unwrap_or(&empty), outs.get("*").unwrap_or(&empty));
+                // a counter, a cost or an id among an agent's outputs is not the model's words
+                let any = if bookkeeping(parts[3]) { &empty } else { outs.get("*").unwrap_or(&empty) };
+                return merge2(outs.get(parts[3]).unwrap_or(&empty), any);
             }
             if whole_ok {
                 return merge(outs.values().map(|v| &v[..]));

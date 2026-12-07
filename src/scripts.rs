@@ -582,6 +582,10 @@ fn held_vars(text: &str) -> Vec<String> {
                 continue;
             }
             let rhs = &l[m.end..];
+            // a helper that writes the reply to a file hands back the file's path, not the reply
+            if rx!(r"^\s*(?:await\s+)?[\w.]*(?i:write|save|tmp|temp|dump)\w*\(").is_match(rhs) {
+                continue;
+            }
             if reply.is_match(rhs) || held.iter().any(|h| word_in(rhs, h)) {
                 held.push(name);
             }

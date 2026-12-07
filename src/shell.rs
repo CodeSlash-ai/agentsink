@@ -233,6 +233,10 @@ fn passes_text(rhs: &str) -> bool {
     {
         return false;
     }
+    // only one of a few fixed words is kept
+    if rhs.contains("grep") && rx!(r#"\|\s*grep\s+-\w*o\w*\s+['"]\^?\(?[A-Za-z0-9_-]+(?:\\?\|[A-Za-z0-9_-]+)+\)?\$?['"]"#).is_match(rhs) {
+        return false;
+    }
     let cmds: Vec<String> = rx!(r"\$\(\s*([\w./-]+)|`\s*([\w./-]+)")
         .find_all(rhs)
         .iter()
