@@ -1,0 +1,21 @@
+name: Report
+on:
+  issues:
+    types: [opened]
+permissions:
+  issues: write
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dashboard row
+        env:
+          TITLE: ${{ github.event.issue.title }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "| Issue | Harness | llm | Model |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| $TITLE | smoke | n/a | n/a |" >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          ((status == 124)) && printf '::error::selection exceeded the limit (opencode exit %s)\n' "$status"
+          REASON="failed (codex exited non-zero)"
+          echo "$REASON"

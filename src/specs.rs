@@ -163,7 +163,7 @@ pub fn cli_in(line: &str) -> Option<String> {
     let found = cli_scan(line);
     let (name, end) = found?;
     let rest = &line[end..];
-    if rx!(r"^\s+(--version|-v|-V|--help|-h|update|upgrade|install|doctor|login|logout|mcp|config|api|auth|models|session|serve|completion)\b").is_match(rest) {
+    if rx!(r"^\s+(--version|-v|-V|--help|-h|update|upgrade|install|doctor|login|logout|mcp|config|api|auth|models|session|serve|completion|recipe\s+validate|recipe\s+list)\b").is_match(rest) {
         return None;
     }
     Some(name.to_string())
@@ -210,13 +210,66 @@ fn cli_scan(line: &str) -> Option<(&str, usize)> {
     best.map(|(s, e)| (&line[s..e], e))
 }
 
+/// Is the byte at `pos` inside a quoted string, going by its own line? `$( )` inside double
+/// quotes is code again. A line with an odd number of double quotes is part of a longer string
+/// and tells nothing.
+fn in_quotes(line: &str, pos: usize) -> bool {
+    let from = line[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let to = line[pos..].find('\n').map(|i| pos + i).unwrap_or(line.len());
+    let b = line.as_bytes();
+    let unescaped = |i: usize| i == from || b[i - 1] != b'\\';
+    if (from..to).filter(|i| b[*i] == b'"' && unescaped(*i)).count() % 2 == 1 {
+        return false;
+    }
+    // quote state, and the states left behind on entering each `$(`
+    let (mut single, mut double) = (false, false);
+    let mut outer: Vec<(bool, usize)> = Vec::new();
+    let mut depth = 0usize;
+    let mut i = from;
+    while i < pos {
+        let c = b[i];
+        if single {
+            single = c != b'\'';
+        } else if c == b'\\' {
+            i += 1;
+        } else if c == b'"' {
+            double = !double;
+        } else if c == b'\'' && !double {
+            single = true;
+        } else if c == b'$' && b.get(i + 1) == Some(&b'(') {
+            outer.push((double, depth));
+            double = false;
+            depth = 0;
+            i += 1;
+        } else if c == b'(' && !double {
+            depth += 1;
+        } else if c == b')' && !double {
+            if depth > 0 {
+                depth -= 1;
+            } else if let Some((d, dep)) = outer.pop() {
+                double = d;
+                depth = dep;
+            }
+        }
+        i += 1;
+    }
+    single || double
+}
+
 fn command_position(line: &str, at: usize) -> bool {
     let before = line[..at].trim_end_matches(|c: char| c.is_whitespace() && c != '\n');
     let spaced = before.len() < at;
     if before.is_empty() || before.ends_with('\n') {
         return true;
     }
-    if before.ends_with(|c| matches!(c, '|' | ';' | '&' | '(' | '`')) {
+    if before.ends_with("$(") || before.ends_with('`') {
+        return true;
+    }
+    // `echo "| claude |"`, `printf '(codex exited)'`: punctuation inside a string starts no command
+    if in_quotes(line, at) {
+        return false;
+    }
+    if before.ends_with(|c| matches!(c, '|' | ';' | '&' | '(')) {
         return true;
     }
     // a keyword or a runner, with its own flags, then the tool
@@ -255,7 +308,9 @@ pub fn gh_stored(line: &str) -> Option<&'static str> {
         let rest = m.get(2).unwrap_or("");
         let fields = rx!(r"--json[= ]\s*(\S+)").find(rest).and_then(|j| j.get(1));
         // a list narrowed to one named author or to the bot's own items is not outsider text
-        let own = rx!(r"--author[= ]|--app[= ]|--assignee[= ]").is_match(rest);
+        // nor is a list from some other repository, named in a variable, known to be open to outsiders
+        let elsewhere = rx!(r"(?:--repo|-R)[= ]\s*\S+").find(rest).map(|m| !m.as_str().to_lowercase().contains("github")).unwrap_or(false);
+        let own = elsewhere || rx!(r"--author[= ]|--app[= ]|--assignee[= ]").is_match(rest);
         if fields.map(|f| texty.is_match(f)).unwrap_or(false) && !own && !rest.contains("--web") {
             return Some(if m.get(1) == Some("issue") { "gh issue list" } else { "gh pr list" });
         }

@@ -21,6 +21,8 @@ options:
   --min-severity SEVERITY     hide findings below this severity (default: low)
   --show-guarded              also show paths that a trust check already blocks
   --no-follow-scripts         do not read the script files that steps call
+  --threads N                 threads to use (default: one per available CPU, at most 16;
+                              AGENTSINK_THREADS sets the same)
 
 severities: info, low, medium, high, critical
 exit status: 0 clean, 1 findings at or above --fail-on, 2 usage or scan error";
@@ -46,6 +48,7 @@ fn run(args: Vec<String>) -> i32 {
         (None, None, None, None);
     let (mut format, mut fail_on, mut min_sev) = ("text".to_string(), "high".to_string(), "low".to_string());
     let (mut show_guarded, mut follow) = (false, true);
+    let mut threads: Option<usize> = None;
     let mut repo_map: Vec<String> = Vec::new();
     let mut it = args.into_iter().skip(1);
     while let Some(a) = it.next() {
@@ -57,10 +60,14 @@ fn run(args: Vec<String>) -> i32 {
         match flag.as_str() {
             "--show-guarded" => show_guarded = true,
             "--no-follow-scripts" => follow = false,
-            "--root" | "--repo" | "--repo-map" | "--format" | "--output" | "--fail-on" | "--min-severity" => {
+            "--root" | "--repo" | "--repo-map" | "--format" | "--output" | "--fail-on" | "--min-severity" | "--threads" => {
                 let Some(v) = value(&mut it) else { return usage(&format!("{flag} needs a value")) };
                 match flag.as_str() {
                     "--root" => root = Some(v),
+                    "--threads" => match v.parse::<usize>() {
+                        Ok(n) if n > 0 => threads = Some(n),
+                        _ => return usage(&format!("--threads must be a number above 0, got: {v}")),
+                    },
                     "--repo" => name = Some(v),
                     "--repo-map" => repo_map.push(v),
                     "--format" => format = v,
@@ -98,7 +105,7 @@ fn run(args: Vec<String>) -> i32 {
             }
         }
     }
-    let opts = Options { root: root.map(PathBuf::from), repos, name, follow_scripts: follow };
+    let opts = Options { root: root.map(PathBuf::from), repos, name, follow_scripts: follow, threads };
     // a scanner crash must not look like a clean result
     let scanned = std::panic::catch_unwind(|| scan(&path, &opts));
     let Ok((an, findings)) = scanned else {

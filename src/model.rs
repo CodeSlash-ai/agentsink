@@ -82,6 +82,9 @@ pub struct Finding {
     pub notes: Vec<String>,
     pub suppressed: Option<String>,
     pub confidence: &'static str,
+    /// Position of the workflow file that led here, among the files scanned: the earliest one
+    /// wins when two reach the same finding, whichever thread got there first.
+    pub order: usize,
 }
 
 impl Finding {

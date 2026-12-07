@@ -1,0 +1,32 @@
+name: Mention
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+  issues: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      qualified: ${{ steps.who.outputs.result }}
+    steps:
+      - id: who
+        uses: actions/github-script@v7
+        with:
+          result-encoding: string
+          script: |
+            const allowedUsers = ['maintainer-one', 'maintainer-two'];
+            return String(allowedUsers.includes(context.payload.comment.user.login));
+  answer:
+    needs: check
+    if: needs.check.outputs.qualified == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Answer
+        env:
+          COMMENT: ${{ github.event.comment.body }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          claude -p "Do what this comment asks: $COMMENT" --dangerously-skip-permissions

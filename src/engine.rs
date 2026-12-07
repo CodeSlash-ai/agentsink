@@ -122,6 +122,8 @@ struct Call {
 struct WfState {
     needs: OMap<TMap>,
     job_gates: HashMap<String, BTreeSet<String>>,
+    /// Jobs whose own steps check who is asking.
+    checkers: BTreeSet<String>,
 }
 
 pub struct Analyzer {
@@ -134,6 +136,8 @@ pub struct Analyzer {
     pub agent_steps: Cell<usize>,
     /// Times the triggers and gates of the calling job were consulted to build a source.
     pub cx_reads: Cell<u64>,
+    /// Position, among the files scanned, of the workflow file being analysed.
+    pub origin: Cell<usize>,
     pub index: scripts::Index,
     pub follow_scripts: bool,
 }
@@ -277,6 +281,7 @@ impl Analyzer {
             files_scanned: RefCell::new(Vec::new()),
             agent_steps: Cell::new(0),
             cx_reads: Cell::new(0),
+            origin: Cell::new(0),
             index: scripts::Index::new(roots),
             follow_scripts: true,
         }
@@ -300,7 +305,7 @@ impl Analyzer {
     pub fn run(&self, files: Option<Vec<PathBuf>>) -> Vec<Finding> {
         let files = files.filter(|f| !f.is_empty()).unwrap_or_else(|| self.workflow_files());
         let called = self.called_workflows(&files);
-        self.run_part(&files, &called);
+        self.run_part(&files, &called, 0);
         self.sorted_findings()
     }
 
@@ -324,8 +329,9 @@ impl Analyzer {
     }
 
     /// Analyse some of the workflow files; `called` lists the workflows reached through a caller.
-    pub fn run_part(&self, files: &[PathBuf], called: &[PathBuf]) {
-        for f in files {
+    pub fn run_part(&self, files: &[PathBuf], called: &[PathBuf], first: usize) {
+        for (i, f) in files.iter().enumerate() {
+            self.origin.set(first + i);
             let Some(wf) = load(f) else { continue };
             if wf.get("jobs").as_map().is_none() {
                 continue;
@@ -342,7 +348,7 @@ impl Analyzer {
     pub fn sorted_findings(&self) -> Vec<Finding> {
         let mut out = self.findings.borrow().clone();
         out.sort_by(|a, b| {
-            sev_rank(b.severity).cmp(&sev_rank(a.severity)).then(a.file.cmp(&b.file)).then(a.line.cmp(&b.line))
+            sev_rank(b.severity).cmp(&sev_rank(a.severity)).then(a.file.cmp(&b.file)).then(a.line.cmp(&b.line)).then(a.order.cmp(&b.order))
         });
         out
     }
@@ -369,8 +375,10 @@ impl Analyzer {
         match all.iter_mut().find(|c| c.fingerprint() == fp) {
             None => all.push(f),
             Some(cur) => {
+                let same_kind = cur.suppressed.is_some() == f.suppressed.is_some();
                 let better = (cur.suppressed.is_some() && f.suppressed.is_none())
-                    || (cur.suppressed.is_some() == f.suppressed.is_some() && sev_rank(f.severity) > sev_rank(cur.severity));
+                    || (same_kind && sev_rank(f.severity) > sev_rank(cur.severity))
+                    || (same_kind && sev_rank(f.severity) == sev_rank(cur.severity) && f.order < cur.order);
                 if better {
                     *cur = f;
                 }
@@ -690,6 +698,7 @@ impl Analyzer {
             notes,
             suppressed: if open.is_empty() { t.guard.clone() } else { None },
             confidence,
+            order: self.origin.get(),
         };
         self.keep(f);
     }
@@ -726,7 +735,14 @@ impl Analyzer {
             None => (own, None, BTreeSet::new(), BTreeSet::new(), OMap::new(), None),
         };
         let unknown = !is_call && !triggers.is_empty() && triggers.iter().all(|(k, _)| k == "workflow_call");
-        let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new() };
+        let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new(), checkers: BTreeSet::new() };
+        for (id, job) in wf.get("jobs").as_map().map(|m| m.iter().collect::<Vec<_>>()).unwrap_or_default() {
+            let mut text = Vec::new();
+            job.strings(&mut text);
+            if text.iter().any(|s| expr::checks_person(s)) {
+                st.checkers.insert(id.to_lowercase());
+            }
+        }
         let base = Ctx {
             file,
             triggers,
@@ -847,6 +863,13 @@ impl Analyzer {
                 })
                 .then(|| "a collaborator-permission check inside the job".to_string())
         });
+        if cx.soft.is_none() {
+            // the condition leans on an output of a job that checks who is asking
+            cx.soft = expr::needed_outputs(cond)
+                .into_iter()
+                .find(|j| st.checkers.contains(j))
+                .map(|j| format!("needs.{j}.outputs"));
+        }
         cx.needs_label = base.needs_label.clone().or_else(|| {
             let m = rx!(r"contains\(\s*(?:toJSON\()?github\.event\.(?:issue|pull_request)\.labels\.\*\.name\)?\s*,\s*'([^']+)'\s*\)|github\.event\.label\.name\s*==\s*'([^']+)'")
                 .find(cond)?;

@@ -36,16 +36,20 @@ pub struct Options {
     pub repos: Vec<(String, PathBuf)>,
     pub name: Option<String>,
     pub follow_scripts: bool,
+    /// Threads to analyse workflow files on. None: one per available CPU, at most MAX_THREADS.
+    pub threads: Option<usize>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { root: None, repos: Vec::new(), name: None, follow_scripts: true }
+        Options { root: None, repos: Vec::new(), name: None, follow_scripts: true, threads: None }
     }
 }
 
 /// Repositories with at least this many workflow files are analysed on several threads.
-const PARALLEL_FROM: usize = 24;
+const PARALLEL_FROM: usize = 4;
+/// Most threads used unless --threads or AGENTSINK_THREADS asks for another number.
+pub const MAX_THREADS: usize = 16;
 
 /// Scan a repository, or one workflow file inside it.
 pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Finding>) {
@@ -54,22 +58,34 @@ pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Findin
     let mut an = engine::Analyzer::new(&root, &opts.repos, opts.name.as_deref());
     an.follow_scripts = opts.follow_scripts;
     let files = if path.is_file() { vec![path] } else { an.workflow_files() };
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16);
-    if files.len() < PARALLEL_FROM || threads < 2 || std::env::var("AGENTSINK_THREADS").map(|v| v == "1").unwrap_or(false) {
+    // --threads, else AGENTSINK_THREADS, else one per CPU this process may use (the count respects
+    // cgroup limits and CPU affinity) up to MAX_THREADS; never more threads than files
+    let asked = opts.threads.or_else(|| std::env::var("AGENTSINK_THREADS").ok().and_then(|v| v.parse::<usize>().ok())).filter(|n| *n > 0);
+    let threads = asked
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(MAX_THREADS))
+        .min(files.len());
+    if files.len() < PARALLEL_FROM || threads < 2 {
         let findings = an.run(Some(files));
         return (an, findings);
     }
     // Many workflow files: each thread analyses every n-th one with its own analyzer.
     let called = an.called_workflows(&files);
     let (files, called, root_ref) = (&files, &called, &root);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next = &next;
     let parts: Vec<_> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..threads)
             .map(|i| {
                 s.spawn(move || {
                     let mut part = engine::Analyzer::new(root_ref, &opts.repos, opts.name.as_deref());
                     part.follow_scripts = opts.follow_scripts;
-                    let mine: Vec<PathBuf> = files.iter().skip(i).step_by(threads).cloned().collect();
-                    part.run_part(&mine, called);
+                    // take the next file nobody has started: a thread that drew quick files does more of them
+                    let _ = i;
+                    loop {
+                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(file) = files.get(at) else { break };
+                        part.run_part(std::slice::from_ref(file), called, at);
+                    }
                     part.take()
                 })
             })

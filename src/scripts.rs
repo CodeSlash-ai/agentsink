@@ -43,60 +43,67 @@ fn read(path: &Path) -> Option<String> {
 /// Script files of the known repositories, for looking a script up by the tail of its path.
 pub struct Index {
     pub roots: Vec<PathBuf>,
-    files: RefCell<Option<Vec<PathBuf>>>,
-    by_name: RefCell<Option<std::collections::HashMap<String, Vec<PathBuf>>>>,
+    data: RefCell<Option<Arc<IndexData>>>,
 }
+
+struct IndexData {
+    by_name: std::collections::HashMap<String, Vec<PathBuf>>,
+}
+
+static INDEXES: Shared<Vec<PathBuf>, Arc<IndexData>> = Shared::new();
 
 impl Index {
     pub fn new(roots: Vec<PathBuf>) -> Index {
-        Index { roots, files: RefCell::new(None), by_name: RefCell::new(None) }
+        Index { roots, data: RefCell::new(None) }
     }
 
-    fn load(&self) {
-        if self.files.borrow().is_some() {
-            return;
+    /// The script files under the roots and the same list by file name, walked once per scan
+    /// however many threads ask.
+    fn data(&self) -> Arc<IndexData> {
+        if let Some(d) = self.data.borrow().as_ref() {
+            return d.clone();
         }
-        let mut found: Vec<PathBuf> = Vec::new();
-        for root in &self.roots {
-            let mut stack = vec![root.clone()];
-            while let Some(d) = stack.pop() {
-                if found.len() >= MAX_FILES {
-                    break;
-                }
-                let Ok(entries) = std::fs::read_dir(&d) else { continue };
-                for e in entries.filter_map(|e| e.ok()) {
-                    let Ok(kind) = e.file_type() else { continue };
-                    let p = e.path();
-                    if kind.is_symlink() {
-                        continue;
+        let d = INDEXES.get_or(&self.roots, || {
+            let mut found: Vec<PathBuf> = Vec::new();
+            for root in &self.roots {
+                let mut stack = vec![root.clone()];
+                while let Some(d) = stack.pop() {
+                    if found.len() >= MAX_FILES {
+                        break;
                     }
-                    if kind.is_dir() {
-                        if !SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()) {
-                            stack.push(p);
+                    let Ok(entries) = std::fs::read_dir(&d) else { continue };
+                    for e in entries.filter_map(|e| e.ok()) {
+                        let Ok(kind) = e.file_type() else { continue };
+                        let p = e.path();
+                        if kind.is_symlink() {
+                            continue;
                         }
-                    } else if SHELL_EXT.contains(&ext_of(&p)) || CODE_EXT.contains(&ext_of(&p)) {
-                        found.push(p);
+                        if kind.is_dir() {
+                            if !SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()) {
+                                stack.push(p);
+                            }
+                        } else if SHELL_EXT.contains(&ext_of(&p)) || CODE_EXT.contains(&ext_of(&p)) {
+                            found.push(p);
+                        }
                     }
                 }
             }
-        }
-        found.sort();
-        *self.files.borrow_mut() = Some(found);
+            found.sort();
+            let mut by_name: std::collections::HashMap<String, Vec<PathBuf>> = std::collections::HashMap::new();
+            for f in &found {
+                if let Some(n) = f.file_name().and_then(|n| n.to_str()) {
+                    by_name.entry(n.to_string()).or_default().push(f.clone());
+                }
+            }
+            Arc::new(IndexData { by_name })
+        });
+        *self.data.borrow_mut() = Some(d.clone());
+        d
     }
 
     /// Every script file with this file name.
     fn named(&self, name: &str) -> Vec<PathBuf> {
-        self.load();
-        if self.by_name.borrow().is_none() {
-            let mut map: std::collections::HashMap<String, Vec<PathBuf>> = std::collections::HashMap::new();
-            for f in self.files.borrow().iter().flatten() {
-                if let Some(n) = f.file_name().and_then(|n| n.to_str()) {
-                    map.entry(n.to_string()).or_default().push(f.clone());
-                }
-            }
-            *self.by_name.borrow_mut() = Some(map);
-        }
-        self.by_name.borrow().as_ref().and_then(|m| m.get(name).cloned()).unwrap_or_default()
+        self.data().by_name.get(name).cloned().unwrap_or_default()
     }
 
     pub fn inside(&self, path: &Path) -> bool {
@@ -109,9 +116,9 @@ impl Index {
         if parts.is_empty() || parts.contains(&"..") {
             return None;
         }
-        self.load();
-        let files = self.files.borrow();
-        let mut hits = files.as_ref()?.iter().filter(|f| {
+        // only files with the right name can match
+        let data = self.data();
+        let mut hits = data.by_name.get(*parts.last()?)?.iter().filter(|f| {
             let comps: Vec<_> = f.components().rev().take(parts.len()).collect();
             comps.len() == parts.len() && comps.iter().rev().zip(&parts).all(|(c, p)| c.as_os_str().to_str() == Some(*p))
         });
@@ -287,9 +294,10 @@ const NAMES: &str = "claude|codex|gemini|aider|goose|opencode|copilot|cursor-age
 
 /// What one file does on its own, and the local files it imports. Worked out once per file.
 fn own_summary(path: &Path) -> (Summary, Vec<PathBuf>) {
-    if let Some(hit) = OWN.get(&path.to_path_buf()) {
-        return hit;
-    }
+    OWN.get_or(&path.to_path_buf(), || own_summary_uncached(path))
+}
+
+fn own_summary_uncached(path: &Path) -> (Summary, Vec<PathBuf>) {
     let mut s = Summary::default();
     let path = path.to_path_buf();
     let Some(text) = read(&path) else { return (s, Vec::new()) };
@@ -388,9 +396,7 @@ fn own_summary(path: &Path) -> (Summary, Vec<PathBuf>) {
         s.output_names = answer_outputs(&text);
     }
 
-    let out = (s, local_imports(&path, &text));
-    OWN.note(path, out.clone());
-    out
+    (s, local_imports(&path, &text))
 }
 
 pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary {
@@ -539,12 +545,7 @@ fn signature_in(map: &TMap, reach: Option<&Reach>) -> String {
 
 fn summary_of(path: &Path, index: &Index) -> Summary {
     let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if let Some(hit) = SUMMARIES.get(&key) {
-        return hit;
-    }
-    let s = graded(summarize(path, index, &mut Vec::new()));
-    SUMMARIES.note(key, s.clone());
-    s
+    SUMMARIES.get_or(&key, || graded(summarize(path, index, &mut Vec::new())))
 }
 
 /// A framework agent whose tools only look things up is a model call, not an agent that can act.

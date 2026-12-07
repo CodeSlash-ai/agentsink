@@ -155,7 +155,8 @@ pub fn mentions_file(text: &str, fname: &str) -> bool {
 const SPECIAL_FILES: [&str; 4] = ["GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_STEP_SUMMARY"];
 
 fn ordinary_file(target: &str) -> bool {
-    !target.is_empty() && !SPECIAL_FILES.iter().any(|s| target.contains(s)) && !target.starts_with("/dev/")
+    // a bare `$` or `${` is the start of something the pattern could not read, not a file name
+    target.chars().any(|c| c.is_ascii_alphanumeric()) && !SPECIAL_FILES.iter().any(|s| target.contains(s)) && !target.starts_with("/dev/")
 }
 
 fn redirect_targets(text: &str) -> Vec<String> {

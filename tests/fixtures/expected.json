@@ -284,5 +284,19 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "safe_tool_name_in_string": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_workflow_run_same_repo": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_checked_in_other_job": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

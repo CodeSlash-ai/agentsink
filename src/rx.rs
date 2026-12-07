@@ -6,8 +6,23 @@ use regex_automata::meta::Regex as Plain;
 use regex_automata::Input;
 
 enum Engine {
-    Plain(Plain),
+    /// The pattern and its number: each thread keeps its own scratch space per pattern, because
+    /// the scratch space a pattern hands out itself is fought over when many threads search.
+    Plain(Plain, usize),
     Fancy(Fancy),
+}
+
+static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! { static CACHES: std::cell::RefCell<Vec<Option<regex_automata::meta::Cache>>> = std::cell::RefCell::new(Vec::new()); }
+
+fn with_cache<R>(re: &Plain, id: usize, f: impl FnOnce(&mut regex_automata::meta::Cache) -> R) -> R {
+    CACHES.with(|c| {
+        let mut all = c.borrow_mut();
+        if all.len() <= id {
+            all.resize_with(id + 1, || None);
+        }
+        f(all[id].get_or_insert_with(|| re.create_cache()))
+    })
 }
 
 pub struct Rx(Engine);
@@ -46,7 +61,7 @@ impl Rx {
     pub fn new(pat: &str) -> Rx {
         if !needs_backtracking(pat) {
             if let Ok(re) = Plain::new(pat) {
-                return Rx(Engine::Plain(re));
+                return Rx(Engine::Plain(re, NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
             }
         }
         // the default limit gives up on long inputs, and giving up reads as "no match"
@@ -58,7 +73,7 @@ impl Rx {
     }
     pub fn is_match(&self, text: &str) -> bool {
         match &self.0 {
-            Engine::Plain(re) => re.is_match(text),
+            Engine::Plain(re, id) => with_cache(re, *id, |cache| re.search_half_with(cache, &Input::new(text).earliest(true)).is_some()),
             Engine::Fancy(re) => re.is_match(text).unwrap_or(false),
         }
     }
@@ -67,12 +82,12 @@ impl Rx {
     }
     pub fn find_at<'t>(&self, text: &'t str, pos: usize) -> Option<M<'t>> {
         match &self.0 {
-            Engine::Plain(re) => {
+            Engine::Plain(re, id) => {
                 if pos > text.len() {
                     return None;
                 }
                 let mut caps = re.create_captures();
-                re.search_captures(&Input::new(text).span(pos..text.len()), &mut caps);
+                with_cache(re, *id, |cache| re.search_captures_with(cache, &Input::new(text).span(pos..text.len()), &mut caps));
                 let whole = caps.get_match()?;
                 Some(M {
                     start: whole.start(),

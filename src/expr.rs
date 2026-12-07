@@ -181,6 +181,12 @@ fn atom_trusted(atom: &str, commenters: bool) -> bool {
     if low.starts_with("contains(") && low.contains("vars.") && rx!(who).is_match(&low) && !low.contains("github.event.comment.body") {
         return true;
     }
+    // the run that finished came from a branch of this repository, not from a fork
+    if rx!(r"workflow_run\.head_repository\.full_name\s*==\s*github\.repository|github\.repository\s*==\s*github\.event\.workflow_run\.head_repository\.full_name")
+        .is_match(&low)
+    {
+        return true;
+    }
     if rx!(r"head\.repo\.full_name\s*==\s*github\.repository|github\.repository\s*==\s*github\.event\.pull_request\.head\.repo\.full_name")
         .is_match(&low)
     {
@@ -326,6 +332,25 @@ pub fn trust_gate(cond: &str, triggers: &BTreeSet<String>) -> Option<String> {
 }
 
 /// An `if:` that leans on a home-made authorisation result the scanner cannot evaluate.
+/// Jobs named in `needs.<job>.outputs.` by this condition.
+pub fn needed_outputs(cond: &str) -> Vec<String> {
+    if !cond.contains("needs.") {
+        return Vec::new();
+    }
+    rx!(r"needs\.([\w-]+)\.outputs\.").find_all(cond).iter().filter_map(|m| m.get(1).map(|s| s.to_lowercase())).collect()
+}
+
+/// Does this text check who is asking: their association, their permission, a list of names, a fork?
+pub fn checks_person(text: &str) -> bool {
+    ["author_association", "ollaborator", "head.repo", "head_repository", "includes(", "allowed", "allowlist", "ALLOWED"].iter().any(|w| text.contains(w))
+        && rx!(concat!(
+            r"author_association|getCollaboratorPermissionLevel|collaborators/[^\s\x22']+/permission|checkCollaborator",
+            r"|head\.repo\.(?:full_name|fork)|head_repository|HEAD_REPOSITORY",
+            r"|\.includes\([^)]*(?i:login|actor|user)|(?i:allowed_?users|allowlist|allowed_?actors)"
+        ))
+        .is_match(text)
+}
+
 pub fn soft_gate(cond: &str) -> Option<String> {
     rx!(r"(?i)(?:needs|steps)\.[\w-]+\.outputs\.[\w-]*(?:authoriz|allowed|permitted|trusted|is_maintainer|is_member|has_permission|has_write|has_access|approved)[\w-]*")
         .find(cond)

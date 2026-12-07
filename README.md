@@ -47,6 +47,7 @@ Options:
 | `--min-severity LEVEL` | Hide findings below this level. Default `low`. |
 | `--show-guarded` | Also show paths that a trust check already blocks. |
 | `--no-follow-scripts` | Read only the YAML, not the script files that steps call. |
+| `--threads N` | Threads to analyse workflow files on. Default: one per CPU available to the process, at most 16. `AGENTSINK_THREADS` sets the same. |
 
 Exit codes: 0 nothing at the fail level, 1 a finding at the fail level, 2 the scan itself failed.
 
@@ -129,6 +130,12 @@ steps:
 - Text read while the job runs: the event file (`jq -r .issue.body "$GITHUB_EVENT_PATH"`),
   `context.payload.issue.body` and the like in `actions/github-script` on its way to an output, and
   what `gh issue view`, `gh pr view`, `gh pr diff` and `gh api .../issues/N` print.
+- Issues and pull requests a job lists while it runs (`gh issue list --json title,body`, `gh search
+  issues`, `gh api .../issues`): anyone can open one, so a job on a timer that hands them to an agent
+  is reported like one started by the issue itself.
+- A pull request's own files. After `gh pr checkout`, or `actions/checkout` with the pull request's
+  ref, on a trigger that carries secrets, an agent working in that folder reads files the pull
+  request's author wrote (code, `AGENTS.md`, `CLAUDE.md`, prompt files) as if they were instructions.
 - Scripts a step calls (`./scripts/triage.sh "$TITLE"`, `python3 .github/scripts/review.py`,
   `node scripts/ask.mjs`, `python -m tools.review`). Shell scripts are read like a `run:` block, with
   the arguments and environment they are given. Python and JavaScript are summarised: does the file,
@@ -157,6 +164,12 @@ steps:
 - A trust check on a job also covers the jobs that `needs:` it (unless they use `always()`), and a
   branch such as `github.event_name == 'issues' && ...` is only held against that event.
 - A check on the issue or pull request author does not count when a commenter wrote the text.
+- A check on the commenter does not clear a pull request's files, which its author wrote: the
+  finding drops one level and says so. A check on the pull request's author clears it.
+- A same-repository check on `workflow_run` (`workflow_run.head_repository.full_name ==
+  github.repository`) counts as a not-a-fork check.
+- A condition on an output of another job that checks who is asking (an allow-list, a permission
+  lookup) is treated like a home-made authorisation job.
 - An agent whose tools are limited to an allow-list, or that runs read-only, drops one level.
 - A job whose only secret is the model API key and whose token is read-only is rated medium, not high.
 
@@ -172,8 +185,8 @@ steps:
   A model called from code written inline in a `run:` block is not seen.
 - A called shell script is given every tainted variable of the calling step, exported or not.
 - Shell reading is line-based. It does not understand functions or loops over data.
-- Text fetched with `gh` is only treated as an outsider's on triggers an outsider can fire. A
-  scheduled job that fetches open issues and hands them to an agent is not reported.
+- Issues listed from another repository (`--repo "$OTHER"`) are not assumed to be open to outsiders.
+- A check done inside a called script (a permission lookup, a fork test) is not seen.
 - In `actions/github-script`, `context.payload` is followed line by line into `core.setOutput` and
   `return` only; text the script fetches through the API is not.
 - A file written in one job and downloaded as an artifact in another is not followed.

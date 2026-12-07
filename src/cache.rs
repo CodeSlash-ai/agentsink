@@ -63,6 +63,30 @@ impl<K: Eq + Hash + Clone, V: Clone> Shared<K, V> {
         self.ready.notify_all();
     }
 
+    /// The value, worked out by `make` if no thread has it yet. Other threads asking meanwhile wait.
+    pub fn get_or(&self, key: &K, make: impl FnOnce() -> V) -> V {
+        if let Some(v) = self.take(key) {
+            return v;
+        }
+        // hand the key back even if `make` panics, so nobody waits for a value that never comes
+        struct Taken<'a, K: Eq + Hash + Clone, V: Clone>(&'a Shared<K, V>, &'a K, bool);
+        impl<K: Eq + Hash + Clone, V: Clone> Drop for Taken<'_, K, V> {
+            fn drop(&mut self) {
+                if !self.2 {
+                    let mut st = self.0.state().lock().unwrap_or_else(|e| e.into_inner());
+                    st.busy.remove(self.1);
+                    HOLDING.with(|h| h.set(h.get().saturating_sub(1)));
+                    self.0.ready.notify_all();
+                }
+            }
+        }
+        let mut taken = Taken(self, key, false);
+        let v = make();
+        taken.2 = true;
+        self.put(key.clone(), v.clone());
+        v
+    }
+
     /// The value if it is known; never waits and takes nothing.
     pub fn get(&self, key: &K) -> Option<V> {
         self.state().lock().unwrap_or_else(|e| e.into_inner()).done.get(key).cloned()
