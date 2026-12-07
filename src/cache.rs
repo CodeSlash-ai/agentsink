@@ -53,6 +53,13 @@ impl<K: Eq + Hash + Clone, V: Clone> Shared<K, V> {
         }
     }
 
+    /// Give a taken key back without a value: whoever waits for it works it out themselves.
+    pub fn release(&self, key: &K) {
+        let mut st = self.state().lock().unwrap_or_else(|e| e.into_inner());
+        st.busy.remove(key);
+        self.ready.notify_all();
+    }
+
     pub fn put(&self, key: K, value: V) {
         let mut st = self.state().lock().unwrap_or_else(|e| e.into_inner());
         st.busy.remove(&key);

@@ -23,6 +23,9 @@ options:
   --no-follow-scripts         do not read the script files that steps call
   --threads N                 threads to use (default: one per available CPU, at most 16;
                               AGENTSINK_THREADS sets the same)
+  --script-budget KB          most shell script followed per workflow file, counting a script
+                              each time it is called (default: 4096; 0: no limit;
+                              AGENTSINK_SCRIPT_BUDGET sets the same)
 
 severities: info, low, medium, high, critical
 exit status: 0 clean, 1 findings at or above --fail-on, 2 usage or scan error";
@@ -60,10 +63,14 @@ fn run(args: Vec<String>) -> i32 {
         match flag.as_str() {
             "--show-guarded" => show_guarded = true,
             "--no-follow-scripts" => follow = false,
-            "--root" | "--repo" | "--repo-map" | "--format" | "--output" | "--fail-on" | "--min-severity" | "--threads" => {
+            "--root" | "--repo" | "--repo-map" | "--format" | "--output" | "--fail-on" | "--min-severity" | "--threads" | "--script-budget" => {
                 let Some(v) = value(&mut it) else { return usage(&format!("{flag} needs a value")) };
                 match flag.as_str() {
                     "--root" => root = Some(v),
+                    "--script-budget" => match v.parse::<u64>() {
+                        Ok(_) => std::env::set_var("AGENTSINK_SCRIPT_BUDGET", &v),
+                        _ => return usage(&format!("--script-budget must be a number of kilobytes, got: {v}")),
+                    },
                     "--threads" => match v.parse::<usize>() {
                         Ok(n) if n > 0 => threads = Some(n),
                         _ => return usage(&format!("--threads must be a number above 0, got: {v}")),

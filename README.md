@@ -48,6 +48,7 @@ Options:
 | `--show-guarded` | Also show paths that a trust check already blocks. |
 | `--no-follow-scripts` | Read only the YAML, not the script files that steps call. |
 | `--threads N` | Threads to analyse workflow files on. Default: one per CPU available to the process, at most 16. `AGENTSINK_THREADS` sets the same. |
+| `--script-budget KB` | Most shell script followed for one workflow file, counting a script each time it is called. Default: 4096. `0` removes the limit. When a workflow reaches it, agentsink says so on stderr and reports what it found up to that point. `AGENTSINK_SCRIPT_BUDGET` sets the same. |
 
 Exit codes: 0 nothing at the fail level, 1 a finding at the fail level, 2 the scan itself failed.
 

@@ -139,6 +139,10 @@ pub struct Analyzer {
     pub agent_steps: Cell<usize>,
     /// Times the triggers and gates of the calling job were consulted to build a source.
     pub cx_reads: Cell<u64>,
+    /// Bytes of shell script followed so far for the workflow in hand, and the most allowed
+    /// (0: no limit). See `scripts::shell_script`.
+    pub script_work: Cell<u64>,
+    pub script_budget: u64,
     /// Position, among the files scanned, of the workflow file being analysed.
     pub origin: Cell<usize>,
     pub index: scripts::Index,
@@ -261,6 +265,11 @@ fn has_word(text: &str, name: &str) -> bool {
     })
 }
 
+/// Most bytes of shell script followed for one workflow file, counting a script again each time
+/// it is called: far above what glue scripts come to, and a bound on the time a repository whose
+/// workflows drive a large shell program can take.
+pub const SCRIPT_BUDGET: u64 = 4 * 1024 * 1024;
+
 /// Names of step outputs that carry bookkeeping (counts, costs, ids, states) rather than text.
 fn bookkeeping(name: &str) -> bool {
     let n = name.to_lowercase();
@@ -290,6 +299,8 @@ impl Analyzer {
             files_scanned: RefCell::new(Vec::new()),
             agent_steps: Cell::new(0),
             cx_reads: Cell::new(0),
+            script_work: Cell::new(0),
+            script_budget: std::env::var("AGENTSINK_SCRIPT_BUDGET").ok().and_then(|v| v.parse::<u64>().ok()).map(|kb| kb * 1024).unwrap_or(SCRIPT_BUDGET),
             origin: Cell::new(0),
             index: scripts::Index::new(roots),
             follow_scripts: true,
@@ -358,8 +369,23 @@ impl Analyzer {
             if only_called && called.contains(&canon(f)) {
                 continue; // analysed through its callers, with their triggers and inputs
             }
+            self.script_work.set(0);
             self.workflow(f, &wf, None, 0);
+            if std::env::var("AGENTSINK_WORK").is_ok() {
+                eprintln!("WORK {} {}", self.script_work.get(), f.display());
+            }
+            if self.over_budget() {
+                eprintln!(
+                    "agentsink: {}: stopped following shell scripts after {} KB of them; findings past that point are not reported (raise with --script-budget KB, 0 for no limit)",
+                    self.rel(f),
+                    self.script_budget / 1024
+                );
+            }
         }
+    }
+
+    pub fn over_budget(&self) -> bool {
+        self.script_budget > 0 && self.script_work.get() > self.script_budget
     }
 
     pub fn sorted_findings(&self) -> Vec<Finding> {

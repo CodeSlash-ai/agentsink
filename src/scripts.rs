@@ -444,9 +444,9 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
 
 static OWN: Shared<PathBuf, (Summary, Vec<PathBuf>)> = Shared::new();
 /// Results of reading a shell script, by script, calling context and tainted inputs.
-static SHELL_RUNS: Shared<(PathBuf, String), (shell::ScriptResult, Vec<Taint>)> = Shared::new();
+static SHELL_RUNS: Shared<(PathBuf, String), (shell::ScriptResult, Vec<Taint>, u64)> = Shared::new();
 /// Shell scripts found to do nothing when given nothing tainted, whatever job calls them.
-static QUIET: Shared<(PathBuf, String), ()> = Shared::new();
+static QUIET: Shared<(PathBuf, String), u64> = Shared::new();
 /// Summaries already worked out in this process: a script is often called from many steps.
 static SUMMARIES: Shared<PathBuf, Summary> = Shared::new();
 static FILE_WORDS: Shared<PathBuf, Arc<FileWords>> = Shared::new();
@@ -973,6 +973,31 @@ pub fn follow(host: &mut RunHost, text: &str, line: usize, vars: &TMap, files: &
     found.then_some(out)
 }
 
+/// A file name that only means something inside the script that wrote it: one built from the
+/// script's own arguments or from a lower-case (unexported, by convention) variable, or a stray
+/// option. Another script's `$out` or `$2` is another file.
+fn script_local(name: &str) -> bool {
+    let n = name.trim_matches(|c| c == '"' || c == '\'');
+    if n.starts_with('-') || n.starts_with('\u{0}') {
+        return n.starts_with('-');
+    }
+    let b = n.as_bytes();
+    let mut i = 0;
+    while let Some(off) = n[i..].find('$') {
+        let mut j = i + off + 1;
+        if b.get(j) == Some(&b'{') {
+            j += 1;
+        }
+        match b.get(j) {
+            Some(c) if c.is_ascii_digit() || matches!(c, b'@' | b'*' | b'#') => return true,
+            Some(c) if c.is_ascii_lowercase() => return true,
+            _ => {}
+        }
+        i = j.min(n.len());
+    }
+    false
+}
+
 fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: &mut TMap, passed: &[Vec<Taint>], out: &mut Nested) {
     host.an.note_script(rel);
     let mut env: TMap = OMap::new();
@@ -996,7 +1021,23 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
     // never asked what started the job, does nothing in any other job either.
     let quiet_in = env.iter().chain(files.iter()).all(|(k, ts)| ts.is_empty() || !reach.names(k));
     let quiet_key = (path.to_path_buf(), format!("{}|{}|{:?}", host.stack.len(), host.workdir, host.cx.action_dir));
-    if quiet_in && QUIET.has(&quiet_key) {
+    // What following costs is counted per workflow, the same whether the answer is worked out
+    // here or remembered (a remembered answer carries its cost), so that where the budget runs
+    // out does not depend on which thread got to a script first. Once it has run out nothing more
+    // is followed, and the directly called script that took it over is dropped whole.
+    if host.an.over_budget() {
+        return;
+    }
+    let work_before = host.an.script_work.get();
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) + 256;
+    if quiet_in {
+        if let Some(cost) = QUIET.get(&quiet_key) {
+            host.an.script_work.set(work_before + cost);
+            return;
+        }
+    }
+    host.an.script_work.set(work_before + size);
+    if host.an.over_budget() {
         return;
     }
     let reads_before = host.an.cx_reads.get();
@@ -1016,19 +1057,31 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
     );
     let cached = SHELL_RUNS.take(&key);
     let (res, produced) = match cached {
-        Some(hit) => hit,
+        Some((res, produced, cost)) => {
+            host.an.script_work.set(work_before + cost);
+            if host.an.over_budget() {
+                return;
+            }
+            (res, produced)
+        }
         None => {
             let saved = (host.in_script.take(), host.script_dir.take());
             host.in_script = Some(rel.to_string());
             host.script_dir = path.parent().map(|p| p.to_path_buf());
             host.stack.push(path.to_path_buf());
             let text = read(path).unwrap_or_default();
-            let before: Vec<(String, String)> = files.iter().map(|(k, v)| (k.clone(), one_signature(v))).collect();
-            let mut res = shell::analyze(&text, &|off| off + 1, &env, host, rel, files);
+            // only the files the script (or what it calls) can name go in: the rest cannot matter
+            // to it, and hundreds of them would each be looked for on every line
+            let mut named: TMap = OMap::new();
+            for (k, v) in files.iter().filter(|(k, _)| reach.names(k) && !script_local(k)) {
+                named.insert(k.clone(), v.clone());
+            }
+            let before: Vec<(String, String)> = named.iter().map(|(k, v)| (k.clone(), one_signature(v))).collect();
+            let mut res = shell::analyze(&text, &|off| off + 1, &env, host, rel, &named);
             // keep only the files this run wrote or changed: the rest belong to this caller alone
             let mut wrote: TMap = OMap::new();
             for (k, v) in res.files.iter() {
-                if !before.iter().any(|(bk, bs)| bk == k && *bs == one_signature(v)) {
+                if !script_local(k) && !before.iter().any(|(bk, bs)| bk == k && *bs == one_signature(v)) {
                     wrote.insert(k.clone(), v.clone());
                 }
             }
@@ -1049,10 +1102,15 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
                 && res.files.is_empty()
                 && res.all_taints.is_empty()
                 && produced.is_empty();
-            if quiet_in && nothing && host.an.cx_reads.get() == reads_before {
-                QUIET.note(quiet_key, ());
+            if host.an.over_budget() {
+                SHELL_RUNS.release(&key);
+                return;
             }
-            SHELL_RUNS.put(key, (res.clone(), produced.clone()));
+            let cost = host.an.script_work.get() - work_before;
+            if quiet_in && nothing && host.an.cx_reads.get() == reads_before {
+                QUIET.note(quiet_key, cost);
+            }
+            SHELL_RUNS.put(key, (res.clone(), produced.clone(), cost));
             (res, produced)
         }
     };

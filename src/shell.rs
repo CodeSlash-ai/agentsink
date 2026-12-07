@@ -170,6 +170,11 @@ fn word_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '-')
 }
 
+/// The runs of letters, digits and underscores in a text.
+fn runs_of(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty())
+}
+
 /// Does `text` mention the file name as a whole word?
 pub fn mentions_file(text: &str, fname: &str) -> bool {
     if fname.is_empty() {
@@ -302,7 +307,49 @@ fn command_position(text: &str, tv: &TMap) -> bool {
     rx!(r#"^\s*"?\$\{?([A-Za-z_]\w*)\}?"?(?:\s|$)"#).find(text).and_then(|m| m.get(1)).map(|v| tv.contains(v)).unwrap_or(false)
 }
 
-fn line_taints(host: &mut dyn Host, text: &str, ln: usize, tv: &TMap, files: &TMap, file: &str) -> (Vec<Taint>, Vec<Taint>) {
+/// Which tracked files a line could mention, found by the words on the line instead of one
+/// search per file: a script that tracks hundreds of files would otherwise search for each of
+/// them on every line.
+#[derive(Default)]
+struct Lookup {
+    mark: (usize, String),
+    by_word: std::collections::HashMap<String, Vec<usize>>,
+    always: Vec<usize>,
+}
+
+impl Lookup {
+    fn candidates(&mut self, files: &TMap, text: &str) -> Vec<usize> {
+        let n = files.items.len();
+        if n <= 8 {
+            return (0..n).collect();
+        }
+        // files are only added at the end or taken out one at a time, so the count and the last
+        // name together say whether the set changed
+        let last = &files.items[n - 1].0;
+        if self.mark.0 != n || self.mark.1 != *last {
+            self.mark = (n, last.clone());
+            self.by_word.clear();
+            self.always.clear();
+            for (i, (name, _)) in files.items.iter().enumerate() {
+                match runs_of(name).max_by_key(|w| w.len()) {
+                    Some(w) if !name.ends_with('/') => self.by_word.entry(w.to_string()).or_default().push(i),
+                    _ => self.always.push(i),
+                }
+            }
+        }
+        let mut out = self.always.clone();
+        for w in runs_of(text) {
+            if let Some(ix) = self.by_word.get(w) {
+                out.extend(ix);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+fn line_taints(host: &mut dyn Host, text: &str, ln: usize, tv: &TMap, files: &TMap, look: &mut Lookup, file: &str) -> (Vec<Taint>, Vec<Taint>) {
     let direct = host.expr_taints(text, ln);
     let mut via_var = Vec::new();
     for name in var_names(text) {
@@ -310,7 +357,8 @@ fn line_taints(host: &mut dyn Host, text: &str, ln: usize, tv: &TMap, files: &TM
             via_var.extend(ts.iter().map(|t| t.then(format!("read from shell variable ${name}"), file, ln)));
         }
     }
-    for (fname, ts) in files.iter() {
+    for i in look.candidates(files, text) {
+        let (fname, ts) = &files.items[i];
         // a folder (name ending in `/`) taints every path under it
         if mentions_file(text, fname) || (fname.len() > 2 && fname.ends_with('/') && text.contains(fname.as_str())) {
             via_var.extend(ts.iter().map(|t| t.then(format!("read back from file {fname}"), file, ln)));
@@ -340,6 +388,7 @@ pub fn analyze(
     }
     let mut files: TMap = files_in.clone();
     let lines = logical_lines(script);
+    let mut look = Lookup::default();
     // Everything tainted the script mentions anywhere: the fallback input of an agent whose own
     // line shows no tainted text (prompt built in a heredoc, a file, or an earlier variable).
     let anywhere = {
@@ -381,7 +430,7 @@ pub fn analyze(
             continue;
         }
         let ln = line_of(*offset);
-        let (direct, via_var) = line_taints(host, text, ln, &tv, &files, file);
+        let (direct, via_var) = line_taints(host, text, ln, &tv, &files, &mut look, file);
         let here = merge2(&direct, &via_var);
         let now = host.runtime_taints(text, ln);
         // What a later agent may pick up without naming it. Text caught in a variable is followed
@@ -401,7 +450,7 @@ pub fn analyze(
                 if nxt.trim() == delim {
                     break;
                 }
-                let (d2, v2) = line_taints(host, nxt, ln, &tv, &files, file);
+                let (d2, v2) = line_taints(host, nxt, ln, &tv, &files, &mut look, file);
                 body = if literal { merge2(&body, &d2) } else { merge([&body[..], &d2[..], &v2[..]]) };
             }
         }
@@ -440,7 +489,7 @@ pub fn analyze(
                 if !open {
                     break;
                 }
-                let (d2, v2) = line_taints(host, nxt, ln, &tv, &files, file);
+                let (d2, v2) = line_taints(host, nxt, ln, &tv, &files, &mut look, file);
                 rest = merge([&rest[..], &d2[..], &v2[..]]);
                 open = quote_open_after(nxt, open);
             }
@@ -518,7 +567,7 @@ pub fn analyze(
                 });
                 let mut inner: Vec<Taint> = Vec::new();
                 for (_, l) in lines.iter().take(idx).skip(open.map(|j| j + 1).unwrap_or(idx)) {
-                    let (d2, v2) = line_taints(host, l, ln, &tv, &files, file);
+                    let (d2, v2) = line_taints(host, l, ln, &tv, &files, &mut look, file);
                     inner = merge([&inner[..], &d2[..], &v2[..]]);
                 }
                 if !inner.is_empty() {
@@ -541,7 +590,7 @@ pub fn analyze(
                 if agentish {
                     tv.insert(var, produced.clone());
                 } else {
-                    let (rd, rv) = line_taints(host, rhs, ln, &tv, &files, file);
+                    let (rd, rv) = line_taints(host, rhs, ln, &tv, &files, &mut look, file);
                     // a command that answers with its own data drops the taint, unless it is the fetch itself
                     let rhs_t = if passes_text(rhs) { merge2(&rd, &rv) } else { host.runtime_taints(rhs, ln) };
                     if rhs_t.is_empty() {
@@ -563,7 +612,7 @@ pub fn analyze(
                 let mut ts = here.clone();
                 if form == "<<" {
                     for (_, nxt) in lines.iter().skip(idx + 1).take(11) {
-                        let (d2, v2) = line_taints(host, nxt, ln, &tv, &files, file);
+                        let (d2, v2) = line_taints(host, nxt, ln, &tv, &files, &mut look, file);
                         ts = merge([&ts[..], &d2[..], &v2[..]]);
                         if !nxt.contains("GITHUB_OUTPUT") && !nxt.contains("GITHUB_ENV") && nxt.contains('}') {
                             break;
@@ -585,7 +634,7 @@ pub fn analyze(
                 });
                 let mut name: Option<(String, bool)> = None;
                 for (_, inner) in lines.iter().take(idx).skip(open.map(|j| j + 1).unwrap_or(idx)) {
-                    let (d2, v2) = line_taints(host, inner, ln, &tv, &files, file);
+                    let (d2, v2) = line_taints(host, inner, ln, &tv, &files, &mut look, file);
                     let ts = merge2(&d2, &v2);
                     if let Some(om) = rx!(r#"(?:echo|printf)\s+(?:-\w+\s+)*["']?([A-Za-z_][\w-]*)(=|<<)"#).find(inner) {
                         let n = om.get(1).unwrap_or("").to_string();
