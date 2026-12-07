@@ -197,5 +197,21 @@
   "safe_gh_fetch_gated": {
     "vulnerable": false,
     "rules": []
+  },
+  "real_script_answer_to_js": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "real_script_answer_to_exec": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "safe_script_answer_args": {
+    "vulnerable": false,
+    "rules": []
   }
 }

@@ -9,7 +9,7 @@ use crate::engine::RunHost;
 use crate::model::{merge, Taint};
 use crate::omap::OMap;
 use crate::rx;
-use crate::shell::{self, AgentCall, Host, Nested, TMap};
+use crate::shell::{self, AgentCall, Host, Nested, Sink, TMap};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -147,6 +147,8 @@ pub struct Summary {
     pub reads_event: bool,
     pub writes_output: bool,
     pub unsafe_flags: bool,
+    /// Where the model's answer is run as a command inside the program: file, line, the call.
+    pub exec_sink: Option<(PathBuf, usize, String)>,
 }
 
 fn line_at(text: &str, pos: usize) -> usize {
@@ -253,7 +255,10 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
     let mut model = rx!(concat!(
         r"(?m)^\s*(?:import|from)\s+(anthropic|openai|google\.generativeai|google\.genai|litellm|langchain\w*|mistralai|cohere|boto3)\b",
         r#"|(?:require\(|from\s+)["'](@anthropic-ai/sdk|openai|@google/generative-ai|@google/genai|ai|@ai-sdk/[\w-]+|@aws-sdk/client-bedrock-runtime)["']"#,
-        r"|api\.anthropic\.com|api\.openai\.com|generativelanguage\.googleapis\.com|models\.github\.ai|models\.inference\.ai\.azure\.com|openrouter\.ai/api"
+        r"|api\.anthropic\.com|api\.openai\.com|generativelanguage\.googleapis\.com|models\.github\.ai|models\.inference\.ai\.azure\.com|openrouter\.ai/api",
+        r"|api\.groq\.com|api\.deepseek\.com|api\.mistral\.ai|api\.together\.(?:xyz|ai)|api\.perplexity\.ai|api\.x\.ai|api\.cohere\.(?:ai|com)|api\.fireworks\.ai|dashscope\.aliyuncs\.com|api\.cerebras\.ai",
+        r"|/v1/chat/completions|/chat/completions\b|/v1/messages\b|:generateContent\b",
+        r#"|(?m:^\s*(?:import|from)\s+(?:groq|together|ollama|cerebras)\b)|(?:require\(|from\s+)["'](?:groq-sdk|@mistralai/mistralai|together-ai|cohere-ai|ollama)["']"#
     ))
     .find(&text);
     if model.as_ref().and_then(|m| m.get(1)) == Some("boto3") && !rx!(r"bedrock|invoke_model|converse\(").is_match(&text) {
@@ -273,6 +278,9 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
     }
     if s.agent.is_some() {
         s.agent_file = Some(path.clone());
+        if let Some((line, call)) = answer_executed(&text) {
+            s.exec_sink = Some((path.clone(), line, call));
+        }
     }
 
     for imp in local_imports(&path, &text) {
@@ -281,6 +289,9 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
         s.writes_output |= sub.writes_output;
         s.unsafe_flags |= sub.unsafe_flags;
         s.reads_event |= sub.reads_event;
+        if s.exec_sink.is_none() {
+            s.exec_sink = sub.exec_sink;
+        }
         if sub.agent.is_some() && (s.agent.is_none() || (sub.tools && !s.tools)) {
             s.agent = sub.agent;
             s.tools = sub.tools;
@@ -289,6 +300,62 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
         }
     }
     s
+}
+
+/// Finds the model's answer being run as a command: follows the variables that hold the reply
+/// through plain assignments and reports the first call that executes one of them.
+fn answer_executed(text: &str) -> Option<(usize, String)> {
+    let reply = rx!(concat!(
+        r"\.choices\b|\bchoices\[|\.content\[0\]|message\.content|\[.message.\]\[.content.\]|\.output_text\b|\.candidates\b",
+        r"|\.completion\b|response\.text\b|result\.response\b|\.generations\b|\[.content.\]\[0\]"
+    ));
+    let assign = rx!(r"^\s*(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)\s*(?::\s*[\w\[\], .|]+)?\s*=(?!=)");
+    let runs = rx!(concat!(
+        r"\b(?:execSync|spawnSync|execFileSync)\(|(?<![.\w])exec\(|\bos\.system\(|\bos\.popen\(|(?<![.\w])eval\(|\bnew Function\(",
+        r"|\bsubprocess\.(?:run|call|Popen|check_output|check_call|getoutput)\(|\bcommands\.getoutput\("
+    ));
+    let lines: Vec<&str> = text.lines().collect();
+    let mut held: Vec<String> = Vec::new();
+    for _ in 0..4 {
+        let before = held.len();
+        for l in &lines {
+            let Some(m) = assign.find(l) else { continue };
+            let name = m.get(1).unwrap_or("").to_string();
+            if held.contains(&name) {
+                continue;
+            }
+            let rhs = &l[m.end..];
+            if reply.is_match(rhs) || held.iter().any(|h| word_in(rhs, h)) {
+                held.push(name);
+            }
+        }
+        if held.len() == before {
+            break;
+        }
+    }
+    for (i, l) in lines.iter().enumerate() {
+        let Some(m) = runs.find(l) else { continue };
+        let call = m.as_str().trim_end_matches('(').to_string();
+        let args = &l[m.end..];
+        // a list of arguments is not run by a shell unless shell=True is asked for
+        let through_shell = !call.starts_with("subprocess")
+            || !args.trim_start().starts_with('[')
+            || lines[i..lines.len().min(i + 4)].iter().any(|x| x.contains("shell=True"));
+        if !through_shell || ((call == "spawnSync" || call == "execFileSync") && !l.contains("shell")) {
+            continue;
+        }
+        if reply.is_match(args) || held.iter().any(|h| word_in(args, h)) {
+            return Some((i + 1, call));
+        }
+    }
+    None
+}
+
+fn word_in(text: &str, word: &str) -> bool {
+    let ok = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(word).any(|(i, _)| {
+        !text[..i].chars().next_back().map(ok).unwrap_or(false) && !text[i + word.len()..].chars().next().map(ok).unwrap_or(false)
+    })
 }
 
 // ------------------------------------------------------------ calls on a command line
@@ -566,6 +633,15 @@ fn program(
     });
     if s.writes_output {
         add(&mut out.outputs, "*", &produced);
+    }
+    if let Some((file, at_line, call)) = &s.exec_sink {
+        out.sinks.push(Sink {
+            kind: "shell-exec",
+            line: *at_line,
+            detail: format!("run as a command by `{call}` in {}", an.rel(file)),
+            taints: produced.clone(),
+            file: Some(an.rel(file)),
+        });
     }
     out.produced = merge([&out.produced[..], &produced[..]]);
 }
