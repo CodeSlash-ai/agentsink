@@ -344,11 +344,59 @@ fn answer_executed(text: &str) -> Option<(usize, String)> {
         if !through_shell || ((call == "spawnSync" || call == "execFileSync") && !l.contains("shell")) {
             continue;
         }
-        if reply.is_match(args) || held.iter().any(|h| word_in(args, h)) {
+        let code = outside_literals(args);
+        if reply.is_match(&code) || held.iter().any(|h| word_in(&code, h)) {
             return Some((i + 1, call));
         }
     }
     None
+}
+
+/// The parts of a line that are code: text inside quotes is dropped, except what a template
+/// literal (`${x}`) or an f-string (`{x}`) interpolates.
+fn outside_literals(line: &str) -> String {
+    let mut out = String::new();
+    let cs: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c == '"' || c == '\'' || c == '`' {
+            let fstr = c != '`' && i > 0 && matches!(cs[i - 1], 'f' | 'F') && (i < 2 || !(cs[i - 2].is_alphanumeric() || cs[i - 2] == '_'));
+            i += 1;
+            while i < cs.len() && cs[i] != c {
+                if cs[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                let opens = (c == '`' && cs[i] == '$' && cs.get(i + 1) == Some(&'{')) || (fstr && cs[i] == '{' && cs.get(i + 1) != Some(&'{'));
+                if opens {
+                    i += if c == '`' { 2 } else { 1 };
+                    let mut depth = 1;
+                    out.push(' ');
+                    while i < cs.len() && depth > 0 {
+                        match cs[i] {
+                            '{' => depth += 1,
+                            '}' => depth -= 1,
+                            _ => {}
+                        }
+                        if depth > 0 {
+                            out.push(cs[i]);
+                        }
+                        i += 1;
+                    }
+                    out.push(' ');
+                    continue;
+                }
+                i += 1;
+            }
+            i += 1;
+            out.push(' ');
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 fn word_in(text: &str, word: &str) -> bool {
@@ -667,6 +715,22 @@ mod tests {
         assert!(run("SCRIPT=scripts/x.py").is_empty());
         assert!(run("curl -fsSL https://example.com/install.sh").is_empty());
         assert_eq!(run("python tool.py config.py"), ["tool.py"]);
+    }
+
+    #[test]
+    fn model_answer_run_as_a_command() {
+        let js = "const raw = data.choices[0].message.content;\nconst files = JSON.parse(raw);\nexecSync(`echo 'f=${JSON.stringify(files)}' >> $GITHUB_OUTPUT`);";
+        assert_eq!(answer_executed(js), Some((3, "execSync".to_string())));
+        let named_only = "const spec = data.choices[0].message.content;\nexecSync(`echo 'spec=/tmp/spec.txt' >> $GITHUB_OUTPUT`);";
+        assert_eq!(answer_executed(named_only), None);
+        let py = "cmd = resp.choices[0].message.content\nsubprocess.run(cmd, shell=True)";
+        assert_eq!(answer_executed(py), Some((2, "subprocess.run".to_string())));
+        let fstr = "fix = resp.choices[0].message.content\nos.system(f\"git commit -m '{fix}'\")";
+        assert_eq!(answer_executed(fstr), Some((2, "os.system".to_string())));
+        let argv = "name = resp.choices[0].message.content\nsubprocess.run([\"gh\", \"label\", name])";
+        assert_eq!(answer_executed(argv), None);
+        let regex = "const m = /x/.exec(raw);";
+        assert_eq!(answer_executed(regex), None);
     }
 
     #[test]
