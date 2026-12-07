@@ -13,6 +13,8 @@ use crate::shell::{self, AgentCall, Host, Nested, Sink, TMap};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use crate::cache::Shared;
 
 const SHELL_EXT: [&str; 2] = ["sh", "bash"];
 const CODE_EXT: [&str; 5] = ["py", "js", "mjs", "cjs", "ts"];
@@ -42,11 +44,12 @@ fn read(path: &Path) -> Option<String> {
 pub struct Index {
     pub roots: Vec<PathBuf>,
     files: RefCell<Option<Vec<PathBuf>>>,
+    by_name: RefCell<Option<std::collections::HashMap<String, Vec<PathBuf>>>>,
 }
 
 impl Index {
     pub fn new(roots: Vec<PathBuf>) -> Index {
-        Index { roots, files: RefCell::new(None) }
+        Index { roots, files: RefCell::new(None), by_name: RefCell::new(None) }
     }
 
     fn load(&self) {
@@ -79,6 +82,21 @@ impl Index {
         }
         found.sort();
         *self.files.borrow_mut() = Some(found);
+    }
+
+    /// Every script file with this file name.
+    fn named(&self, name: &str) -> Vec<PathBuf> {
+        self.load();
+        if self.by_name.borrow().is_none() {
+            let mut map: std::collections::HashMap<String, Vec<PathBuf>> = std::collections::HashMap::new();
+            for f in self.files.borrow().iter().flatten() {
+                if let Some(n) = f.file_name().and_then(|n| n.to_str()) {
+                    map.entry(n.to_string()).or_default().push(f.clone());
+                }
+            }
+            *self.by_name.borrow_mut() = Some(map);
+        }
+        self.by_name.borrow().as_ref().and_then(|m| m.get(name).cloned()).unwrap_or_default()
     }
 
     pub fn inside(&self, path: &Path) -> bool {
@@ -269,7 +287,7 @@ const NAMES: &str = "claude|codex|gemini|aider|goose|opencode|copilot|cursor-age
 
 /// What one file does on its own, and the local files it imports. Worked out once per file.
 fn own_summary(path: &Path) -> (Summary, Vec<PathBuf>) {
-    if let Some(hit) = OWN.with(|c| c.borrow().get(path).cloned()) {
+    if let Some(hit) = OWN.get(&path.to_path_buf()) {
         return hit;
     }
     let mut s = Summary::default();
@@ -371,7 +389,7 @@ fn own_summary(path: &Path) -> (Summary, Vec<PathBuf>) {
     }
 
     let out = (s, local_imports(&path, &text));
-    OWN.with(|c| c.borrow_mut().insert(path, out.clone()));
+    OWN.note(path, out.clone());
     out
 }
 
@@ -413,19 +431,103 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
     s
 }
 
-thread_local! {
-    static OWN: RefCell<std::collections::HashMap<PathBuf, (Summary, Vec<PathBuf>)>> = RefCell::new(std::collections::HashMap::new());
-    /// Results of reading a shell script, by script, calling context and tainted inputs.
-    static SHELL_RUNS: RefCell<std::collections::HashMap<(PathBuf, String), (shell::ScriptResult, Vec<Taint>)>> =
-        RefCell::new(std::collections::HashMap::new());
-    /// Summaries already worked out in this process: a script is often called from many steps.
-    static SUMMARIES: RefCell<std::collections::HashMap<PathBuf, Summary>> = RefCell::new(std::collections::HashMap::new());
+static OWN: Shared<PathBuf, (Summary, Vec<PathBuf>)> = Shared::new();
+/// Results of reading a shell script, by script, calling context and tainted inputs.
+static SHELL_RUNS: Shared<(PathBuf, String), (shell::ScriptResult, Vec<Taint>)> = Shared::new();
+/// Shell scripts found to do nothing when given nothing tainted, whatever job calls them.
+static QUIET: Shared<(PathBuf, String), ()> = Shared::new();
+/// Summaries already worked out in this process: a script is often called from many steps.
+static SUMMARIES: Shared<PathBuf, Summary> = Shared::new();
+static FILE_WORDS: Shared<PathBuf, Arc<FileWords>> = Shared::new();
+static REACH: Shared<PathBuf, Arc<Reach>> = Shared::new();
+
+/// Words in one script file, and the file names of the scripts it names.
+struct FileWords {
+    words: std::collections::HashSet<String>,
+    names: Vec<String>,
 }
 
-/// Which variables or files hold which attacker text, without the route it took.
-fn signature(map: &TMap) -> String {
+fn file_words(path: &Path) -> Arc<FileWords> {
+    let key = path.to_path_buf();
+    if let Some(hit) = FILE_WORDS.get(&key) {
+        return hit;
+    }
+    let text = read(path).unwrap_or_default();
+    let words = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_string())
+        .collect();
+    let mut names: Vec<String> = script_tokens(&text).iter().map(|(_, _, t)| t.rsplit('/').next().unwrap_or(t).to_string()).collect();
+    names.sort();
+    names.dedup();
+    let fw = Arc::new(FileWords { words, names });
+    FILE_WORDS.note(key, fw.clone());
+    fw
+}
+
+/// What a script can read: the words in its own text and in the text of every script it names.
+/// A variable or file it never names cannot change what reading it finds.
+struct Reach {
+    files: Vec<Arc<FileWords>>,
+}
+
+impl Reach {
+    fn has(&self, word: &str) -> bool {
+        self.files.iter().any(|f| f.words.contains(word))
+    }
+
+    fn names(&self, key: &str) -> bool {
+        if key.starts_with('\u{0}') || key.len() <= 1 || key.chars().all(|c| c.is_ascii_digit()) {
+            return true; // the checkout, and positional arguments
+        }
+        if key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return self.has(key);
+        }
+        // a file: by the first word of the last part of its path
+        let base = key.rsplit('/').next().unwrap_or(key);
+        match base.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).find(|w| !w.is_empty()) {
+            Some(stem) => self.has(stem),
+            None => true,
+        }
+    }
+}
+
+fn reach_of(path: &Path, index: &Index) -> Arc<Reach> {
+    let key = path.to_path_buf();
+    if let Some(hit) = REACH.get(&key) {
+        return hit;
+    }
+    let mut files = Vec::new();
+    let mut done: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    done.insert(path.to_path_buf());
+    let mut todo: Vec<PathBuf> = vec![path.to_path_buf()];
+    while let Some(p) = todo.pop() {
+        let fw = file_words(&p);
+        for name in &fw.names {
+            for hit in index.named(name) {
+                if done.len() < 400 && done.insert(hit.clone()) {
+                    todo.push(hit);
+                }
+            }
+        }
+        files.push(fw);
+    }
+    let reach = Arc::new(Reach { files });
+    REACH.note(key, reach.clone());
+    reach
+}
+
+fn one_signature(ts: &[Taint]) -> String {
+    ts.iter().map(|t| format!("<{}|{}|{:?}|{:?}>", t.source, t.via_agent, t.guard, t.events)).collect()
+}
+
+fn signature_in(map: &TMap, reach: Option<&Reach>) -> String {
     let mut out = String::new();
     for (k, ts) in map.iter() {
+        if reach.map(|r| !r.names(k)).unwrap_or(false) {
+            continue;
+        }
         out.push_str(k);
         for t in ts {
             out.push_str(&format!("<{}|{}|{:?}|{:?}>", t.source, t.via_agent, t.guard, t.events));
@@ -437,11 +539,11 @@ fn signature(map: &TMap) -> String {
 
 fn summary_of(path: &Path, index: &Index) -> Summary {
     let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if let Some(hit) = SUMMARIES.with(|c| c.borrow().get(&key).cloned()) {
+    if let Some(hit) = SUMMARIES.get(&key) {
         return hit;
     }
     let s = graded(summarize(path, index, &mut Vec::new()));
-    SUMMARIES.with(|c| c.borrow_mut().insert(key, s.clone()));
+    SUMMARIES.note(key, s.clone());
     s
 }
 
@@ -629,17 +731,15 @@ fn is_shell_script(token: &str) -> bool {
 
 /// Script files that a command line runs (as opposed to mentions).
 fn invocations(text: &str) -> Vec<Invocation> {
-    let token = rx!(
-        r#"(?<![\w./$}"'-])["']?((?:\$\{\{[^}]*\}\}|\$\{?\w+\}?|[\w.@+-]|/)+\.(?:sh|bash|py|mjs|cjs|js|ts))["']?(?![\w.-])"#
-    );
     let lead = rx!(
         r#"^(?:\w+=(?:"[^"]*"|'[^']*'|\S*)\s+|(?:then|do|else|if|while|!|time|exec|sudo|nohup|env)\s+|timeout\s+(?:-\S+\s+)*\S+\s+)"#
     );
     let mut out: Vec<Invocation> = Vec::new();
     // (start of its simple command, was followed, is a shell script)
     let mut prev: Option<(usize, bool, bool)> = None;
-    for m in token.find_all(text) {
-        let Some(tok) = m.get(1) else { continue };
+    let found = script_tokens(text);
+    for (m_start, m_end, tok) in found {
+        let m = Span { start: m_start, end: m_end };
         let seg = text[..m.start].rfind(|c| matches!(c, ';' | '|' | '&' | '(' | '`' | '\n')).map(|i| i + 1).unwrap_or(0);
         let mut prefix = text[seg..m.start].trim_start();
         while let Some(l) = lead.find(prefix) {
@@ -667,8 +767,94 @@ fn invocations(text: &str) -> Vec<Invocation> {
     out
 }
 
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+const SCRIPT_EXTS: [&str; 7] = [".bash", ".mjs", ".cjs", ".sh", ".py", ".js", ".ts"];
+
+/// Script file names on a command line, as (start, end, name): start and end take in a quote
+/// around the name. A name is a run of path characters, `$VAR`, `${VAR}` and `${{ }}` that ends
+/// in a script extension.
+fn script_tokens(text: &str) -> Vec<(usize, usize, &str)> {
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // the character that ends just before `at` / starts at `at`, when it is not ASCII
+    let wide_before = |at: usize| at > 0 && b[at - 1] >= 0x80 && text[..at].chars().next_back().map(char::is_alphanumeric).unwrap_or(false);
+    let wide_at = |at: usize| at < b.len() && b[at] >= 0x80 && text.is_char_boundary(at) && text[at..].chars().next().map(char::is_alphanumeric).unwrap_or(false);
+    let quote = |c: u8| c == b'"' || c == b'\'';
+    let mut out: Vec<(usize, usize, &str)> = Vec::new();
+    let mut i = 0;
+    while let Some(off) = text[i..].find('.') {
+        let dot = i + off;
+        i = dot + 1;
+        let Some(ext) = SCRIPT_EXTS.iter().find(|e| text[dot..].starts_with(**e)) else { continue };
+        let end = dot + ext.len();
+        // after the name: an optional quote, then nothing that continues a name
+        let after = if end < b.len() && quote(b[end]) { end + 1 } else { end };
+        let continues = |at: usize| at < b.len() && (word(b[at]) || b[at] == b'.' || b[at] == b'-' || wide_at(at));
+        let (close, ok) = if !continues(after) { (after, true) } else { (end, !continues(end)) };
+        if !ok {
+            continue;
+        }
+        // walk back over the name
+        let mut s0 = dot;
+        loop {
+            if s0 == 0 {
+                break;
+            }
+            let c = b[s0 - 1];
+            if word(c) || matches!(c, b'.' | b'@' | b'+' | b'-' | b'/') {
+                s0 -= 1;
+            } else if wide_before(s0) {
+                s0 -= text[..s0].chars().next_back().map(char::len_utf8).unwrap_or(1);
+            } else if c == b'$' && s0 < b.len() && word(b[s0]) {
+                s0 -= 1;
+            } else if c == b'}' && s0 >= 2 && b[s0 - 2] == b'}' {
+                match text[..s0 - 2].rfind("${{") {
+                    Some(j) if !text[j + 3..s0 - 2].contains('}') => s0 = j,
+                    _ => break,
+                }
+            } else if c == b'}' {
+                let mut k = s0 - 1;
+                while k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_') {
+                    k -= 1;
+                }
+                if k >= 2 && k < s0 - 1 && &b[k - 2..k] == b"${" {
+                    s0 = k - 2;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if s0 == dot {
+            continue;
+        }
+        let open = if s0 > 0 && quote(b[s0 - 1]) { s0 - 1 } else { s0 };
+        let barred = |c: u8| word(c) || matches!(c, b'.' | b'/' | b'$' | b'}' | b'"' | b'\'' | b'-');
+        if open > 0 && (barred(b[open - 1]) || wide_before(open)) {
+            continue;
+        }
+        // a longer name that runs through an earlier match replaces it
+        if let Some(last) = out.last() {
+            if s0 < last.1 {
+                out.pop();
+            }
+        }
+        out.push((open, close, &text[s0..end]));
+        i = close.max(dot + 1);
+    }
+    out
+}
+
 /// `python -m package.module` on a command line: (candidate relative paths, what follows).
 fn module_runs(text: &str) -> Vec<(Vec<String>, String)> {
+    if !text.contains("python") || !text.contains("-m") {
+        return Vec::new();
+    }
     rx!(r"\bpython[\d.]*\s+(?:-[A-Za-z]\s+)*-m\s+([A-Za-z_][\w.]*)([^;|&><)\n]*)")
         .find_all(text)
         .iter()
@@ -738,7 +924,7 @@ pub fn follow(host: &mut RunHost, text: &str, line: usize, vars: &TMap, files: &
         return None;
     }
     // most lines name no script at all
-    if !rx!(r"\.(?:sh|bash|py|mjs|cjs|js|ts)\b|\s-m\s").is_match(text) {
+    if ![".sh", ".bash", ".py", ".mjs", ".cjs", ".js", ".ts", "-m"].iter().any(|w| text.contains(w)) {
         return None;
     }
     let an = host.an;
@@ -798,21 +984,31 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
         env.insert("*", all);
     }
     // The same script called again from the same job with the same tainted inputs gives the same
-    // answer: build workflows call one helper dozens of times.
+    // answer: build workflows call one helper dozens of times. Only the inputs it can name count.
+    let reach = reach_of(path, &host.an.index);
+    // A script that did nothing worth reporting when nothing it can name was tainted, and that
+    // never asked what started the job, does nothing in any other job either.
+    let quiet_in = env.iter().chain(files.iter()).all(|(k, ts)| ts.is_empty() || !reach.names(k));
+    let quiet_key = (path.to_path_buf(), format!("{}|{}|{:?}", host.stack.len(), host.workdir, host.cx.action_dir));
+    if quiet_in && QUIET.has(&quiet_key) {
+        return;
+    }
+    let reads_before = host.an.cx_reads.get();
     let key = (
         path.to_path_buf(),
         format!(
-            "{}|{:?}|{:?}|{:?}|{}|{}|{}",
-            host.cx.file,
+            "{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}",
+            host.cx.triggers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            host.cx.unknown_caller,
             host.cx.gated,
             host.cx.guard,
             host.guard,
             host.stack.len(),
-            signature(&env),
-            signature(files)
+            signature_in(&env, Some(&reach)),
+            signature_in(files, Some(&reach))
         ),
     );
-    let cached = SHELL_RUNS.with(|c| c.borrow().get(&key).cloned());
+    let cached = SHELL_RUNS.take(&key);
     let (res, produced) = match cached {
         Some(hit) => hit,
         None => {
@@ -821,7 +1017,16 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
             host.script_dir = path.parent().map(|p| p.to_path_buf());
             host.stack.push(path.to_path_buf());
             let text = read(path).unwrap_or_default();
-            let res = shell::analyze(&text, &|off| off + 1, &env, host, rel, files);
+            let before: Vec<(String, String)> = files.iter().map(|(k, v)| (k.clone(), one_signature(v))).collect();
+            let mut res = shell::analyze(&text, &|off| off + 1, &env, host, rel, files);
+            // keep only the files this run wrote or changed: the rest belong to this caller alone
+            let mut wrote: TMap = OMap::new();
+            for (k, v) in res.files.iter() {
+                if !before.iter().any(|(bk, bs)| bk == k && *bs == one_signature(v)) {
+                    wrote.insert(k.clone(), v.clone());
+                }
+            }
+            res.files = wrote;
             let mut produced: Vec<Taint> = Vec::new();
             for a in &res.agents {
                 if a.file.is_none() {
@@ -831,7 +1036,17 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
             }
             host.stack.pop();
             (host.in_script, host.script_dir) = saved;
-            SHELL_RUNS.with(|c| c.borrow_mut().insert(key, (res.clone(), produced.clone())));
+            let nothing = res.agents.is_empty()
+                && res.sinks.is_empty()
+                && res.outputs.is_empty()
+                && res.env_writes.is_empty()
+                && res.files.is_empty()
+                && res.all_taints.is_empty()
+                && produced.is_empty();
+            if quiet_in && nothing && host.an.cx_reads.get() == reads_before {
+                QUIET.note(quiet_key, ());
+            }
+            SHELL_RUNS.put(key, (res.clone(), produced.clone()));
             (res, produced)
         }
     };

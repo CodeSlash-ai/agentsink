@@ -132,6 +132,8 @@ pub struct Analyzer {
     pub unresolved: RefCell<BTreeSet<String>>,
     pub files_scanned: RefCell<Vec<String>>,
     pub agent_steps: Cell<usize>,
+    /// Times the triggers and gates of the calling job were consulted to build a source.
+    pub cx_reads: Cell<u64>,
     pub index: scripts::Index,
     pub follow_scripts: bool,
 }
@@ -274,6 +276,7 @@ impl Analyzer {
             unresolved: RefCell::new(BTreeSet::new()),
             files_scanned: RefCell::new(Vec::new()),
             agent_steps: Cell::new(0),
+            cx_reads: Cell::new(0),
             index: scripts::Index::new(roots),
             follow_scripts: true,
         }
@@ -516,6 +519,7 @@ impl Analyzer {
     /// Taint for something that reads the triggering issue, pull request or comment by itself,
     /// when an outsider can fire one of the workflow's triggers.
     pub fn event_taint(&self, source: &str, text: String, cx: &Ctx, gate: &Option<String>, file: &str, ln: usize) -> Option<Taint> {
+        self.cx_reads.set(self.cx_reads.get() + 1);
         let mut live: BTreeSet<String> = cx.triggers.iter().map(|(k, _)| k.clone()).filter(|k| expr::is_external(k)).collect();
         if live.is_empty() && cx.unknown_caller {
             live = expr::EXTERNAL_EVENTS.iter().map(|s| s.to_string()).collect();
@@ -793,6 +797,9 @@ impl Analyzer {
         job.strings(&mut strings);
         let mut secrets: BTreeSet<String> = BTreeSet::new();
         for s in strings {
+            if !s.contains("secrets.") {
+                continue;
+            }
             for m in rx!(r"secrets\.([A-Za-z_]\w*)").find_all(s) {
                 secrets.insert(m.get(1).unwrap_or("").to_string());
             }
@@ -834,7 +841,10 @@ impl Analyzer {
             let mut text = Vec::new();
             job.strings(&mut text);
             text.iter()
-                .any(|s| rx!(r"getCollaboratorPermissionLevel|collaborators/[^\s\x22']+/permission|checkCollaborator\b").is_match(s))
+                .any(|s| {
+                    (s.contains("ollaborator") || s.contains("collaborators/"))
+                        && rx!(r"getCollaboratorPermissionLevel|collaborators/[^\s\x22']+/permission|checkCollaborator\b").is_match(s)
+                })
                 .then(|| "a collaborator-permission check inside the job".to_string())
         });
         cx.needs_label = base.needs_label.clone().or_else(|| {
@@ -919,7 +929,7 @@ impl Analyzer {
             rx!(r"pull_request\.head\.|refs/pull/|github\.head_ref|workflow_run\.head_|merge_commit_sha").is_match(&with).then_some("actions/checkout with the pull request's ref")
         } else {
             let run = st.get("run").text();
-            (run.contains("git") || run.contains("gh "))
+            (run.contains("pr checkout") || run.contains("pull/") || run.contains("FETCH_HEAD") || (run.contains("gh") && run.contains("checkout")))
                 .then(|| rx!(r"\bgh\s+pr\s+checkout\b|\bgit\s+fetch\s+\S+\s+\+?(?:refs/)?pull/|\bgit\s+checkout\s+FETCH_HEAD").is_match(run))
                 .unwrap_or(false)
                 .then_some("a checkout of the pull request's branch")

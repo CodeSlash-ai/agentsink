@@ -160,17 +160,70 @@ pub fn cli_in(line: &str) -> Option<String> {
     if !CLI_WORDS.iter().any(|w| line.contains(w)) {
         return None;
     }
-    let m = rx!(concat!(
-        r"(?m)(?:^|[|;&(`]|\$\(|\bthen\b|\bdo\b|\btimeout\s+\S+|\bnpx(?:\s+-\S+)*|\bbunx|\bpnpm\s+dlx|\buvx|\bsudo(?:\s+-\S+)*|\bexec)\s*",
-        r"((?:@anthropic-ai/claude-code|@google/gemini-cli|@openai/codex|@github/copilot)(?:@\S+)?",
-        r"|(?:claude|gemini|codex|aider|goose|opencode|copilot|cursor-agent|amp|qwen|iflow|openhands|llm))(?=\s|$)(?!\s*=)"
-    ))
-    .find(line)?;
-    let rest = &line[m.end..];
+    let found = cli_scan(line);
+    let (name, end) = found?;
+    let rest = &line[end..];
     if rx!(r"^\s+(--version|-v|-V|--help|-h|update|upgrade|install|doctor|login|logout|mcp|config|api|auth|models|session|serve|completion)\b").is_match(rest) {
         return None;
     }
-    m.get(1).map(|s| s.to_string())
+    Some(name.to_string())
+}
+
+const CLI_PACKAGES: [&str; 4] = ["@anthropic-ai/claude-code", "@google/gemini-cli", "@openai/codex", "@github/copilot"];
+
+/// First agent tool named in command position: (name as written, where it ends).
+/// Command position is the start of a line, or after `|`, `;`, `&`, `(`, a backtick, `$(`, `then`,
+/// `do`, `timeout N`, `npx`, `bunx`, `pnpm dlx`, `uvx`, `sudo` or `exec`.
+fn cli_scan(line: &str) -> Option<(&str, usize)> {
+    let b = line.as_bytes();
+    let mut best: Option<(usize, usize)> = None;
+    let mut consider = |start: usize, end: usize| {
+        if best.map(|(s, _)| start < s).unwrap_or(true) {
+            // followed by white space or the end, and not an assignment (`claude = ...`)
+            let after = &line[end..];
+            let ends = after.is_empty() || after.starts_with(char::is_whitespace);
+            if ends && !after.trim_start().starts_with('=') && command_position(line, start) {
+                best = Some((start, end));
+            }
+        }
+    };
+    for pkg in CLI_PACKAGES {
+        let mut from = 0;
+        while let Some(i) = line[from..].find(pkg) {
+            let start = from + i;
+            let mut end = start + pkg.len();
+            if b.get(end) == Some(&b'@') {
+                end += line[end..].find(char::is_whitespace).unwrap_or(line.len() - end);
+            }
+            consider(start, end);
+            from = start + 1;
+        }
+    }
+    for word in CLI_WORDS {
+        let mut from = 0;
+        while let Some(i) = line[from..].find(word) {
+            let start = from + i;
+            consider(start, start + word.len());
+            from = start + 1;
+        }
+    }
+    best.map(|(s, e)| (&line[s..e], e))
+}
+
+fn command_position(line: &str, at: usize) -> bool {
+    let before = line[..at].trim_end_matches(|c: char| c.is_whitespace() && c != '\n');
+    let spaced = before.len() < at;
+    if before.is_empty() || before.ends_with('\n') {
+        return true;
+    }
+    if before.ends_with(|c| matches!(c, '|' | ';' | '&' | '(' | '`')) {
+        return true;
+    }
+    // a keyword or a runner, with its own flags, then the tool
+    let tail_from = before.len().saturating_sub(120);
+    let tail_from = (tail_from..=before.len()).find(|i| before.is_char_boundary(*i)).unwrap_or(before.len());
+    let tail = &before[tail_from..];
+    spaced && rx!(r"(?:\bthen|\bdo|\btimeout\s+\S+|\bnpx(?:\s+-\S+)*|\bbunx|\bpnpm\s+dlx|\buvx|\bsudo(?:\s+-\S+)*|\bexec)$").is_match(tail)
 }
 
 /// A `gh` command on this line that prints issue or pull request text, if any.
@@ -179,8 +232,13 @@ pub fn cli_in(line: &str) -> Option<String> {
 /// Is some `gh` on the line a command being run, rather than one named in a sentence
 /// ("Diagnose it: run `gh run view --log-failed`")?
 fn gh_runs(line: &str) -> bool {
-    rx!(r"\bgh\s").find_all(line).iter().any(|m| {
-        let before = line[..m.start].trim_end().trim_end_matches(|c| c == '`' || c == '\'' || c == '"').trim_end();
+    let b = line.as_bytes();
+    let hits = line.match_indices("gh").filter(|(i, _)| {
+        let word_before = *i > 0 && (b[*i - 1].is_ascii_alphanumeric() || b[*i - 1] == b'_' || b[*i - 1] >= 0x80);
+        !word_before && b.get(*i + 2).map(|c| c.is_ascii_whitespace()).unwrap_or(false)
+    });
+    hits.map(|(i, _)| i).any(|start| {
+        let before = line[..start].trim_end().trim_end_matches(|c| c == '`' || c == '\'' || c == '"').trim_end();
         let last = before.rsplit(char::is_whitespace).next().unwrap_or("");
         let worded = last.chars().last().map(|c| c.is_alphabetic() || matches!(c, ',' | '.' | ':' | ')')).unwrap_or(false);
         let command_word = ["then", "do", "else", "if", "while", "sudo", "exec", "time", "xargs", "command"].contains(&last) || last.contains('=');
@@ -308,13 +366,31 @@ pub fn model_api_in(text: &str) -> bool {
     if !["curl", "wget", "http", "xh "].iter().any(|w| text.contains(w)) {
         return false;
     }
-    rx!(r"\b(?:curl|wget|http|https|xh)\b").is_match(text)
-        && rx!(concat!(
-            r"api\.anthropic\.com|api\.openai\.com|generativelanguage\.googleapis\.com|models\.github\.ai|models\.inference\.ai\.azure\.com",
-            r"|openrouter\.ai/api|api\.groq\.com|api\.deepseek\.com|api\.mistral\.ai|api\.together\.(?:xyz|ai)|api\.perplexity\.ai|api\.x\.ai",
-            r"|api\.cohere\.(?:ai|com)|api\.fireworks\.ai|dashscope\.aliyuncs\.com|api\.cerebras\.ai|open\.bigmodel\.cn",
-            r"|/v1/chat/completions|/chat/completions\b|/v1/messages\b|/v1/responses\b|/v1/completions\b|:generateContent\b|/api/generate\b|/api/chat\b"
-        ))
-        .is_match(text)
+    // every address below contains one of these
+    const HOSTS: [&str; 16] = [
+        "api.", "googleapis", "models.github", "models.inference", "openrouter", "dashscope", "bigmodel", "/completions",
+        "/v1/messages", "/v1/responses", "generateContent", "/api/generate", "/api/chat", "chat/completions", "together", "cohere",
+    ];
+    if !HOSTS.iter().any(|w| text.contains(w)) {
+        return false;
+    }
+    if !rx!(r"\b(?:curl|wget|http|https|xh)\b").is_match(text) {
+        return false;
+    }
+    const NAMED: [&str; 16] = [
+        "api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com", "models.github.ai",
+        "models.inference.ai.azure.com", "openrouter.ai/api", "api.groq.com", "api.deepseek.com", "api.mistral.ai",
+        "api.perplexity.ai", "api.x.ai", "api.fireworks.ai", "dashscope.aliyuncs.com", "api.cerebras.ai",
+        "open.bigmodel.cn", "/v1/chat/completions",
+    ];
+    NAMED.iter().any(|w| text.contains(w))
+        || (["api.together", "api.cohere", "/chat/completions", "/v1/messages", "/v1/responses", "/v1/completions", ":generateContent", "/api/generate", "/api/chat"]
+            .iter()
+            .any(|w| text.contains(w))
+            && rx!(concat!(
+                r"api\.together\.(?:xyz|ai)|api\.cohere\.(?:ai|com)",
+                r"|/chat/completions\b|/v1/messages\b|/v1/responses\b|/v1/completions\b|:generateContent\b|/api/generate\b|/api/chat\b"
+            ))
+            .is_match(text))
 }
 

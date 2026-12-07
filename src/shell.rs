@@ -95,11 +95,33 @@ fn names_output(text: &str) -> bool {
 }
 
 fn var_names(text: &str) -> Vec<String> {
-    rx!(r"\$(?:\{[#!]?([A-Za-z_]\w*|[0-9@*])|([A-Za-z_]\w*|[0-9@*]))")
-        .find_all(text)
-        .iter()
-        .filter_map(|m| m.get(1).or(m.get(2)).map(|s| s.to_string()))
-        .collect()
+    // `$NAME`, `${NAME}`, `${#NAME}`, `${!NAME}` and the positional `$1`, `$@`, `$*`
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = text[from..].find('$') {
+        let mut at = from + i + 1;
+        from = at;
+        if b.get(at) == Some(&b'{') {
+            at += 1;
+            if matches!(b.get(at), Some(b'#') | Some(b'!')) && b.get(at + 1).map(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'@' | b'*')).unwrap_or(false) {
+                at += 1;
+            }
+        }
+        match b.get(at) {
+            Some(c) if c.is_ascii_alphabetic() || *c == b'_' => {
+                let end = (at..b.len()).find(|k| !(b[*k].is_ascii_alphanumeric() || b[*k] == b'_')).unwrap_or(b.len());
+                out.push(text[at..end].to_string());
+                from = end;
+            }
+            Some(c) if c.is_ascii_digit() || matches!(c, b'@' | b'*') => {
+                out.push(text[at..at + 1].to_string());
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn word_char(c: char) -> bool {
@@ -137,6 +159,9 @@ fn ordinary_file(target: &str) -> bool {
 }
 
 fn redirect_targets(text: &str) -> Vec<String> {
+    if !text.contains('>') && !text.contains("tee") {
+        return Vec::new();
+    }
     rx!(r#"(?<![0-9&>])>{1,2}\s*"?([\w./${}-]+)"?|\|\s*tee\s+(?:-a\s+)?"?([\w./${}-]+)"?"#)
         .find_all(text)
         .iter()
@@ -160,7 +185,9 @@ fn passes_text(rhs: &str) -> bool {
         "paste", "fold", "fmt", "envsubst", "python", "python3",
     ];
     // a count, a length or a fixed either-or answer is not the text it was computed from
-    if rx!(r#"\bjq\s+(?:-\w+\s+)*['"][^'"]*\blength\s*['"]|\|\s*wc\b|\blen\(|print\(\s*['"]\w*['"]\s+if\b|\bgrep\s+-\w*c"#).is_match(rhs) {
+    if ["length", "wc", "len(", "print(", "grep"].iter().any(|w| rhs.contains(w))
+        && rx!(r#"\bjq\s+(?:-\w+\s+)*['"][^'"]*\blength\s*['"]|\|\s*wc\b|\blen\(|print\(\s*['"]\w*['"]\s+if\b|\bgrep\s+-\w*c"#).is_match(rhs)
+    {
         return false;
     }
     let cmds: Vec<String> = rx!(r"\$\(\s*([\w./-]+)|`\s*([\w./-]+)")
@@ -405,8 +432,10 @@ pub fn analyze(
             }
         }
 
-        if let Some(m) =
-            rx!(r"(?s)^\s*(?:export\s+|local\s+|readonly\s+|declare\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)=(.*)$").find(text)
+        if let Some(m) = text
+            .contains('=')
+            .then(|| rx!(r"(?s)^\s*(?:export\s+|local\s+|readonly\s+|declare\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)=(.*)$").find(text))
+            .flatten()
         {
             let (var, rhs) = (m.get(1).unwrap_or(""), m.get(2).unwrap_or(""));
             if !command_only(rhs) {

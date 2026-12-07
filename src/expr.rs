@@ -5,11 +5,29 @@ use std::collections::BTreeSet;
 
 /// (byte offset, body) of every `${{ ... }}` in the text.
 pub fn expressions(text: &str) -> Vec<(usize, &str)> {
-    rx!(r"(?s)\$\{\{(.*?)\}\}").find_all(text).iter().map(|m| (m.start, m.get(1).unwrap_or(""))).collect()
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = text[from..].find("${{") {
+        let start = from + i;
+        let Some(j) = text[start + 3..].find("}}") else { break };
+        out.push((start, &text[start + 3..start + 3 + j]));
+        from = start + 3 + j + 2;
+    }
+    out
 }
 
 /// Context references in an expression body, lower-cased, in dotted form.
 pub fn refs(body: &str) -> Vec<String> {
+    thread_local! { static SEEN: std::cell::RefCell<std::collections::HashMap<String, Vec<String>>> = Default::default(); }
+    if let Some(hit) = SEEN.with(|s| s.borrow().get(body).cloned()) {
+        return hit;
+    }
+    let out = refs_uncached(body);
+    SEEN.with(|s| s.borrow_mut().insert(body.to_string(), out.clone()));
+    out
+}
+
+fn refs_uncached(body: &str) -> Vec<String> {
     let b = rx!(r#"\[\s*['"]([^'"\]]+)['"]\s*\]"#).replace_all(body, |m| format!(".{}", m.get(1).unwrap_or("")));
     let b = rx!(r"'(?:[^']|'')*'").replace_all(&b, |_| "''".to_string());
     rx!(r#"(?<![\w.'"-])[A-Za-z_][\w-]*(?:\.[\w*-]+|\[\s*['"][^'"\]]+['"]\s*\])+"#)

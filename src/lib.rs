@@ -1,6 +1,7 @@
 //! agentsink: traces attacker-controlled text through AI agents in GitHub Actions workflows.
 
 pub mod rx;
+pub mod cache;
 pub mod engine;
 pub mod expr;
 pub mod model;
@@ -53,8 +54,8 @@ pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Findin
     let mut an = engine::Analyzer::new(&root, &opts.repos, opts.name.as_deref());
     an.follow_scripts = opts.follow_scripts;
     let files = if path.is_file() { vec![path] } else { an.workflow_files() };
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
-    if files.len() < PARALLEL_FROM || threads < 2 {
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16);
+    if files.len() < PARALLEL_FROM || threads < 2 || std::env::var("AGENTSINK_THREADS").map(|v| v == "1").unwrap_or(false) {
         let findings = an.run(Some(files));
         return (an, findings);
     }

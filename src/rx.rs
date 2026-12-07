@@ -1,8 +1,16 @@
-//! Thin wrapper over fancy-regex (lookaround support) with infallible, Python-like helpers.
+//! Regular expressions with infallible, Python-like helpers. A pattern without look-around or
+//! back-references runs on the linear-time engine; the others on a backtracking one.
 
-use fancy_regex::Regex;
+use fancy_regex::Regex as Fancy;
+use regex_automata::meta::Regex as Plain;
+use regex_automata::Input;
 
-pub struct Rx(pub Regex);
+enum Engine {
+    Plain(Plain),
+    Fancy(Fancy),
+}
+
+pub struct Rx(Engine);
 
 pub struct M<'t> {
     pub start: usize,
@@ -27,25 +35,63 @@ impl<'t> M<'t> {
     }
 }
 
+/// Look-around, atomic groups and back-references need the backtracking engine.
+fn needs_backtracking(pat: &str) -> bool {
+    let b = pat.as_bytes();
+    ["(?=", "(?!", "(?<=", "(?<!", "(?>"].iter().any(|w| pat.contains(w))
+        || (1..b.len()).any(|i| b[i - 1] == b'\\' && (b'1'..=b'9').contains(&b[i]) && (i < 2 || b[i - 2] != b'\\'))
+}
+
 impl Rx {
     pub fn new(pat: &str) -> Rx {
-        Rx(Regex::new(pat).unwrap_or_else(|e| panic!("bad regex {pat}: {e}")))
+        if !needs_backtracking(pat) {
+            if let Ok(re) = Plain::new(pat) {
+                return Rx(Engine::Plain(re));
+            }
+        }
+        // the default limit gives up on long inputs, and giving up reads as "no match"
+        let re = fancy_regex::RegexBuilder::new(pat)
+            .backtrack_limit(50_000_000)
+            .build()
+            .unwrap_or_else(|e| panic!("bad regex {pat}: {e}"));
+        Rx(Engine::Fancy(re))
     }
     pub fn is_match(&self, text: &str) -> bool {
-        self.0.is_match(text).unwrap_or(false)
+        match &self.0 {
+            Engine::Plain(re) => re.is_match(text),
+            Engine::Fancy(re) => re.is_match(text).unwrap_or(false),
+        }
     }
     pub fn find<'t>(&self, text: &'t str) -> Option<M<'t>> {
         self.find_at(text, 0)
     }
     pub fn find_at<'t>(&self, text: &'t str, pos: usize) -> Option<M<'t>> {
-        let caps = self.0.captures_from_pos(text, pos).ok().flatten()?;
-        let whole = caps.get(0)?;
-        Some(M {
-            start: whole.start(),
-            end: whole.end(),
-            groups: (0..caps.len()).map(|i| caps.get(i).map(|g| (g.start(), g.end()))).collect(),
-            text,
-        })
+        match &self.0 {
+            Engine::Plain(re) => {
+                if pos > text.len() {
+                    return None;
+                }
+                let mut caps = re.create_captures();
+                re.search_captures(&Input::new(text).span(pos..text.len()), &mut caps);
+                let whole = caps.get_match()?;
+                Some(M {
+                    start: whole.start(),
+                    end: whole.end(),
+                    groups: (0..caps.group_len()).map(|i| caps.get_group(i).map(|g| (g.start, g.end))).collect(),
+                    text,
+                })
+            }
+            Engine::Fancy(re) => {
+                let caps = re.captures_from_pos(text, pos).ok().flatten()?;
+                let whole = caps.get(0)?;
+                Some(M {
+                    start: whole.start(),
+                    end: whole.end(),
+                    groups: (0..caps.len()).map(|i| caps.get(i).map(|g| (g.start(), g.end()))).collect(),
+                    text,
+                })
+            }
+        }
     }
     pub fn find_all<'t>(&self, text: &'t str) -> Vec<M<'t>> {
         let mut out = Vec::new();
