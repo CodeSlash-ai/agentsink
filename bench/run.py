@@ -3,7 +3,11 @@
 A case counts as flagged when the scanner exits 1 at its "high" threshold. agentsink is always
 run; add others with --tool, where {path} is replaced by the case directory:
 
-    python bench/run.py --tool ci-agent-audit="ci-agent-audit scan {path} --fail-on high"
+    python bench/run.py \\
+      --tool ci-agent-audit="ci-agent-audit scan --fail-on high" \\
+      --tool agentic-actions-guard="agentic-actions-guard scan {path} --fail-on high"
+
+Each command runs with the case directory as its working directory.
 
 The fixtures were written alongside agentsink, so this table shows what each tool covers on
 these patterns. It is not an independent benchmark.

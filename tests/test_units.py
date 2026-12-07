@@ -51,6 +51,8 @@ def test_yaml_keeps_on_key_and_lines(tmp_path):
     ("npm install -g @anthropic-ai/claude-code", None),
     ("echo claude is nice", None),
     ("CLAUDE=1", None),
+    ("claude --version", None),
+    ('version="$(codex --version)"', None),
 ])
 def test_cli_detection(line, cli):
     assert specs.cli_in(line) == cli

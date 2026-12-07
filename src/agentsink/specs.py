@@ -143,6 +143,11 @@ CLI_UNSAFE_RE = re.compile(
 )
 
 
+_NOT_A_RUN_RE = re.compile(r"\s+(--version|-v|-V|--help|-h|update|upgrade|install|doctor|login|logout|mcp|config)\b")
+
+
 def cli_in(line: str) -> str | None:
     m = CLI_RE.search(line)
-    return m.group(1) if m else None
+    if not m or _NOT_A_RUN_RE.match(line, m.end()):
+        return None  # `claude --version` and the like start no agent
+    return m.group(1)

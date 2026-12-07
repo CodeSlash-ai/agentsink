@@ -9,7 +9,12 @@ patterns. It is not an independent benchmark, and it says nothing about patterns
 
 ## 1. Labelled cases: does the scan fail at "high"?
 
-A case counts as flagged when the scanner exits 1 with its fail threshold set to high.
+A case counts as flagged when the scanner exits 1 with its fail threshold set to high. "Safe" means
+"should not fail a build at high", not "nothing worth mentioning": agentsink itself reports findings
+below high on three of the safe cases (`write_label_env` at medium, `safe_inference_comment` and
+`safe_claude_locked_down` lower). Many of the other tools' flags on the safe cases come from hygiene
+rules such as a write token or an unpinned action version; they are not claims that the workflow can
+be exploited.
 
 | Case | Truth | agentsink | ci-agent-audit | agentic-actions-guard |
 |---|---|---|---|---|
@@ -67,6 +72,11 @@ cases were chosen from what it reports.
 99 public repositories (146 workflow files) found by searching GitHub for workflows that use AI agent
 actions. There is no ground truth for this set, so this measures how often each tool raises a
 build-failing alarm, not which tool is right.
+
+The agentsink number is biased low. Only the files that matched the search were downloaded, so a
+reusable workflow often arrived without the workflow that calls it, and agentsink rates such a
+workflow one level lower because it cannot see who triggers it. On one project scanned again with
+its full `.github` folder, findings that were low-confidence here became four high findings.
 
 | | Repositories failing at "high" (of 99) |
 |---|---|
