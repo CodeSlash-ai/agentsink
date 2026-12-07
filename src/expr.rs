@@ -195,6 +195,10 @@ fn atom_trusted(atom: &str, commenters: bool) -> bool {
     {
         return true;
     }
+    // a private repository has no outsiders; a run that a push started was not started from a fork
+    if rx!(r"^github\.event\.repository\.private(?:\s*==\s*true)?$|workflow_run\.event\s*==\s*'push'").is_match(&low) {
+        return true;
+    }
     rx!(r"head\.repo\.fork\s*==\s*false").is_match(&low)
 }
 
@@ -359,9 +363,13 @@ pub fn checks_person(text: &str) -> bool {
 }
 
 pub fn soft_gate(cond: &str) -> Option<String> {
-    rx!(r"(?i)(?:needs|steps)\.[\w-]+\.outputs\.[\w-]*(?:authoriz|allowed|permitted|trusted|is_maintainer|is_member|has_permission|has_write|has_access|approved)[\w-]*")
-        .find(cond)
-        .map(|m| m.as_str().to_string())
+    rx!(concat!(
+        r"(?i)(?:needs|steps)\.[\w-]+\.outputs\.[\w-]*(?:authoriz|allowed|permitted|trusted|is_maintainer|is_member|is_collaborator|has_permission|has_write|has_access|approved|should_run|qualified|eligible|can_run|safe_to_run|ok_to_test)[\w-]*",
+        // a pull request that was merged went past whoever merged it
+        r"|github\.event\.pull_request\.merged(?:\s*==\s*true)?(?!\s*[!=]=\s*false)"
+    ))
+    .find(cond)
+    .map(|m| m.as_str().to_string())
 }
 
 #[cfg(test)]

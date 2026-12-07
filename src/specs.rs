@@ -68,6 +68,9 @@ impl AgentSpec {
             Kind::Claude | Kind::ClaudeBase => {
                 let allowed = w(with, "allowed_tools");
                 let args = format!("{} {}", w(with, "claude_args"), allowed);
+                if rx!(r#"--tools[= ]+(?:""|''|["']?StructuredOutput["']?)(?:\s|$)"#).is_match(&args) {
+                    return Some("it is started with no tools (`--tools`)".to_string());
+                }
                 let tools = match rx!(r#"--allowed-?[Tt]ools[= ]+("[^"]*"|'[^']*'|\S+)"#).find(&args) {
                     Some(m) => m.get(1).unwrap_or("").to_string(),
                     None => match rx!(r"\S+").find(allowed) {
@@ -368,7 +371,8 @@ pub fn gh_stored(line: &str) -> Option<&'static str> {
         // a list narrowed to one named author or to the bot's own items is not outsider text
         // nor is a list from some other repository, named in a variable, known to be open to outsiders
         let elsewhere = rx!(r"(?:--repo|-R)[= ]\s*\S+").find(rest).map(|m| !m.as_str().to_lowercase().contains("github")).unwrap_or(false);
-        let own = elsewhere || rx!(r"--author[= ]|--app[= ]|--assignee[= ]|(?:^|[\s\x22'=])author:\S").is_match(rest);
+        // nor are pull requests that were merged: someone with write access let them in
+        let own = elsewhere || rx!(r"--author[= ]|--app[= ]|--assignee[= ]|(?:^|[\s\x22'=])author:\S|--state[= ]+merged\b|\bis:merged\b").is_match(rest);
         if fields.map(|f| texty.is_match(f)).unwrap_or(false) && !own && !rest.contains("--web") {
             return Some(if m.get(1) == Some("issue") { "gh issue list" } else { "gh pr list" });
         }
@@ -420,6 +424,64 @@ pub fn gh_fetch(line: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Why an agent command, as started in `text`, cannot run commands or change files, and by how
+/// many levels that lowers a finding (2: it has no such tools at all; 1: a narrower set).
+/// `settings` is what the repository's own agent settings files say, when there are any.
+/// None when the command is given such tools, or when its flags come from somewhere unreadable.
+pub fn cli_limits(cli: &str, text: &str, settings: &str) -> Option<(i32, String)> {
+    if cli_unsafe(text) {
+        return None;
+    }
+    // flags held in a variable the script does not spell out: unknown
+    let hidden = text.lines().any(|l| {
+        l.contains(cli) && rx!(r#"\$\{?\w*(?i:ARGS|FLAGS|OPTS|OPTIONS|EXTRA|PARAMS)\w*(?:\[@\])?\}?"#).is_match(l)
+    });
+    match cli {
+        "claude" => {
+            if rx!(r"--permission-mode[= ]+(?:acceptEdits|bypassPermissions|auto|dontAsk)|--settings\b|--mcp-config\b|--agents\b|--plugin-dir\b").is_match(text) {
+                return None;
+            }
+            if rx!(r#""(?:allow|defaultMode|permissions)""#).is_match(settings) {
+                return None; // the repository's settings may grant tools
+            }
+            if rx!(r#"--tools[= ]+(?:""|''|["']?StructuredOutput["']?)(?:\s|$)"#).is_match(text) {
+                return Some((2, "it is started with no tools (`--tools`)".to_string()));
+            }
+            let allowed: Vec<String> =
+                rx!(r#"--allowed-?[Tt]ools[= ]+("[^"]*"|'[^']*'|\S+)"#).find_all(text).iter().filter_map(|m| m.get(1).map(|s| s.to_string())).collect();
+            if allowed.is_empty() {
+                if hidden || rx!(r"--tools\b").is_match(text) {
+                    return None;
+                }
+                return Some((1, "it is started without any tool grant: non-interactive Claude Code can read files, but its shell and file-writing tools are refused".to_string()));
+            }
+            let all = allowed.join(" ");
+            if all.contains('$') || rx!(r"\b(?:Bash|Write|Edit|MultiEdit|NotebookEdit)\b|\*").is_match(&all) {
+                return None;
+            }
+            let shown: String = all.trim_matches(|c| c == '"' || c == '\'').chars().take(90).collect();
+            Some((if all.contains("mcp__") { 1 } else { 2 }, format!("the tools it is allowed ({shown}) do not run commands or change files")))
+        }
+        "copilot" => {
+            if hidden || rx!(r"--allow-all|--allow-tool|--yolo\b").is_match(text) {
+                return None;
+            }
+            Some((2, "the Copilot CLI is started without `--allow-tool` or `--allow-all-tools`, so it cannot run tools".to_string()))
+        }
+        "codex" => {
+            let widened = rx!(r"--full-auto|--yolo\b|workspace-write|danger-full-access|sandbox_mode").is_match(text);
+            if !widened && rx!(r"(?:--sandbox|-s)[= ]+read-only|--disable\s+shell_tool").is_match(text) {
+                return Some((1, "Codex is started in its read-only sandbox".to_string()));
+            }
+            if hidden || rx!(r"--full-auto|--yolo\b|workspace-write|sandbox_mode|--add-dir\b|approval_policy").is_match(text) {
+                return None;
+            }
+            Some((1, "Codex runs commands in its read-only sandbox unless told otherwise: no writes and no network".to_string()))
+        }
+        _ => None,
+    }
 }
 
 pub fn cli_unsafe(script: &str) -> bool {

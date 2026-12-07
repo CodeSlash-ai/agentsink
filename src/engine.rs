@@ -20,6 +20,7 @@ const MAX_DEPTH: usize = 5;
 /// Key under which a job's file map remembers that the workspace holds a pull request's files.
 const WORKSPACE: &str = "\u{0}workspace";
 const PR_FILES: &str = "files of the pull request's branch";
+const FETCHED: &str = "issue or pull request text fetched with `gh`";
 const ARTIFACT: &str = "artifacts of the run that triggered this workflow";
 const TOLD: &str = "issue or pull request text the agent fetches itself";
 const POINTED: &str = "issue or pull request the agent is pointed at by number";
@@ -111,6 +112,8 @@ pub struct Ctx {
 pub struct Level {
     pub env: TMap,
     pub steps: OMap<TMap>,
+    /// Steps of this job that check who is asking, or that only run when such a step allowed it.
+    pub checked: BTreeSet<String>,
 }
 
 struct Call {
@@ -120,6 +123,8 @@ struct Call {
     secrets: BTreeSet<String>,
     gated: BTreeSet<String>,
     gated_author: BTreeSet<String>,
+    /// A check in the calling job that the scanner could not fully read (see `Ctx.soft`).
+    soft: Option<String>,
 }
 
 struct WfState {
@@ -182,7 +187,9 @@ fn guarded(ts: Vec<Taint>, guard: &Option<String>) -> Vec<Taint> {
         Some(g) => ts
             .into_iter()
             .map(|mut t| {
-                if t.guard.is_none() {
+                // what a pull request's or issue's author wrote is cleared where it is read, by a
+                // check on the author: a later check on who commented does not vouch for it
+                if t.guard.is_none() && t.source != PR_FILES && t.source != FETCHED {
                     t.guard = Some(g.clone());
                 }
                 t
@@ -230,7 +237,12 @@ fn perms(job: &Y, wf: &Y) -> (Vec<String>, bool) {
     };
     match p {
         Y::Str(s) if s.s == "write-all" => (vec!["everything".to_string()], false),
-        Y::Map(m) => (m.iter().filter(|(_, v)| v.text() == "write").map(|(k, _)| k.clone()).collect(), false),
+        // `id-token` lets the job ask for an identity token and `copilot-requests` lets it call
+        // Copilot: neither writes to the repository
+        Y::Map(m) => (
+            m.iter().filter(|(k, v)| v.text() == "write" && *k != "id-token" && *k != "copilot-requests").map(|(k, _)| k.clone()).collect(),
+            false,
+        ),
         _ => (Vec::new(), false),
     }
 }
@@ -390,6 +402,17 @@ impl Analyzer {
                 );
             }
         }
+    }
+
+    /// What the repository's own agent settings files say (Claude Code's `.claude/settings*.json`).
+    fn agent_settings(&self) -> String {
+        let mut out = String::new();
+        for name in [".claude/settings.json", ".claude/settings.local.json"] {
+            if let Ok(t) = std::fs::read_to_string(self.root.join(name)) {
+                out.push_str(&t);
+            }
+        }
+        out
     }
 
     pub fn over_budget(&self) -> bool {
@@ -639,7 +662,14 @@ impl Analyzer {
         let mut stored = specs::gh_stored(text);
         if let Some(what) = specs::gh_fetch(text) {
             let how = format!("`{what}` fetches text an outsider wrote");
-            let t = self.event_taint("issue or pull request text fetched with `gh`", how, cx, &None, file, ln);
+            // a check on who commented says nothing about who wrote the issue or pull request
+            let mut as_author = cx.clone();
+            as_author.gated = cx.gated_author.clone();
+            let vouched = cx.gated.is_subset(&cx.gated_author);
+            if !vouched {
+                as_author.guard = None;
+            }
+            let t = self.event_taint(FETCHED, how, &as_author, if vouched { guard } else { &None }, file, ln);
             // on a timer nobody triggers the job, but the item it reads was still written by anyone
             if t.is_none() && cx.triggers.contains("schedule") {
                 stored = Some(what);
@@ -722,6 +752,10 @@ impl Analyzer {
             sev = sev_shift(sev, -1);
             notes.push("The prompt carries only the number: whether the agent goes on to read the text depends on its instructions and tools.".to_string());
         }
+        if !t.events.is_empty() && t.events.iter().all(|e| e == "push") {
+            sev = sev_shift(sev, -2);
+            notes.push("Arrives with a push: it takes write access to push here, so an outsider's words only get in through a commit a maintainer merged.".to_string());
+        }
         if !t.events.is_empty() && t.events.iter().all(|e| e == "repository_dispatch") {
             sev = sev_shift(sev, -1);
             notes.push("Arrives through `repository_dispatch`, which takes a token with write access to send; what it carries is often passed on from somewhere an outsider can write.".to_string());
@@ -734,6 +768,10 @@ impl Analyzer {
         if t.source == PR_FILES && !t.events.is_empty() && t.events.is_subset(&cx.gated) {
             sev = sev_shift(sev, -1);
             notes.push("Runs only when a trusted person comments or reviews; the files the agent then reads are still the pull request author's.".to_string());
+        }
+        if t.source == FETCHED && !t.events.is_empty() && t.events.is_subset(&cx.gated) && matches!(sev, "high" | "critical") {
+            sev = sev_shift(sev, -1);
+            notes.push("Runs only when a trusted person comments or reviews; the issue or pull request it then fetches was still written by its author.".to_string());
         }
         if label_only || cx.needs_label.is_some() {
             sev = sev_shift(sev, -1);
@@ -783,7 +821,10 @@ impl Analyzer {
         }
         let mut confidence = confidence;
         if let Some(soft) = &cx.soft {
-            sev = sev_shift(sev, -1);
+            // a check the scanner cannot read takes a finding down to medium, not out of sight
+            if matches!(sev, "high" | "critical") {
+                sev = sev_shift(sev, -1);
+            }
             confidence = "medium";
             notes.push(format!("The job only runs when `{soft}` allows it. That looks like a home-made authorisation check; the scanner cannot tell who it lets through, so read it before trusting this result."));
         }
@@ -841,9 +882,9 @@ impl Analyzer {
         self.mark_scanned(&file);
         let own = triggers_of(wf);
         let is_call = call.is_some();
-        let (triggers, guard, gated, gated_author, inputs, call_secrets) = match call {
-            Some(c) => (c.triggers, c.guard, c.gated, c.gated_author, c.inputs, Some(c.secrets)),
-            None => (own, None, BTreeSet::new(), BTreeSet::new(), OMap::new(), None),
+        let (triggers, guard, gated, gated_author, inputs, call_secrets, call_soft) = match call {
+            Some(c) => (c.triggers, c.guard, c.gated, c.gated_author, c.inputs, Some(c.secrets), c.soft),
+            None => (own, None, BTreeSet::new(), BTreeSet::new(), OMap::new(), None, None),
         };
         let unknown = !is_call && !triggers.is_empty() && triggers.iter().all(|(k, _)| k == "workflow_call");
         let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new(), checkers: BTreeSet::new() };
@@ -861,7 +902,7 @@ impl Analyzer {
             inputs,
             needs: OMap::new(),
             guard,
-            soft: None,
+            soft: call_soft,
             gated,
             gated_author,
             action_dir: None,
@@ -987,8 +1028,8 @@ impl Analyzer {
             let label = m.first_group()?.to_string();
             (!self.template_applies(&label)).then_some(label)
         });
-        let mut lv = Level { env: wf_env.clone(), steps: OMap::new() };
-        let before = Level { env: wf_env.clone(), steps: OMap::new() };
+        let mut lv = Level { env: wf_env.clone(), steps: OMap::new(), checked: BTreeSet::new() };
+        let before = Level { env: wf_env.clone(), steps: OMap::new(), checked: BTreeSet::new() };
         self.env_into(job.get("env"), &cx, &before, &mut lv.env, &guard);
 
         let uses = job.get("uses").text();
@@ -1015,7 +1056,15 @@ impl Analyzer {
             if job.get("secrets").text() == "inherit" {
                 sec.insert("(inherited secrets)".to_string());
             }
-            let call = Call { inputs, triggers: cx.triggers.clone(), guard, secrets: sec, gated: cx.gated.clone(), gated_author: cx.gated_author.clone() };
+            let call = Call {
+                inputs,
+                triggers: cx.triggers.clone(),
+                guard,
+                secrets: sec,
+                gated: cx.gated.clone(),
+                gated_author: cx.gated_author.clone(),
+                soft: cx.soft.clone(),
+            };
             let outs = self.workflow(&target, &callee, Some(call), depth + 1);
             if !outs.is_empty() {
                 st.needs.insert(jid.to_lowercase(), outs);
@@ -1126,6 +1175,36 @@ impl Analyzer {
 
     fn step(&self, st: &Y, cx: &Ctx, lv: &mut Level, files: &mut TMap, jc: &JobCtx, depth: usize) {
         let guard = cx.guard.clone().or_else(|| expr::trust_gate(st.get("if").text(), &trigger_set(&cx.triggers)));
+        // A step that checks who is asking (or that a trust condition guards) vouches for the steps
+        // whose own `if:` leans on its outputs, and so on down the chain.
+        let step_if = st.get("if").text();
+        let sid = st.get("id").text().to_lowercase();
+        let leans_on: Option<String> = rx!(r"steps\.([\w-]+)\.(?:outputs|outcome|conclusion)")
+            .find_all(step_if)
+            .iter()
+            .filter_map(|m| m.get(1).map(|s| s.to_lowercase()))
+            .find(|id| lv.checked.contains(id));
+        if !sid.is_empty() {
+            let mut text = Vec::new();
+            st.strings(&mut text);
+            let own_gate = expr::trust_gate(step_if, &trigger_set(&cx.triggers)).is_some() || rx!(r"head\.repo\.fork\s*==\s*false").is_match(step_if);
+            // only a real question about the person counts here: a permission lookup, the author's
+            // association, an approval check (a bot filter or a quota is not one)
+            let asks = text.iter().any(|t| {
+                rx!(r"getCollaboratorPermissionLevel|collaborators/[^\s\x22']+/permission|checkCollaborator\b|author_association|check-approval").is_match(t)
+            });
+            if own_gate || leans_on.is_some() || asks {
+                lv.checked.insert(sid);
+            }
+        }
+        let softened;
+        let cx = match (&cx.soft, &leans_on) {
+            (None, Some(id)) => {
+                softened = Ctx { soft: Some(format!("steps.{id}.outputs")), ..cx.clone() };
+                &softened
+            }
+            _ => cx,
+        };
         let first_line = [st.get("uses").line(), st.get("run").line(), st.line()].into_iter().find(|l| *l > 0).unwrap_or(0);
         if let Some(t) = self.untrusted_checkout(st, cx, &guard, first_line) {
             files.insert(WORKSPACE, vec![t]);
@@ -1389,9 +1468,19 @@ impl Analyzer {
             }
             let file = call.file.as_deref().unwrap_or(&cx.file);
             let what = call.what.clone().unwrap_or_else(|| format!("the `{}` command", call.cli));
+            let mut base = if jc.privileged() { "high" } else { "medium" };
+            // how the command is started: in this step, or in the script file that holds it
+            let started = match &call.file {
+                None => Some(run.s.clone()),
+                Some(f) => std::fs::read_to_string(self.root.join(f)).ok(),
+            };
+            if let Some((by, why)) = started.and_then(|text| specs::cli_limits(&call.cli, &text, &self.agent_settings())) {
+                base = sev_shift(base, -by);
+                notes.push(format!("Rated {} lower because {why}.", if by == 1 { "one level" } else { "two levels" }));
+            }
             self.report(
                 "AWI001",
-                if jc.privileged() { "high" } else { "medium" },
+                base,
                 "Untrusted text reaches an AI agent that can act",
                 format!("Attacker-controlled text reaches {what}, which can run tools in this job."),
                 &call_taints,
@@ -1707,7 +1796,7 @@ impl Analyzer {
         inner_cx.needs = OMap::new();
         inner_cx.guard = guard.clone();
         inner_cx.action_dir = action_file.parent().map(|p| p.to_path_buf());
-        let mut inner = Level { env: env.clone(), steps: OMap::new() };
+        let mut inner = Level { env: env.clone(), steps: OMap::new(), checked: BTreeSet::new() };
         self.steps(action.get("runs").get("steps"), &inner_cx, &mut inner, files, jc, depth + 1);
         let mut outs: TMap = OMap::new();
         if let Some(m) = action.get("outputs").as_map() {

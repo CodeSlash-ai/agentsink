@@ -344,8 +344,22 @@ fn summary_of_text(path: &Path, text: String) -> (Summary, Vec<PathBuf>) {
         n = NAMES
     ))
     .find(&cli_lines.text);
-    let mut sdk = rx!(r"claude_agent_sdk|claude_code_sdk|@anthropic-ai/claude-agent-sdk|@anthropic-ai/claude-code|openai[-_]agents|\bagents\s+import\s+Agent")
-        .find(&sdk_lines.text);
+    // a string that merely starts like a command line ("claude -p ...") is an agent run only where
+    // the line also runs or builds a command: help texts and lists of examples are full of them
+    let cli = cli.filter(|m| {
+        if m.get(2).is_none() {
+            return true;
+        }
+        let at = cli_lines.text[..m.start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line = cli_lines.text[at..].lines().next().unwrap_or("");
+        rx!(r"exec|spawn|system\(|[Pp]open|subprocess|check_output|\$`|\bsh\(|\brun\(|(?i:cmd|command|shell)|\bargs\b").is_match(line)
+    });
+    // an SDK counts when it is imported, not when its package name sits in some string
+    let mut sdk = rx!(concat!(
+        r"(?m)^\s*(?:from|import)\s+(?:claude_agent_sdk|claude_code_sdk)\b|\bagents\s+import\s+Agent",
+        r#"|(?:require\(\s*|from\s+|import\s+)["'](?:@anthropic-ai/claude-agent-sdk|@anthropic-ai/claude-code|@openai/agents)["']"#
+    ))
+    .find(&sdk_lines.text);
     let mut sdk_from = &sdk_lines;
     // an agent framework counts as an agent that can act only when it is handed tools
     if sdk.is_none() && text.contains("tools") && rx!(r"\btools\s*=\s*\[|\btools\s*:\s*\[|\.bind_tools\(").is_match(&text) {
@@ -380,8 +394,10 @@ fn summary_of_text(path: &Path, text: String) -> (Summary, Vec<PathBuf>) {
         model = None;
     }
     if let Some(m) = cli {
-        s.agent = Some(format!("`{}`", m.first_group().unwrap_or("agent")));
-        s.tools = true;
+        let name = m.first_group().unwrap_or("agent");
+        s.agent = Some(format!("`{name}`"));
+        // the Copilot CLI runs no tools unless the program passes it an allow flag
+        s.tools = !(name == "copilot" && matches!(crate::specs::cli_limits(name, &text, ""), Some((2, _))));
         s.line = cli_lines.line(m.start);
     } else if let Some(m) = sdk {
         s.agent = Some("an agent SDK".to_string());
