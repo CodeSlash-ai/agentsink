@@ -3,8 +3,8 @@
 Run on 7 December 2026 with agentsink 0.2.0 (the Rust version), ci-agent-audit 0.1.4 and agentic-actions-guard 1.10.39.
 Aikido's Opengrep rules were not run.
 
-**Read this first.** The 37 labelled cases were written by the authors of agentsink while building
-it, and the "safe" labels are our judgement. The table shows how the three tools behave on these
+**Read this first.** The 44 labelled cases were written or chosen by the authors of agentsink while building
+it (five are minimised from real public workflows, see section 4), and the "safe" labels are our judgement. The table shows how the three tools behave on these
 patterns. It is not an independent benchmark, and it says nothing about patterns we did not think of.
 
 ## 1. Labelled cases: does the scan fail at "high"?
@@ -39,7 +39,13 @@ be exploited.
 | p2s_cross_job | vulnerable | flagged | flagged | flagged |
 | p2s_inference_env_eval | vulnerable | flagged | flagged | flagged |
 | p2s_inference_shell | vulnerable | flagged | flagged | flagged |
+| p2s_inline_model_api | vulnerable | flagged | **clean** | flagged |
 | p2s_reusable | vulnerable | flagged | flagged | flagged |
+| real_script_agent_framework | vulnerable | flagged | **clean** | **clean** |
+| real_script_answer_to_exec | vulnerable | flagged | **clean** | **clean** |
+| real_script_answer_to_js | vulnerable | flagged | **clean** | **clean** |
+| real_script_answer_to_shell | vulnerable | flagged | **clean** | **clean** |
+| real_script_crew_agents | vulnerable | flagged | **clean** | **clean** |
 | safe_called_gated | safe | clean | clean | **flagged** |
 | safe_called_no_agent | safe | clean | clean | clean |
 | safe_claude_default | safe | clean | **flagged** | **flagged** |
@@ -52,21 +58,22 @@ be exploited.
 | safe_guarded_assoc | safe | clean | clean | **flagged** |
 | safe_inference_comment | safe | clean | **flagged** | **flagged** |
 | safe_needs_gate | safe | clean | clean | **flagged** |
+| safe_script_answer_args | safe | clean | clean | clean |
 | safe_script_payload_gated | safe | clean | clean | clean |
 | safe_static_prompt | safe | clean | **flagged** | **flagged** |
 | write_label_env | safe | clean | **flagged** | **flagged** |
 
-| | Caught (of 22) | Missed | False alarms (of 15) |
+| | Caught (of 28) | Missed | False alarms (of 16) |
 |---|---|---|---|
-| agentsink | 22 | 0 | 0 |
-| ci-agent-audit | 17 | 5 | 8 |
-| agentic-actions-guard | 18 | 4 | 11 |
+| agentsink | 28 | 0 | 0 |
+| ci-agent-audit | 17 | 11 | 8 |
+| agentic-actions-guard | 19 | 9 | 11 |
 
 Twelve of these cases were added with the features they test: scripts that a step calls
 (`*_called_*`) and text read while the job runs (`*_event_file*`, `*_script_payload*`, `*_gh_fetch*`).
 Both other tools miss one of them (`p2a_called_reads_event`: the workflow file names neither an
 agent nor any outsider text; a Python script reads the event file and starts the agent). The other
-new cases are caught by at least one of them.
+new cases are caught by at least one of them. The five `real_*` cases are the subject of section 4.
 
 ## 2. Where the agent's answer is executed: is that place reported?
 
@@ -127,9 +134,22 @@ Counting rule, fixed before searching:
 - Repositories are not named. Each fixture keeps the real structure and names of steps, cut down
   to the lines on the path.
 
-REAL_ROWS
+| Fixture | What an outsider does | Path | agentsink | ci-agent-audit | agentic-actions-guard |
+|---|---|---|---|---|---|
+| `real_script_answer_to_js` | opens an issue | a Python script sends the issue body to a model; the answer becomes a step output that a later step pastes into `actions/github-script` JavaScript | critical | clean | clean |
+| `real_script_answer_to_exec` | writes an issue that a maintainer labels | a Node script sends the issue body to a model and interpolates the answer into an `execSync` shell command | high | clean | clean |
+| `real_script_answer_to_shell` | opens an issue containing a trigger word | a Node script asks a model for a fix; its summary is pasted into a shell step by `${{ }}`, in a job that pushes to the default branch | critical | clean | clean |
+| `real_script_agent_framework` | opens an issue | a Python script fetches the issue through the API and gives it to a framework agent with shell and file tools; default token | high | clean | clean |
+| `real_script_crew_agents` | opens an issue | a Python script fetches the issue and gives it to a crew of agents whose tools commit files and open pull requests; default token | high | clean | clean |
 
-How they were found: REAL_METHOD
+How they were found: GitHub code search for CI scripts that read issue, comment or pull
+request text and call a model or start an agent (seven rounds of queries, 7 December 2026), then
+the `.github` folder of every hit. That gave 2,895 repositories. ci-agent-audit passes 2,318 of
+them, agentic-actions-guard 317, and both pass 281. agentsink fails 5 of those 281 at high, each
+read by hand; one more it flagged was a false alarm of ours (a model answer written into a quoted
+heredoc) and was fixed rather than counted. The other 275 were skimmed, not audited: most run
+only on push, schedule or manual dispatch, post a comment and nothing else, or check the author
+themselves.
 
 What this shows, and its limits:
 
@@ -147,8 +167,9 @@ What this shows, and its limits:
 
 ## What this does and does not show
 
-- On these cases the other two scanners catch most vulnerable workflows. Each misses four or five,
-  mostly where the agent is started inside a called script; only one case is missed by both.
+- On the cases we wrote, the other two scanners catch most vulnerable workflows. What each misses
+  is mostly where the agent or the model call is inside a called script. Six cases are missed by
+  both: one we wrote and the five real ones in section 4.
 - The measured difference is in the safe cases. The other tools flag an agent whenever untrusted
   text is near it, including when the action's own access check, an `if:` on the job, a job it
   depends on, or the trigger keeps outsiders out. agentsink follows the path and drops the finding

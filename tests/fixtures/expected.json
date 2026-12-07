@@ -232,5 +232,11 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "real_script_crew_agents": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

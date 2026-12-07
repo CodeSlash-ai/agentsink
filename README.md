@@ -134,6 +134,11 @@ steps:
   the arguments and environment they are given. Python and JavaScript are summarised: does the file,
   or a local module it imports, start an agent or call a model, and which environment variables,
   arguments, standard input or event data does it read. The finding points into the script.
+- What a called program does with a model's answer: writes it to a step output (followed onward), or
+  interpolates it into a shell command (`execSync`, `os.system`, `subprocess` with a shell).
+- Agent frameworks that are handed tools (agno, CrewAI, AutoGen, smolagents, LangGraph and similar),
+  and models called over HTTP from a `run:` step or a script, including providers such as Groq,
+  DeepSeek, Mistral, OpenRouter and GitHub Models.
 - Reusable workflows and composite actions inside the repository, including their inputs and outputs.
 - Agent actions: GitHub AI Inference, Gemini CLI, Claude Code Action, Claude Code Base Action,
   Claude Code Security Review, OpenAI Codex Action, plus a short list of others by name.
