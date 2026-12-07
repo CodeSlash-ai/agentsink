@@ -213,5 +213,12 @@
   "safe_script_answer_args": {
     "vulnerable": false,
     "rules": []
+  },
+  "real_script_answer_to_shell": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002",
+      "AWI003"
+    ]
   }
 }
