@@ -271,7 +271,7 @@ nobody was contacted.
 | aikido-opengrep | 411 | 750 |
 | grackle | 74 | 84 |
 
-agentsink on the same repositories: 86 paths at high or critical, 488 at medium, and 2,181 more that it traced
+agentsink on the same repositories: 72 paths at high or critical, 464 at medium, and 2,207 more that it traced
 and judged blocked by a trust check (kept, shown with `--show-guarded`).
 
 **What the AI-specific tools flag at high where agentsink reports no path.** On a first cut of 7,259 repositories
@@ -287,9 +287,10 @@ then tried to refute every claimed miss.
 | True but generic workflow hygiene, no model involved | 18 |
 | Could not be decided from the download | 5 |
 
-The misses fell into a few shapes, most of which agentsink has since been taught: text read back through the API
-in `actions/github-script`, a scheduled agent sent to read open pull requests by its prompt, an agent wrapper
-action it did not know, and agents started through a project's own binary (still missed).
+The misses fell into a few shapes: text read back through the API in `actions/github-script`, a scheduled agent
+sent to read open pull requests by its prompt, an agent wrapper action agentsink did not know, text carried through
+files a script writes, and agents started through a project's own binary. After the work those misses led to, the
+current build reports a path in 7 of the 16. The other 9 are still missed.
 
 **How often agentsink was right, before the fixes that review led to.** Every high or critical path on that first
 cut, and 32 medium ones, were read the same way (first reviewer told to refute; second reviewer told to refute
@@ -305,9 +306,9 @@ build, checked against these verdicts: every path called real is still reported 
 and 30 of the 46 false alarms are gone or rated lower. The fixed causes were agents started with no tools, trust
 checks behind a job or step output or in the calling workflow, and agent names inside strings. Sixteen remain:
 permissions taken from the wrong job for a finding inside a script, checks done inside called scripts, approval
-environments, and values that are provably numbers or hashes. Of the 86 high or critical paths the current build
-reports on the full corpus, 45 were in the reviewed set (34 real, 9 false alarm, 2 unsure) and 41 are new and
-unreviewed.
+environments, and values that are provably numbers or hashes. Of the 72 high or critical paths the current build
+reports on the full corpus, 45 were in the reviewed set (34 real, 9 false alarm, 2 unsure) and 27 are new and
+unreviewed. The scanner was tuned on those same verdicts, so they are not an independent measure of the current build.
 
 The directions added after this review (section 5's last rows, plus AWI004, AWI005 and AWI111) were each read by
 a separate validator agent against real hits. All eleven said to keep them with changes, and several said the first
