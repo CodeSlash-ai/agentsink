@@ -37,7 +37,7 @@ pub const EXTERNAL_EVENTS: &[&str] = &[
 /// Events where a fork's run gets a read-only token and no secrets.
 pub const FORK_LIMITED: &[&str] = &["pull_request", "pull_request_review", "pull_request_review_comment"];
 /// Events whose text is written by someone other than the issue or pull request author.
-const COMMENTER_EVENTS: &[&str] =
+pub const COMMENTER_EVENTS: &[&str] =
     &["issue_comment", "pull_request_review", "pull_request_review_comment", "discussion_comment", "commit_comment"];
 
 pub fn is_external(event: &str) -> bool {
@@ -195,11 +195,18 @@ enum Verdict {
 
 /// What a condition means on one event: `github.event_name == 'issues' && ...` cannot hold on a
 /// comment, so that branch says nothing about comments.
-fn verdict(expr: &str, event: &str, commenters: bool) -> Verdict {
+/// Does the atom vouch for whoever commented or reviewed, rather than for the pull request's author?
+fn names_commenter(atom: &str) -> bool {
+    rx!(r"github\.event\.(?:comment|review)\.|github\.(?:triggering_)?actor|sender\.login").is_match(&atom.to_lowercase())
+}
+
+/// `who`: 0 = whoever triggered the run, 1 = a commenter wrote the text, 2 = the pull request's
+/// author wrote the files and somebody else may have commented.
+fn verdict(expr: &str, event: &str, who: u8) -> Verdict {
     let e = strip_parens(expr);
     let ors = split_top(e, "||");
     if ors.len() > 1 {
-        let live: Vec<Verdict> = ors.iter().map(|o| verdict(o, event, commenters)).filter(|v| *v != Verdict::Dead).collect();
+        let live: Vec<Verdict> = ors.iter().map(|o| verdict(o, event, who)).filter(|v| *v != Verdict::Dead).collect();
         return if live.is_empty() {
             Verdict::Dead
         } else if live.iter().all(|v| *v == Verdict::Trusted) {
@@ -210,7 +217,7 @@ fn verdict(expr: &str, event: &str, commenters: bool) -> Verdict {
     }
     let ands = split_top(e, "&&");
     if ands.len() > 1 {
-        let parts: Vec<Verdict> = ands.iter().map(|a| verdict(a, event, commenters)).collect();
+        let parts: Vec<Verdict> = ands.iter().map(|a| verdict(a, event, who)).collect();
         return if parts.contains(&Verdict::Dead) {
             Verdict::Dead
         } else if parts.contains(&Verdict::Trusted) {
@@ -223,7 +230,8 @@ fn verdict(expr: &str, event: &str, commenters: bool) -> Verdict {
         let same = m.get(2) == Some(event);
         return if (m.get(1) == Some("==")) == same { Verdict::Open } else { Verdict::Dead };
     }
-    if atom_trusted(e, commenters) {
+    let ok = if who == 2 { atom_trusted(e, false) && !names_commenter(e) } else { atom_trusted(e, who == 1) };
+    if ok {
         Verdict::Trusted
     } else {
         Verdict::Open
@@ -253,11 +261,31 @@ pub fn gated_events(cond: &str, triggers: &BTreeSet<String>) -> BTreeSet<String>
     let mut gated = BTreeSet::new();
     for event in triggers {
         let commenters = COMMENTER_EVENTS.contains(&event.as_str());
-        if verdict(&b, event, commenters) != Verdict::Open {
+        if verdict(&b, event, u8::from(commenters)) != Verdict::Open {
             gated.insert(event.clone());
         }
     }
     gated
+}
+
+/// Events on which the `if:` vouches for the author of the pull request, not just for whoever
+/// commented on it: what counts when the job goes on to read that pull request's files.
+pub fn author_gated_events(cond: &str, triggers: &BTreeSet<String>) -> BTreeSet<String> {
+    let b = body(cond);
+    if b.is_empty() {
+        return BTreeSet::new();
+    }
+    if b.to_lowercase() == "false" {
+        return triggers.clone();
+    }
+    triggers
+        .iter()
+        .filter(|event| {
+            let who = if COMMENTER_EVENTS.contains(&event.as_str()) { 2 } else { 0 };
+            verdict(&b, event, who) != Verdict::Open
+        })
+        .cloned()
+        .collect()
 }
 
 /// Reason text when an `if:` only lets trusted users through on every external event, else None.

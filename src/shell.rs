@@ -89,6 +89,11 @@ fn logical_lines(script: &str) -> Vec<(usize, String)> {
     out
 }
 
+/// `echo "name<<DELIM"`: the multi-line form of a step output, not a heredoc.
+fn names_output(text: &str) -> bool {
+    rx!(r#"(?:echo|printf)\s+(?:-\w+\s+)*["']?[A-Za-z_][\w-]*<<"#).is_match(text)
+}
+
 fn var_names(text: &str) -> Vec<String> {
     rx!(r"\$(?:\{[#!]?([A-Za-z_]\w*|[0-9@*])|([A-Za-z_]\w*|[0-9@*]))")
         .find_all(text)
@@ -292,7 +297,7 @@ pub fn analyze(
             Some(_) => true,
             None => false,
         };
-        if !in_body && text.contains("<<") {
+        if !in_body && text.contains("<<") && !names_output(text) {
             if let Some(hm) = rx!(r#"(?<!<)<<-?(?!<)\s*['"]?([A-Za-z_]\w*)['"]?"#).find(text) {
                 heredoc = hm.get(1).map(|d| d.to_string());
             }
@@ -309,7 +314,7 @@ pub fn analyze(
         }
         res.all_taints = merge2(&res.all_taints, &here);
         let mut body: Vec<Taint> = Vec::new();
-        if let Some(hm) = text.contains("<<").then(|| rx!(r#"<<-?\s*(['"]?)([A-Za-z_]\w*)['"]?"#).find(text)).flatten() {
+        if let Some(hm) = (text.contains("<<") && !names_output(text)).then(|| rx!(r#"<<-?\s*(['"]?)([A-Za-z_]\w*)['"]?"#).find(text)).flatten() {
             let delim = hm.get(2).unwrap_or("");
             // a quoted delimiter (<<'EOF') keeps $VAR literal: only ${{ }} reaches the text
             let literal = !hm.get(1).unwrap_or("").is_empty();
@@ -443,7 +448,30 @@ pub fn analyze(
             } else if !here.is_empty() {
                 entry = Some(("*".to_string(), here.clone()));
             }
-            if let Some((name, ts)) = entry {
+            let mut entries: Vec<(String, Vec<Taint>)> = entry.into_iter().collect();
+            // `{ echo "name<<EOF"; echo "$VALUE"; echo "EOF"; } >> "$GITHUB_OUTPUT"`: the names are inside the group
+            if stripped.starts_with('}') {
+                let open = (0..idx).rev().take(60).find(|&j| {
+                    let t = lines[j].1.trim();
+                    t == "{" || t.ends_with(" {")
+                });
+                let mut name: Option<(String, bool)> = None;
+                for (_, inner) in lines.iter().take(idx).skip(open.map(|j| j + 1).unwrap_or(idx)) {
+                    let (d2, v2) = line_taints(host, inner, ln, &tv, &files, file);
+                    let ts = merge2(&d2, &v2);
+                    if let Some(om) = rx!(r#"(?:echo|printf)\s+(?:-\w+\s+)*["']?([A-Za-z_][\w-]*)(=|<<)"#).find(inner) {
+                        let n = om.get(1).unwrap_or("").to_string();
+                        let multi = om.get(2) == Some("<<");
+                        if !ts.is_empty() {
+                            entries.push((n.clone(), ts));
+                        }
+                        name = multi.then_some((n, true));
+                    } else if let (Some((n, _)), false) = (&name, ts.is_empty()) {
+                        entries.push((n.clone(), ts));
+                    }
+                }
+            }
+            for (name, ts) in entries {
                 let target = if to_output { &mut res.outputs } else { &mut res.env_writes };
                 let cur = target.get(&name).cloned().unwrap_or_default();
                 target.insert(name, merge2(&cur, &ts));

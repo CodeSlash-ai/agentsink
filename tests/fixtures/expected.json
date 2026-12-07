@@ -256,5 +256,33 @@
   "safe_scheduled_numbers_only": {
     "vulnerable": false,
     "rules": []
+  },
+  "real_pr_checkout_agent": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_pr_checkout_agent_gated": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "real_http_model_answer_to_js": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "safe_http_model_answer_env": {
+    "vulnerable": false,
+    "rules": [
+      "AWI003"
+    ]
+  },
+  "p2a_pr_checkout_commenter_gate": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

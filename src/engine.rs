@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 const MAX_DEPTH: usize = 5;
 /// Key under which a job's file map remembers that the workspace holds a pull request's files.
 const WORKSPACE: &str = "\u{0}workspace";
+const PR_FILES: &str = "files of the pull request's branch";
 
 const FIX_AGENT: &str = "Keep outsiders away from this agent: gate the job on `author_association` being OWNER, MEMBER or COLLABORATOR, or remove the agent's tools, secrets and write permissions and treat what it returns as untrusted.";
 const FIX_CODE: &str = "Never execute model output. Pass it through `env:` and use it as a quoted \"$VAR\" argument, and check it against a fixed allow-list first.";
@@ -94,6 +95,8 @@ pub struct Ctx {
     pub soft: Option<String>,
     /// Events on which the job's `if:` keeps outsiders out.
     pub gated: BTreeSet<String>,
+    /// Events on which the `if:` vouches for the pull request's author (a check on the commenter does not).
+    pub gated_author: BTreeSet<String>,
     /// Folder of the composite action being read, for `$GITHUB_ACTION_PATH`.
     pub action_dir: Option<PathBuf>,
     /// A label the job's `if:` requires and that no issue template applies by itself.
@@ -113,6 +116,7 @@ struct Call {
     guard: Option<String>,
     secrets: BTreeSet<String>,
     gated: BTreeSet<String>,
+    gated_author: BTreeSet<String>,
 }
 
 struct WfState {
@@ -554,6 +558,10 @@ impl Analyzer {
                 Some(Some(types)) => types.iter().all(|x| x == "labeled" || x == "unlabeled"),
                 _ => false,
             });
+        if t.source == PR_FILES && !t.events.is_empty() && t.events.is_subset(&cx.gated) {
+            sev = sev_shift(sev, -1);
+            notes.push("Runs only when a trusted person comments or reviews; the files the agent then reads are still the pull request author's.".to_string());
+        }
         if label_only || cx.needs_label.is_some() {
             sev = sev_shift(sev, -1);
             notes.push("Runs only after someone with triage rights adds a label; the text it then reads is still the outsider's.".to_string());
@@ -668,9 +676,9 @@ impl Analyzer {
         self.mark_scanned(&file);
         let own = triggers_of(wf);
         let is_call = call.is_some();
-        let (triggers, guard, gated, inputs, call_secrets) = match call {
-            Some(c) => (c.triggers, c.guard, c.gated, c.inputs, Some(c.secrets)),
-            None => (own, None, BTreeSet::new(), OMap::new(), None),
+        let (triggers, guard, gated, gated_author, inputs, call_secrets) = match call {
+            Some(c) => (c.triggers, c.guard, c.gated, c.gated_author, c.inputs, Some(c.secrets)),
+            None => (own, None, BTreeSet::new(), BTreeSet::new(), OMap::new(), None),
         };
         let unknown = !is_call && !triggers.is_empty() && triggers.iter().all(|(k, _)| k == "workflow_call");
         let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new() };
@@ -683,6 +691,7 @@ impl Analyzer {
             guard,
             soft: None,
             gated,
+            gated_author,
             action_dir: None,
             needs_label: None,
         };
@@ -775,6 +784,9 @@ impl Analyzer {
         let mut cx = base.clone();
         cx.guard = guard.clone();
         cx.needs = st.needs.clone();
+        cx.gated_author = gated.iter().filter(|e| !expr::COMMENTER_EVENTS.contains(&e.as_str())).cloned().collect();
+        cx.gated_author.extend(base.gated_author.iter().cloned());
+        cx.gated_author.extend(expr::author_gated_events(cond, &tset));
         cx.gated = gated;
         cx.soft = base.soft.clone().or_else(|| expr::soft_gate(cond)).or_else(|| {
             // the job asks GitHub what the person may do before going on
@@ -818,7 +830,7 @@ impl Analyzer {
             if job.get("secrets").text() == "inherit" {
                 sec.insert("(inherited secrets)".to_string());
             }
-            let call = Call { inputs, triggers: cx.triggers.clone(), guard, secrets: sec, gated: cx.gated.clone() };
+            let call = Call { inputs, triggers: cx.triggers.clone(), guard, secrets: sec, gated: cx.gated.clone(), gated_author: cx.gated_author.clone() };
             let outs = self.workflow(&target, &callee, Some(call), depth + 1);
             if !outs.is_empty() {
                 st.needs.insert(jid.to_lowercase(), outs);
@@ -876,9 +888,27 @@ impl Analyzer {
             return None;
         }
         let text = format!("{how} puts files written by the pull request's author in the workspace");
-        let mut t = self.event_taint("files of the pull request's branch", text, cx, guard, &cx.file, ln)?;
+        // a check on who commented says nothing about who wrote the files
+        let mut as_author = cx.clone();
+        as_author.gated = cx.gated_author.clone();
+        let vouched = cx.gated.is_subset(&cx.gated_author);
+        if !vouched {
+            as_author.guard = None;
+        }
+        let guard = if vouched { guard.clone() } else { None };
+        let mut t = self.event_taint(PR_FILES, text, &as_author, &guard, &cx.file, ln)?;
         t.events.retain(|e| !expr::FORK_LIMITED.contains(&e.as_str()));
         (!t.events.is_empty()).then_some(t)
+    }
+
+    /// The checkout's files as an agent step sees them: the step's own gate clears them only when
+    /// it vouches for the pull request's author.
+    fn vouched_files(&self, ws: &[Taint], cx: &Ctx, gate: &Option<String>) -> Vec<Taint> {
+        if cx.gated.is_subset(&cx.gated_author) {
+            guarded(ws.to_vec(), gate)
+        } else {
+            ws.to_vec()
+        }
     }
 
     fn step(&self, st: &Y, cx: &Ctx, lv: &mut Level, files: &mut TMap, jc: &JobCtx, depth: usize) {
@@ -995,7 +1025,7 @@ impl Analyzer {
         }
         if let Some(ws) = files.get(WORKSPACE) {
             fed.push(
-                guarded(ws.clone(), &gate)
+                self.vouched_files(ws, cx, &gate)
                     .iter()
                     .map(|t| t.then(format!("{} works in that checkout and reads its files", spec.name), &cx.file, ln))
                     .collect(),

@@ -165,8 +165,20 @@ pub fn cli_in(line: &str) -> Option<String> {
 /// A `gh` command on this line that prints issue or pull request text, if any.
 /// A `gh` command that lists issues or pull requests with their text: what it returns was written
 /// by whoever opened them, whatever started this job.
+/// Is some `gh` on the line a command being run, rather than one named in a sentence
+/// ("Diagnose it: run `gh run view --log-failed`")?
+fn gh_runs(line: &str) -> bool {
+    rx!(r"\bgh\s").find_all(line).iter().any(|m| {
+        let before = line[..m.start].trim_end().trim_end_matches(|c| c == '`' || c == '\'' || c == '"').trim_end();
+        let last = before.rsplit(char::is_whitespace).next().unwrap_or("");
+        let worded = last.chars().last().map(|c| c.is_alphabetic() || matches!(c, ',' | '.' | ':' | ')')).unwrap_or(false);
+        let command_word = ["then", "do", "else", "if", "while", "sudo", "exec", "time", "xargs", "command"].contains(&last) || last.contains('=');
+        !worded || command_word
+    })
+}
+
 pub fn gh_stored(line: &str) -> Option<&'static str> {
-    if !line.contains("gh ") && !line.contains("gh\t") {
+    if (!line.contains("gh ") && !line.contains("gh\t")) || !gh_runs(line) {
         return None;
     }
     let texty = rx!(r"\b(?:body|title|comments|reviews|commits|message)\b");
@@ -198,7 +210,7 @@ pub fn gh_stored(line: &str) -> Option<&'static str> {
 }
 
 pub fn gh_fetch(line: &str) -> Option<&'static str> {
-    if !line.contains("gh ") && !line.contains("gh\t") {
+    if (!line.contains("gh ") && !line.contains("gh\t")) || !gh_runs(line) {
         return None;
     }
     let texty = rx!(r"\b(?:body|title|comments|reviews|commits|message|patch|content)\b");
