@@ -1425,6 +1425,50 @@ impl Analyzer {
                 lv.steps.insert(sid, outs);
             }
         }
+        // a script that calls a model or starts an agent itself
+        if self.follow_scripts {
+            let nested = {
+                let mut host = RunHost { an: self, cx, lv, guard, depth: 0, stack: Vec::new(), workdir: String::new(), script_dir: None, in_script: None };
+                scripts::inline(&mut host, s, "js", "the script of actions/github-script", script.line().saturating_sub(1), env, &[])
+            };
+            if let Some(nested) = nested {
+                for call in &nested.agents {
+                    self.agent_steps.set(self.agent_steps.get() + 1);
+                    if call.tools && !call.taints.is_empty() {
+                        let what = call.what.clone().unwrap_or_else(|| call.cli.clone());
+                        self.report(
+                            "AWI001",
+                            if jc.privileged() { "high" } else { "medium" },
+                            "Untrusted text reaches an AI agent that can act",
+                            format!("Attacker-controlled text reaches {what}, which can run tools in this job."),
+                            &call.taints,
+                            cx,
+                            &cx.file,
+                            call.line,
+                            FIX_AGENT,
+                            jc.notes(),
+                            "medium",
+                        );
+                    }
+                }
+                for sink in &nested.sinks {
+                    self.report_sink(sink.kind, &sink.detail, &sink.taints, cx, jc, &cx.file, sink.line);
+                }
+                if !sid.is_empty() && !nested.produced.is_empty() {
+                    let mut outs = lv.steps.get(sid).cloned().unwrap_or_default();
+                    let names: Vec<String> = nested.outputs.iter().map(|(k, _)| k.clone()).collect();
+                    for n in names {
+                        let cur = outs.get(&n).cloned().unwrap_or_default();
+                        outs.insert(n.clone(), merge2(&cur, nested.outputs.get(&n).map(|v| &v[..]).unwrap_or(&[])));
+                    }
+                    if s.contains("return") {
+                        let cur = outs.get("result").cloned().unwrap_or_default();
+                        outs.insert("result", merge2(&cur, &nested.produced));
+                    }
+                    lv.steps.insert(sid, outs);
+                }
+            }
+        }
     }
 
     /// Outputs of an actions/github-script step that carry text read from `context.payload`.
@@ -1634,6 +1678,12 @@ impl<'a> shell::Host for RunHost<'a> {
     fn runtime_taints(&mut self, text: &str, line: usize) -> Vec<Taint> {
         let file = self.in_script.clone().unwrap_or_else(|| self.cx.file.clone());
         self.an.fetched_taints(text, line, self.cx, self.lv, self.guard, &file)
+    }
+    fn inline(&mut self, code: &str, ext: &str, line: usize, vars: &TMap, here: &[Taint]) -> Option<shell::Nested> {
+        if !self.an.follow_scripts || self.in_script.is_some() {
+            return None;
+        }
+        scripts::inline(self, code, ext, "code written inline in this step", line, vars, here)
     }
     fn call(&mut self, text: &str, line: usize, vars: &TMap, files: &mut TMap, here: &[Taint]) -> Option<shell::Nested> {
         if !self.an.follow_scripts {

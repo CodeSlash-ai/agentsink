@@ -298,9 +298,14 @@ fn own_summary(path: &Path) -> (Summary, Vec<PathBuf>) {
 }
 
 fn own_summary_uncached(path: &Path) -> (Summary, Vec<PathBuf>) {
+    let Some(text) = read(path) else { return (Summary::default(), Vec::new()) };
+    summary_of_text(path, text)
+}
+
+/// What a piece of program text does: the code of a file, or code written inline in a workflow.
+fn summary_of_text(path: &Path, text: String) -> (Summary, Vec<PathBuf>) {
     let mut s = Summary::default();
     let path = path.to_path_buf();
-    let Some(text) = read(&path) else { return (s, Vec::new()) };
     for m in rx!(r#"os\.environ(?:\.get\(|\[)\s*["'](\w+)["']|os\.getenv\(\s*["'](\w+)["']|process\.env\.(\w+)|process\.env\[\s*["'](\w+)["']"#)
         .find_all(if has(&text, &["environ", "getenv", "process.env"]) { &text } else { "" })
     {
@@ -1070,6 +1075,23 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
     out.produced = merge([&out.produced[..], &produced[..]]);
 }
 
+/// Code written inline in the workflow (`python3 - <<EOF`, `node -e`, an actions/github-script
+/// `script:`), read the way a called program is. `name` says where it is for the report.
+pub fn inline(host: &mut RunHost, code: &str, ext: &str, name: &str, line: usize, vars: &TMap, here: &[Taint]) -> Option<Nested> {
+    if !has(code, MODEL_WORDS) && !has(code, FRAMEWORK_WORDS) && !NAMES.split('|').any(|n| code.contains(n)) {
+        return None;
+    }
+    let pseudo = host.an.root.join(format!("\u{0}inline.{ext}"));
+    let (mut s, _) = summary_of_text(&pseudo, code.to_string());
+    s.agent_file = None;
+    let s = graded(s);
+    s.agent.as_ref()?;
+    let mut out = Nested::default();
+    let caller = host.cx.file.clone();
+    program_from(host, &s, name, line, vars, &[], here, &caller, &mut out, line);
+    Some(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn program(
     host: &mut RunHost,
@@ -1082,10 +1104,31 @@ fn program(
     caller: &str,
     out: &mut Nested,
 ) {
+    let s = summary_of(path, &host.an.index);
+    if s.agent.is_none() {
+        return;
+    }
+    host.an.note_script(rel);
+    program_from(host, &s, rel, line, vars, passed, stdin, caller, out, 0);
+}
+
+/// `base`: line of the workflow where inline code starts (0 for a file, whose own lines are used).
+#[allow(clippy::too_many_arguments)]
+fn program_from(
+    host: &mut RunHost,
+    s: &Summary,
+    rel: &str,
+    line: usize,
+    vars: &TMap,
+    passed: &[Vec<Taint>],
+    stdin: &[Taint],
+    caller: &str,
+    out: &mut Nested,
+    base: usize,
+) {
     let an = host.an;
-    let s = summary_of(path, &an.index);
     let Some(agent) = s.agent.clone() else { return };
-    an.note_script(rel);
+    let inline = base > 0;
     let mut fed: Vec<Vec<Taint>> = Vec::new();
     for name in &s.env_read {
         if let Some(ts) = vars.get(name) {
@@ -1103,18 +1146,20 @@ fn program(
         fed.extend(an.event_taint("issue, pull request or comment text read by a script", text, host.cx, host.guard, caller, line).map(|t| vec![t]));
     }
     let taints = merge(fed.iter().map(|g| &g[..]));
-    let at = s.agent_file.as_deref().map(|p| an.rel(p)).unwrap_or_else(|| rel.to_string());
-    let what = if at == rel { format!("{agent} in {rel}") } else { format!("{agent} in {at} (run by {rel})") };
+    let at = if inline { caller.to_string() } else { s.agent_file.as_deref().map(|p| an.rel(p)).unwrap_or_else(|| rel.to_string()) };
+    let what = if inline || at == rel { format!("{agent} in {rel}") } else { format!("{agent} in {at} (run by {rel})") };
+    // lines of inline code count from where it starts in the workflow
+    let at_line = if inline { base + s.line } else { s.line };
     let produced: Vec<Taint> =
-        taints.iter().map(|t| t.then_agent(format!("{what} writes its answer under that text's influence"), &at, s.line)).collect();
+        taints.iter().map(|t| t.then_agent(format!("{what} writes its answer under that text's influence"), &at, at_line)).collect();
     out.agents.push(AgentCall {
         cli: agent,
-        line: s.line,
+        line: at_line,
         taints,
         same_line: false,
         unsafe_flags: s.unsafe_flags,
         tools: s.tools,
-        file: Some(at),
+        file: Some(at.clone()),
         what: Some(what),
     });
     if s.writes_output {
@@ -1123,13 +1168,14 @@ fn program(
             None => add(&mut out.outputs, "*", &produced),
         }
     }
-    if let Some((file, at_line, call)) = &s.exec_sink {
+    if let Some((file, sink_line, call)) = &s.exec_sink {
+        let (where_, sink_at) = if inline { (at.clone(), base + sink_line) } else { (an.rel(file), *sink_line) };
         out.sinks.push(Sink {
             kind: "shell-exec",
-            line: *at_line,
-            detail: format!("run as a command by `{call}` in {}", an.rel(file)),
+            line: sink_at,
+            detail: format!("run as a command by `{call}` in {}", if inline { rel.to_string() } else { where_.clone() }),
             taints: produced.clone(),
-            file: Some(an.rel(file)),
+            file: Some(where_),
         });
     }
     out.produced = merge([&out.produced[..], &produced[..]]);

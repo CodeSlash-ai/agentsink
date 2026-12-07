@@ -66,6 +66,10 @@ pub trait Host {
     fn call(&mut self, _text: &str, _line: usize, _vars: &TMap, _files: &mut TMap, _here: &[Taint]) -> Option<Nested> {
         None
     }
+    /// Read program code written inline (a heredoc fed to an interpreter, `python -c`, `node -e`).
+    fn inline(&mut self, _code: &str, _ext: &str, _line: usize, _vars: &TMap, _here: &[Taint]) -> Option<Nested> {
+        None
+    }
 }
 
 fn logical_lines(script: &str) -> Vec<(usize, String)> {
@@ -87,6 +91,44 @@ fn logical_lines(script: &str) -> Vec<(usize, String)> {
         out.push((start, buf));
     }
     out
+}
+
+/// Program code on this line or in the heredoc it opens, with the language's file extension:
+/// `python3 - <<'EOF'`, `node <<EOF`, `python -c "..."`, `node -e '...'`.
+fn inline_code(text: &str, lines: &[(usize, String)], idx: usize) -> Option<(String, &'static str)> {
+    if !["python", "node", "bun", "deno"].iter().any(|w| text.contains(w)) {
+        return None;
+    }
+    let m = rx!(r#"(?:^|[|;&(]|\$\()\s*(?:\w+=\S*\s+)*(python[\d.]*|node|bun|deno)\b([^\n|;]*)"#).find(text)?;
+    let ext = if m.get(1).unwrap_or("").starts_with("python") { "py" } else { "js" };
+    let rest = m.get(2).unwrap_or("");
+    if let Some(h) = rx!(r#"<<-?\s*['"]?([A-Za-z_]\w*)['"]?"#).find(rest) {
+        let delim = h.get(1).unwrap_or("");
+        let mut code = String::new();
+        for (_, l) in lines.iter().skip(idx + 1).take(1500) {
+            if l.trim() == delim {
+                return Some((code, ext));
+            }
+            code.push_str(l);
+            code.push('\n');
+        }
+        return None;
+    }
+    // -c / -e with the code in quotes, possibly running on over the following lines
+    let flag = rx!(r#"\s-(?:c|e|-eval)\s+(["'])"#).find(rest)?;
+    let quote = flag.get(1).unwrap_or("\"");
+    let start = text.find(flag.as_str())? + flag.as_str().len();
+    let mut code = text[start..].to_string();
+    if !code.contains(quote) {
+        for (_, l) in lines.iter().skip(idx + 1).take(400) {
+            code.push('\n');
+            code.push_str(l);
+            if l.contains(quote) {
+                break;
+            }
+        }
+    }
+    Some((code, ext))
 }
 
 /// `echo "name<<DELIM"`: the multi-line form of a step output, not a heredoc.
@@ -410,7 +452,7 @@ pub fn analyze(
                 what: None,
             });
             agentish = true;
-        } else if let Some(nested) = host.call(text, ln, &tv, &mut files, &here) {
+        } else if let Some(nested) = inline_code(text, &lines, idx).and_then(|(code, ext)| host.inline(&code, ext, ln, &tv, &merge2(&here, &body))).or_else(|| host.call(text, ln, &tv, &mut files, &here)) {
             res.agents.extend(nested.agents);
             res.sinks.extend(nested.sinks);
             for (k, v) in nested.outputs.iter() {

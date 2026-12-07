@@ -357,5 +357,15 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "p2s_inline_program": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "safe_inline_program_args": {
+    "vulnerable": false,
+    "rules": []
   }
 }

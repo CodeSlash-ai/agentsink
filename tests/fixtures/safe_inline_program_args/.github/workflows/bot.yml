@@ -1,0 +1,27 @@
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Bot
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          MODELS_TOKEN: ${{ github.token }}
+        run: |
+          node << 'ENDSCRIPT'
+
+          (async () => {
+            const body = process.env.COMMENT_BODY || '';
+            const res = await fetch('https://models.github.ai/inference/chat/completions', {
+              method: 'POST',
+              headers: { 'Authorization': 'Bearer ' + process.env.MODELS_TOKEN },
+              body: JSON.stringify({ model: 'openai/gpt-4o', messages: [{ role: 'user', content: body }] })
+            });
+            const answer = (await res.json()).choices[0].message.content;
+            require("child_process").execFileSync("git", ["commit", "-am", answer]);
+          })();
+          ENDSCRIPT
