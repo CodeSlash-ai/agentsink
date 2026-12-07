@@ -30,7 +30,7 @@ pub struct AgentCall {
     pub what: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct ScriptResult {
     pub sinks: Vec<Sink>,
     pub agents: Vec<AgentCall>,
@@ -182,7 +182,9 @@ fn runs_tainted(text: &str, tv: &TMap, files: &TMap) -> bool {
         return false;
     };
     let rest = &text[m.end..];
-    var_names(rest).iter().any(|n| tv.contains(n)) || files.iter().any(|(f, _)| mentions_file(rest, f))
+    // an interpreter one-liner that opens a file reads it as data; a shell that sources it runs it
+    let shell_form = !rx!(r"^(?:python3?|node|perl)\b").is_match(m.as_str().trim());
+    var_names(rest).iter().any(|n| tv.contains(n)) || (shell_form && files.iter().any(|(f, _)| mentions_file(rest, f)))
 }
 
 fn command_position(text: &str, tv: &TMap) -> bool {
@@ -255,7 +257,7 @@ pub fn analyze(
             Some(_) => true,
             None => false,
         };
-        if !in_body {
+        if !in_body && text.contains("<<") {
             if let Some(hm) = rx!(r#"(?<!<)<<-?(?!<)\s*['"]?([A-Za-z_]\w*)['"]?"#).find(text) {
                 heredoc = hm.get(1).map(|d| d.to_string());
             }
@@ -272,7 +274,7 @@ pub fn analyze(
         }
         res.all_taints = merge2(&res.all_taints, &here);
         let mut body: Vec<Taint> = Vec::new();
-        if let Some(hm) = rx!(r#"<<-?\s*['"]?([A-Za-z_]\w*)['"]?"#).find(text) {
+        if let Some(hm) = text.contains("<<").then(|| rx!(r#"<<-?\s*['"]?([A-Za-z_]\w*)['"]?"#).find(text)).flatten() {
             let delim = hm.get(1).unwrap_or("");
             for (_, nxt) in lines.iter().skip(idx + 1).take(199) {
                 if nxt.trim() == delim {

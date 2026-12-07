@@ -132,7 +132,7 @@ impl Index {
 // ------------------------------------------------------------ Python / JavaScript summary
 
 /// What a Python or JavaScript program does, as far as this scanner cares.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Summary {
     /// What it starts: "`claude`", "an agent SDK", "a model API".
     pub agent: Option<String>,
@@ -155,15 +155,15 @@ pub struct Summary {
     pub acts: bool,
 }
 
-fn line_at(text: &str, pos: usize) -> usize {
-    text[..pos].matches('\n').count() + 1
-}
-
 fn local_imports(path: &Path, text: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let dir = path.parent().unwrap_or(Path::new("."));
     if ext_of(path) == "py" {
-        for m in rx!(r"(?m)^\s*(?:from\s+(\.*[\w.]*)\s+import\s+([\w, ]+)|import\s+([\w.]+))").find_all(text) {
+        let lines = text.lines().filter(|l| {
+            let t = l.trim_start();
+            t.starts_with("from ") || t.starts_with("import ")
+        });
+        for m in lines.filter_map(|l| rx!(r"^\s*(?:from\s+(\.*[\w.]*)\s+import\s+([\w, ]+)|import\s+([\w.]+))").find(l)) {
             let mut mods: Vec<String> = Vec::new();
             if let Some(whole) = m.get(3) {
                 mods.push(whole.to_string());
@@ -198,7 +198,7 @@ fn local_imports(path: &Path, text: &str) -> Vec<PathBuf> {
             }
         }
     } else {
-        for m in rx!(r#"(?:require\(|from\s+|import\s+)["'](\.{1,2}/[^"']+)["']"#).find_all(text) {
+        for m in rx!(r#"(?:require\(|from\s+|import\s+)["'](\.{1,2}/[^"']+)["']"#).find_all(if has(text, &["require(", "from ", "import "]) { text } else { "" }) {
             let base = dir.join(m.get(1).unwrap_or(""));
             let name = base.to_string_lossy().to_string();
             let mut cands = vec![base.clone()];
@@ -212,37 +212,83 @@ fn local_imports(path: &Path, text: &str) -> Vec<PathBuf> {
     out
 }
 
+/// Cheap substring checks that decide whether the slower patterns are worth running on a file.
+const FRAMEWORK_WORDS: &[&str] = &[
+    "agno", "phi", "crewai", "autogen", "smolagents", "pydantic_ai", "langgraph", "llama_index", "strands", "google.adk",
+    "create_react_agent", "AgentExecutor", "initialize_agent", "@openai/agents", "@mastra/core",
+];
+const MODEL_WORDS: &[&str] = &[
+    "anthropic", "openai", "genai", "generativeai", "generativelanguage", "litellm", "langchain", "mistral", "cohere", "boto3",
+    "completions", "/v1/messages", "generateContent", "groq", "together", "ollama", "cerebras", "deepseek", "openrouter",
+    "perplexity", "api.x.ai", "fireworks", "dashscope", "models.github", "models.inference", "\"ai\"", "'ai'", "@ai-sdk", "bedrock",
+];
+
+/// Only the lines that contain one of the words, and the line number each came from. The slow
+/// patterns then run over a few lines instead of the whole file.
+struct Picked {
+    text: String,
+    lines: Vec<usize>,
+}
+
+impl Picked {
+    fn of(text: &str, words: &[&str]) -> Picked {
+        let mut p = Picked { text: String::new(), lines: Vec::new() };
+        for (i, l) in text.lines().enumerate() {
+            if words.iter().any(|w| l.contains(w)) {
+                p.text.push_str(l);
+                p.text.push('\n');
+                p.lines.push(i + 1);
+            }
+        }
+        p
+    }
+    fn line(&self, pos: usize) -> usize {
+        let idx = self.text[..pos].matches('\n').count();
+        self.lines.get(idx).copied().unwrap_or(1)
+    }
+}
+
+fn has(text: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| text.contains(w))
+}
+
 const NAMES: &str = "claude|codex|gemini|aider|goose|opencode|copilot|cursor-agent|qwen";
 
-pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary {
-    let mut s = Summary::default();
-    let Ok(path) = std::fs::canonicalize(path) else { return s };
-    if seen.contains(&path) || seen.len() >= MAX_IMPORTS || !index.inside(&path) {
-        return s;
+/// What one file does on its own, and the local files it imports. Worked out once per file.
+fn own_summary(path: &Path) -> (Summary, Vec<PathBuf>) {
+    if let Some(hit) = OWN.with(|c| c.borrow().get(path).cloned()) {
+        return hit;
     }
-    seen.push(path.clone());
-    let Some(text) = read(&path) else { return s };
+    let mut s = Summary::default();
+    let path = path.to_path_buf();
+    let Some(text) = read(&path) else { return (s, Vec::new()) };
     for m in rx!(r#"os\.environ(?:\.get\(|\[)\s*["'](\w+)["']|os\.getenv\(\s*["'](\w+)["']|process\.env\.(\w+)|process\.env\[\s*["'](\w+)["']"#)
-        .find_all(&text)
+        .find_all(if has(&text, &["environ", "getenv", "process.env"]) { &text } else { "" })
     {
         if let Some(name) = m.first_group() {
             s.env_read.insert(name.to_string());
         }
     }
-    s.args = rx!(r"sys\.argv|argparse|click\.|typer\.|process\.argv|yargs|commander").is_match(&text);
-    s.stdin = rx!(r"sys\.stdin|process\.stdin|fileinput\.input").is_match(&text);
-    s.reads_event = (rx!(concat!(
+    s.args = has(&text, &["sys.argv", "argparse", "click.", "typer.", "process.argv", "yargs", "commander"]);
+    s.stdin = has(&text, &["sys.stdin", "process.stdin", "fileinput.input"]);
+    let gh_cli = text.contains("gh") && has(&text, &["view", "diff"]);
+    let fetchy = gh_cli || has(&text, &["GITHUB_EVENT_PATH", "context.payload", "get_issue(", "get_pull(", "listComments", "listReview", "issues.get", "pulls.get"]);
+    s.reads_event = fetchy && ((rx!(concat!(
         r"GITHUB_EVENT_PATH|context\.payload\b",
         r"|(?:issues|pulls)\.(?:get|listComments|listReviews|listReviewComments)\(|\bget_issue\(|\bget_pull\(",
         r#"|\bgh["',\s]+(?:issue|pr)["',\s]+view\b"#
     ))
     .is_match(&text)
         && rx!(r#"(?:\.|\[\s*["'])(?:body|title)\b"#).is_match(&text))
-        || rx!(r#"\bgh["',\s]+pr["',\s]+diff\b"#).is_match(&text);
+        || (gh_cli && rx!(r#"\bgh["',\s]+pr["',\s]+diff\b"#).is_match(&text)));
     s.writes_output = text.contains("GITHUB_OUTPUT") || text.contains("core.setOutput");
-    s.unsafe_flags =
-        rx!(r"dangerously-skip-permissions|--yolo|danger-full-access|bypassPermissions|dangerously-bypass").is_match(&text);
+    s.unsafe_flags = has(&text, &["dangerously-skip-permissions", "--yolo", "danger-full-access", "bypassPermissions", "dangerously-bypass"]);
 
+    let names: Vec<&str> = NAMES.split('|').collect();
+    let cli_lines = Picked::of(&text, &names);
+    let sdk_lines = Picked::of(&text, &["claude", "agents"]);
+    let fw_lines = Picked::of(&text, FRAMEWORK_WORDS);
+    let model_lines = Picked::of(&text, MODEL_WORDS);
     let cli = rx!(&format!(
         concat!(
             r#"\[\s*["']({n})["']\s*(?:,\s*["'](?:-|exec\b|run\b)|\]\s*\+)"#, // ["claude", "-p", ...]
@@ -253,25 +299,30 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
         ),
         n = NAMES
     ))
-    .find(&text);
+    .find(&cli_lines.text);
     let mut sdk = rx!(r"claude_agent_sdk|claude_code_sdk|@anthropic-ai/claude-agent-sdk|@anthropic-ai/claude-code|openai[-_]agents|\bagents\s+import\s+Agent")
-        .find(&text);
+        .find(&sdk_lines.text);
+    let mut sdk_from = &sdk_lines;
     // an agent framework counts as an agent that can act only when it is handed tools
-    if sdk.is_none() && rx!(r"\btools\s*=\s*\[|\btools\s*:\s*\[|\.bind_tools\(").is_match(&text) {
+    if sdk.is_none() && text.contains("tools") && rx!(r"\btools\s*=\s*\[|\btools\s*:\s*\[|\.bind_tools\(").is_match(&text) {
         sdk = rx!(concat!(
             r"(?m)^\s*(?:from|import)\s+(?:agno|phi|crewai|autogen|autogen_agentchat|smolagents|pydantic_ai|langgraph|llama_index\.core\.agent|strands|google\.adk)\b",
             r"|\bcreate_react_agent\b|\bAgentExecutor\b|\binitialize_agent\b",
             r#"|(?:require\(|from\s+)["'](?:@langchain/langgraph|@openai/agents|@mastra/core)[\w/-]*["']"#
         ))
-        .find(&text);
+        .find(&fw_lines.text);
+        sdk_from = &fw_lines;
         s.framework = sdk.is_some();
     }
-    s.acts = rx!(concat!(
-        r"ShellTools|PythonTools|CodeInterpreter|allow_code_execution|LocalPythonExecutor|\bsubprocess\b|os\.system|child_process|execSync",
-        r#"|FileTools|FileWriteTool|write_text\(|writeFileSync|writeFile\(|open\([^)\n]*,\s*["']w"#,
-        r"|\.update_file\(|\.create_file\(|\.create_pull\(|create_git_ref|createOrUpdateFileContents|pulls\.create|\.merge\(|git\s+push"
-    ))
-    .is_match(&text);
+    s.acts = has(
+        &text,
+        &[
+            "ShellTools", "PythonTools", "CodeInterpreter", "allow_code_execution", "LocalPythonExecutor", "subprocess", "os.system",
+            "child_process", "execSync", "FileTools", "FileWriteTool", "write_text(", "writeFileSync", "writeFile(", ".update_file(",
+            ".create_file(", ".create_pull(", "create_git_ref", "createOrUpdateFileContents", "pulls.create", ".merge(",
+        ],
+    ) || (text.contains("open(") && rx!(r#"open\([^)\n]*,\s*["']w"#).is_match(&text))
+        || (text.contains("push") && rx!(r"git\s+push").is_match(&text));
     let mut model = rx!(concat!(
         r"(?m)^\s*(?:import|from)\s+(anthropic|openai|google\.generativeai|google\.genai|litellm|langchain\w*|mistralai|cohere|boto3)\b",
         r#"|(?:require\(|from\s+)["'](@anthropic-ai/sdk|openai|@google/generative-ai|@google/genai|ai|@ai-sdk/[\w-]+|@aws-sdk/client-bedrock-runtime)["']"#,
@@ -280,21 +331,21 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
         r"|/v1/chat/completions|/chat/completions\b|/v1/messages\b|:generateContent\b",
         r#"|(?m:^\s*(?:import|from)\s+(?:groq|together|ollama|cerebras)\b)|(?:require\(|from\s+)["'](?:groq-sdk|@mistralai/mistralai|together-ai|cohere-ai|ollama)["']"#
     ))
-    .find(&text);
+    .find(&model_lines.text);
     if model.as_ref().and_then(|m| m.get(1)) == Some("boto3") && !rx!(r"bedrock|invoke_model|converse\(").is_match(&text) {
         model = None;
     }
     if let Some(m) = cli {
         s.agent = Some(format!("`{}`", m.first_group().unwrap_or("agent")));
         s.tools = true;
-        s.line = line_at(&text, m.start);
+        s.line = cli_lines.line(m.start);
     } else if let Some(m) = sdk {
         s.agent = Some("an agent SDK".to_string());
         s.tools = true;
-        s.line = line_at(&text, m.start);
+        s.line = sdk_from.line(m.start);
     } else if let Some(m) = model {
         s.agent = Some("a model API".to_string());
-        s.line = line_at(&text, m.start);
+        s.line = model_lines.line(m.start);
     }
     if s.agent.is_some() {
         s.agent_file = Some(path.clone());
@@ -303,7 +354,19 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
         }
     }
 
-    for imp in local_imports(&path, &text) {
+    let out = (s, local_imports(&path, &text));
+    OWN.with(|c| c.borrow_mut().insert(path, out.clone()));
+    out
+}
+
+pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary {
+    let Ok(path) = std::fs::canonicalize(path) else { return Summary::default() };
+    if seen.contains(&path) || seen.len() >= MAX_IMPORTS || !index.inside(&path) {
+        return Summary::default();
+    }
+    seen.push(path.clone());
+    let (mut s, imports) = own_summary(&path);
+    for imp in imports {
         let sub = summarize(&imp, index, seen);
         s.env_read.extend(sub.env_read);
         s.writes_output |= sub.writes_output;
@@ -321,6 +384,38 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
             s.agent_file = sub.agent_file;
         }
     }
+    s
+}
+
+thread_local! {
+    static OWN: RefCell<std::collections::HashMap<PathBuf, (Summary, Vec<PathBuf>)>> = RefCell::new(std::collections::HashMap::new());
+    /// Results of reading a shell script, by script, calling context and tainted inputs.
+    static SHELL_RUNS: RefCell<std::collections::HashMap<(PathBuf, String), (shell::ScriptResult, Vec<Taint>)>> =
+        RefCell::new(std::collections::HashMap::new());
+    /// Summaries already worked out in this process: a script is often called from many steps.
+    static SUMMARIES: RefCell<std::collections::HashMap<PathBuf, Summary>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// Which variables or files hold which attacker text, without the route it took.
+fn signature(map: &TMap) -> String {
+    let mut out = String::new();
+    for (k, ts) in map.iter() {
+        out.push_str(k);
+        for t in ts {
+            out.push_str(&format!("<{}|{}|{:?}|{:?}>", t.source, t.via_agent, t.guard, t.events));
+        }
+        out.push(';');
+    }
+    out
+}
+
+fn summary_of(path: &Path, index: &Index) -> Summary {
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(hit) = SUMMARIES.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let s = graded(summarize(path, index, &mut Vec::new()));
+    SUMMARIES.with(|c| c.borrow_mut().insert(key, s.clone()));
     s
 }
 
@@ -568,6 +663,10 @@ pub fn follow(host: &mut RunHost, text: &str, line: usize, vars: &TMap, files: &
     if host.stack.len() >= MAX_NESTING {
         return None;
     }
+    // most lines name no script at all
+    if !rx!(r"\.(?:sh|bash|py|mjs|cjs|js|ts)\b|\s-m\s").is_match(text) {
+        return None;
+    }
     let an = host.an;
     let mut dirs: Vec<PathBuf> = Vec::new();
     dirs.extend(host.script_dir.clone());
@@ -609,7 +708,6 @@ pub fn follow(host: &mut RunHost, text: &str, line: usize, vars: &TMap, files: &
 }
 
 fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: &mut TMap, passed: &[Vec<Taint>], out: &mut Nested) {
-    let Some(text) = read(path) else { return };
     host.an.note_script(rel);
     let mut env: TMap = OMap::new();
     for (k, v) in vars.iter() {
@@ -625,20 +723,44 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
         env.insert("@", all.clone());
         env.insert("*", all);
     }
-    let saved = (host.in_script.take(), host.script_dir.take());
-    host.in_script = Some(rel.to_string());
-    host.script_dir = path.parent().map(|p| p.to_path_buf());
-    host.stack.push(path.to_path_buf());
-    let res = shell::analyze(&text, &|off| off + 1, &env, host, rel, files);
-    let mut produced: Vec<Taint> = Vec::new();
-    for a in &res.agents {
-        if a.file.is_none() {
-            let made: Vec<Taint> = a.taints.iter().map(|t| host.agent_hop(t, &a.cli, a.line)).collect();
-            produced = merge([&produced[..], &made[..]]);
+    // The same script called again from the same job with the same tainted inputs gives the same
+    // answer: build workflows call one helper dozens of times.
+    let key = (
+        path.to_path_buf(),
+        format!(
+            "{}|{:?}|{:?}|{:?}|{}|{}|{}",
+            host.cx.file,
+            host.cx.gated,
+            host.cx.guard,
+            host.guard,
+            host.stack.len(),
+            signature(&env),
+            signature(files)
+        ),
+    );
+    let cached = SHELL_RUNS.with(|c| c.borrow().get(&key).cloned());
+    let (res, produced) = match cached {
+        Some(hit) => hit,
+        None => {
+            let saved = (host.in_script.take(), host.script_dir.take());
+            host.in_script = Some(rel.to_string());
+            host.script_dir = path.parent().map(|p| p.to_path_buf());
+            host.stack.push(path.to_path_buf());
+            let text = read(path).unwrap_or_default();
+            let res = shell::analyze(&text, &|off| off + 1, &env, host, rel, files);
+            let mut produced: Vec<Taint> = Vec::new();
+            for a in &res.agents {
+                if a.file.is_none() {
+                    let made: Vec<Taint> = a.taints.iter().map(|t| host.agent_hop(t, &a.cli, a.line)).collect();
+                    produced = merge([&produced[..], &made[..]]);
+                }
+            }
+            host.stack.pop();
+            (host.in_script, host.script_dir) = saved;
+            SHELL_RUNS.with(|c| c.borrow_mut().insert(key, (res.clone(), produced.clone())));
+            (res, produced)
         }
-    }
-    host.stack.pop();
-    (host.in_script, host.script_dir) = saved;
+    };
 
     files.extend_from(&res.files);
     for mut a in res.agents {
@@ -675,7 +797,7 @@ fn program(
     out: &mut Nested,
 ) {
     let an = host.an;
-    let s = graded(summarize(path, &an.index, &mut Vec::new()));
+    let s = summary_of(path, &an.index);
     let Some(agent) = s.agent.clone() else { return };
     an.note_script(rel);
     let mut fed: Vec<Vec<Taint>> = Vec::new();

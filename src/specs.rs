@@ -125,7 +125,14 @@ pub fn match_action(uses: &str) -> Option<&'static AgentSpec> {
 }
 
 /// Agent command-line tool started on this line, if any. `claude --version` and the like start no agent.
+/// Substrings one of which every agent command line contains: a cheap test before the pattern.
+const CLI_WORDS: [&str; 13] =
+    ["claude", "gemini", "codex", "aider", "goose", "opencode", "copilot", "cursor-agent", "amp", "qwen", "iflow", "openhands", "llm"];
+
 pub fn cli_in(line: &str) -> Option<String> {
+    if !CLI_WORDS.iter().any(|w| line.contains(w)) {
+        return None;
+    }
     let m = rx!(concat!(
         r"(?m)(?:^|[|;&(`]|\$\(|\bthen\b|\bdo\b|\btimeout\s+\S+|\bnpx(?:\s+-\S+)*|\bbunx|\bpnpm\s+dlx|\buvx|\bsudo(?:\s+-\S+)*|\bexec)\s*",
         r"((?:@anthropic-ai/claude-code|@google/gemini-cli|@openai/codex|@github/copilot)(?:@\S+)?",
@@ -141,6 +148,9 @@ pub fn cli_in(line: &str) -> Option<String> {
 
 /// A `gh` command on this line that prints issue or pull request text, if any.
 pub fn gh_fetch(line: &str) -> Option<&'static str> {
+    if !line.contains("gh") {
+        return None;
+    }
     let texty = rx!(r"\b(?:body|title|comments|reviews|commits|message|patch|content)\b");
     if let Some(m) = rx!(r"\bgh\s+(issue|pr)\s+view\b([^|;&\n]*)").find(line) {
         let rest = m.get(2).unwrap_or("");
@@ -165,6 +175,9 @@ pub fn gh_fetch(line: &str) -> Option<&'static str> {
 }
 
 pub fn cli_unsafe(script: &str) -> bool {
+    if !["dangerously", "yolo", "danger-full-access", "allow-all-tools"].iter().any(|w| script.contains(w)) {
+        return false;
+    }
     rx!(r"--dangerously-skip-permissions|--yolo\b|--dangerously-bypass-approvals-and-sandbox|danger-full-access|--allow-all-tools|--approval-mode[= ]yolo")
         .is_match(script)
 }
@@ -215,6 +228,9 @@ mod tests {
 /// A model called over HTTP from a shell line (`curl https://api.groq.com/...`): no tools, but
 /// what comes back is the model's answer.
 pub fn model_api_in(text: &str) -> bool {
+    if !["curl", "wget", "http", "xh "].iter().any(|w| text.contains(w)) {
+        return false;
+    }
     rx!(r"\b(?:curl|wget|http|https|xh)\b").is_match(text)
         && rx!(concat!(
             r"api\.anthropic\.com|api\.openai\.com|generativelanguage\.googleapis\.com|models\.github\.ai|models\.inference\.ai\.azure\.com",
