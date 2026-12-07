@@ -386,7 +386,18 @@ pub fn analyze(
             });
             agentish = true;
         } else if !textual && specs::model_api_in(text) {
-            let fed = merge2(&here, &body);
+            // a request body that runs on over the next lines (`-d "{` ... `}"`) is part of the call
+            let mut rest: Vec<Taint> = Vec::new();
+            let mut open = quote_open_after(text, false);
+            for (_, nxt) in lines.iter().skip(idx + 1).take(80) {
+                if !open {
+                    break;
+                }
+                let (d2, v2) = line_taints(host, nxt, ln, &tv, &files, file);
+                rest = merge([&rest[..], &d2[..], &v2[..]]);
+                open = quote_open_after(nxt, open);
+            }
+            let fed = merge([&here[..], &body[..], &rest[..]]);
             produced = fed.iter().map(|t| host.agent_hop(t, "a model API", ln)).collect();
             res.agents.push(AgentCall {
                 cli: "a model API".to_string(),
@@ -433,6 +444,30 @@ pub fn analyze(
                         merge2(&here, &body).iter().map(|t| t.then(format!("written to file {target}"), file, ln)).collect();
                     let cur = files.get(&target).cloned().unwrap_or_default();
                     files.insert(target, merge2(&cur, &written));
+                }
+            }
+        }
+
+        // `{ echo "$TITLE"; cat notes.md; } > prompt.md`: what the group prints lands in the file
+        if !agentish && (stripped.starts_with('}') || stripped.starts_with(')')) && text.contains('>') {
+            let targets: Vec<String> = redirect_targets(text).into_iter().filter(|t| ordinary_file(t)).collect();
+            if !targets.is_empty() {
+                let opener = if stripped.starts_with('}') { '{' } else { '(' };
+                let open = (0..idx).rev().take(120).find(|&j| {
+                    let t = lines[j].1.trim();
+                    t.len() == 1 && t.starts_with(opener) || t.ends_with(&format!(" {opener}"))
+                });
+                let mut inner: Vec<Taint> = Vec::new();
+                for (_, l) in lines.iter().take(idx).skip(open.map(|j| j + 1).unwrap_or(idx)) {
+                    let (d2, v2) = line_taints(host, l, ln, &tv, &files, file);
+                    inner = merge([&inner[..], &d2[..], &v2[..]]);
+                }
+                if !inner.is_empty() {
+                    for target in targets {
+                        let written: Vec<Taint> = inner.iter().map(|t| t.then(format!("written to file {target}"), file, ln)).collect();
+                        let cur = files.get(&target).cloned().unwrap_or_default();
+                        files.insert(target, merge2(&cur, &written));
+                    }
                 }
             }
         }
