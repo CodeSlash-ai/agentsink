@@ -306,9 +306,10 @@ build, checked against these verdicts: every path called real is still reported 
 and 30 of the 46 false alarms are gone or rated lower. The fixed causes were agents started with no tools, trust
 checks behind a job or step output or in the calling workflow, and agent names inside strings. Sixteen remain:
 permissions taken from the wrong job for a finding inside a script, checks done inside called scripts, approval
-environments, and values that are provably numbers or hashes. Of the 72 high or critical paths the current build
-reports on the full corpus, 45 were in the reviewed set (34 real, 9 false alarm, 2 unsure) and 27 are new and
-unreviewed. The scanner was tuned on those same verdicts, so they are not an independent measure of the current build.
+environments, and values that are provably numbers or hashes. All 72 high or critical paths the current build reports on the full corpus have now been read this way: 52 real,
+16 false alarm, 4 unsure. Forty-five of them were in the first review, whose verdicts the scanner was then tuned
+on; the other 27 were reviewed fresh (18 real, 7 false alarm, 2 unsure), and that second figure is the fairer
+guide to what a new repository will see.
 
 The directions added after this review (section 5's last rows, plus AWI004, AWI005 and AWI111) were each read by
 a separate validator agent against real hits. All eleven said to keep them with changes, and several said the first
