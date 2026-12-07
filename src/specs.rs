@@ -77,6 +77,12 @@ impl AgentSpec {
             Kind::Codex if w(with, "sandbox") == "read-only" || w(with, "permission-profile") == ":read-only" => {
                 Some("it runs in Codex's read-only sandbox".into())
             }
+            Kind::Inference if w(with, "copilot-allow-tools").trim().is_empty() => {
+                Some("its only tools are the read-only GitHub tools of actions/ai-inference".into())
+            }
+            Kind::Other if self.name == "PR-Agent" => {
+                Some("PR-Agent reviews and comments; it is not given a shell or file tools".into())
+            }
             Kind::Gemini => {
                 // settings JSON: "tools": {"core": [...]} or the older "coreTools": [...]
                 let settings = w(with, "settings");

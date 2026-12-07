@@ -518,7 +518,7 @@ impl Analyzer {
     fn grade(&self, base: &'static str, t: &Taint, cx: &Ctx, notes: &mut Vec<String>) -> &'static str {
         let mut sev = base;
         if !t.events.is_empty() && t.events.iter().all(|e| expr::FORK_LIMITED.contains(&e.as_str())) {
-            sev = sev_shift(sev, -1);
+            sev = sev_shift(sev, -2);
             notes.push("Only reachable through pull_request-type events, where runs from forks get a read-only token and no secrets; it takes someone who can push a branch, or a repository that passes secrets to fork runs.".to_string());
         }
         let label_only = !t.events.is_empty()

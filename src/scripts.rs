@@ -149,6 +149,8 @@ pub struct Summary {
     pub unsafe_flags: bool,
     /// Where the model's answer is run as a command inside the program: file, line, the call.
     pub exec_sink: Option<(PathBuf, usize, String)>,
+    /// Step outputs that carry the model's reply; None = cannot tell, assume all of them.
+    pub output_names: Option<Vec<String>>,
     /// The agent comes from a general framework, so what it can do depends on the tools it is given.
     pub framework: bool,
     /// Code here can run commands, write files or change the repository.
@@ -353,6 +355,9 @@ fn own_summary(path: &Path) -> (Summary, Vec<PathBuf>) {
             s.exec_sink = Some((path.clone(), line, call));
         }
     }
+    if s.writes_output {
+        s.output_names = answer_outputs(&text);
+    }
 
     let out = (s, local_imports(&path, &text));
     OWN.with(|c| c.borrow_mut().insert(path, out.clone()));
@@ -369,6 +374,16 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
     for imp in imports {
         let sub = summarize(&imp, index, seen);
         s.env_read.extend(sub.env_read);
+        if sub.writes_output {
+            s.output_names = match (s.writes_output, s.output_names.take(), sub.output_names.clone()) {
+                (false, _, theirs) => theirs,
+                (true, Some(mut mine), Some(theirs)) => {
+                    mine.extend(theirs.into_iter().filter(|t| !mine.contains(t)).collect::<Vec<_>>());
+                    Some(mine)
+                }
+                _ => None,
+            };
+        }
         s.writes_output |= sub.writes_output;
         s.unsafe_flags |= sub.unsafe_flags;
         s.reads_event |= sub.reads_event;
@@ -429,16 +444,18 @@ fn graded(mut s: Summary) -> Summary {
 
 /// Finds the model's answer being run as a command: follows the variables that hold the reply
 /// through plain assignments and reports the first call that executes one of them.
-fn answer_executed(text: &str) -> Option<(usize, String)> {
-    let reply = rx!(concat!(
+/// Marks of a model's reply in code (`.choices[0].message.content`, `.content[0].text`, ...).
+fn reply_marks() -> &'static crate::rx::Rx {
+    rx!(concat!(
         r"\.choices\b|\bchoices\[|\.content\[0\]|message\.content|\[.message.\]\[.content.\]|\.output_text\b|\.candidates\b",
         r"|\.completion\b|response\.text\b|result\.response\b|\.generations\b|\[.content.\]\[0\]"
-    ));
+    ))
+}
+
+/// Variables that hold the model's reply, followed through plain assignments.
+fn held_vars(text: &str) -> Vec<String> {
+    let reply = reply_marks();
     let assign = rx!(r"^\s*(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)\s*(?::\s*[\w\[\], .|]+)?\s*=(?!=)");
-    let runs = rx!(concat!(
-        r"\b(?:execSync|spawnSync|execFileSync)\(|(?<![.\w])exec\(|\bos\.system\(|\bos\.popen\(|(?<![.\w])eval\(|\bnew Function\(",
-        r"|\bsubprocess\.(?:run|call|Popen|check_output|check_call|getoutput)\(|\bcommands\.getoutput\("
-    ));
     let lines: Vec<&str> = text.lines().collect();
     let mut held: Vec<String> = Vec::new();
     for _ in 0..4 {
@@ -458,6 +475,52 @@ fn answer_executed(text: &str) -> Option<(usize, String)> {
             break;
         }
     }
+    held
+}
+
+/// Names of the step outputs a program fills with the model's reply. None when the output names
+/// cannot be read off the code (a loop over a dict, say): then every output has to be assumed.
+fn answer_outputs(text: &str) -> Option<Vec<String>> {
+    let writes = rx!(concat!(
+        r#"(?:setOutput|set_output|set_github_output)\(\s*["']([\w-]+)["']\s*,\s*([^\n]*)"#,
+        r#"|(?:["'`{\s]|\\n)([A-Za-z_][\w-]*)=\$?\{([^}\n]+)\}"#
+    ));
+    // a value that is evidently fixed: a literal, a choice between two literals, a count
+    let fixed = rx!(concat!(
+        r#"^\s*(?:["'][\w-]*["']|true|false|True|False|None|null|\d+)\s*\)?\s*;?\s*$"#,
+        r#"|\?\s*["'][\w-]*["']\s*:\s*["'][\w-]*["']"#,
+        r#"|["'][\w-]*["']\s+if\b.*\belse\s+["'][\w-]*["']"#,
+        r"|\blen\(|\.length\b|\bcount\b|\bstr\((?:True|False)\)"
+    ));
+    let (mut seen, mut names) = (false, Vec::new());
+    for l in text.lines() {
+        // only lines that plausibly write an output: the helpers, or a name=value string near the output file
+        if !(l.contains("utput") || l.contains("GITHUB_OUTPUT") || l.contains(".write(") || l.contains("appendFile") || l.contains("echo ")) {
+            continue;
+        }
+        for m in writes.find_all(l) {
+            let (name, value) = match (m.get(1), m.get(3)) {
+                (Some(n), _) => (n, m.get(2).unwrap_or("")),
+                (None, Some(n)) => (n, m.get(4).unwrap_or("")),
+                _ => continue,
+            };
+            seen = true;
+            if !fixed.is_match(value) && !names.iter().any(|x| x == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    seen.then_some(names)
+}
+
+fn answer_executed(text: &str) -> Option<(usize, String)> {
+    let reply = reply_marks();
+    let runs = rx!(concat!(
+        r"\b(?:execSync|spawnSync|execFileSync)\(|(?<![.\w])exec\(|\bos\.system\(|\bos\.popen\(|(?<![.\w])eval\(|\bnew Function\(",
+        r"|\bsubprocess\.(?:run|call|Popen|check_output|check_call|getoutput)\(|\bcommands\.getoutput\("
+    ));
+    let lines: Vec<&str> = text.lines().collect();
+    let held = held_vars(text);
     for (i, l) in lines.iter().enumerate() {
         let Some(m) = runs.find(l) else { continue };
         let call = m.as_str().trim_end_matches('(').to_string();
@@ -832,7 +895,10 @@ fn program(
         what: Some(what),
     });
     if s.writes_output {
-        add(&mut out.outputs, "*", &produced);
+        match &s.output_names {
+            Some(names) => names.iter().for_each(|n| add(&mut out.outputs, &n.to_lowercase(), &produced)),
+            None => add(&mut out.outputs, "*", &produced),
+        }
     }
     if let Some((file, at_line, call)) = &s.exec_sink {
         out.sinks.push(Sink {

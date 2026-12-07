@@ -154,6 +154,10 @@ fn passes_text(rhs: &str) -> bool {
         "echo", "printf", "cat", "sed", "tr", "awk", "head", "tail", "cut", "jq", "base64", "tee", "sort", "uniq",
         "paste", "fold", "fmt", "envsubst", "python", "python3",
     ];
+    // a count, a length or a fixed either-or answer is not the text it was computed from
+    if rx!(r#"\bjq\s+(?:-\w+\s+)*['"][^'"]*\blength\s*['"]|\|\s*wc\b|\blen\(|print\(\s*['"]\w*['"]\s+if\b|\bgrep\s+-\w*c"#).is_match(rhs) {
+        return false;
+    }
     let cmds: Vec<String> = rx!(r"\$\(\s*([\w./-]+)|`\s*([\w./-]+)")
         .find_all(rhs)
         .iter()
