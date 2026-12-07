@@ -96,6 +96,8 @@ pub struct Ctx {
     pub gated: BTreeSet<String>,
     /// Folder of the composite action being read, for `$GITHUB_ACTION_PATH`.
     pub action_dir: Option<PathBuf>,
+    /// A label the job's `if:` requires and that no issue template applies by itself.
+    pub needs_label: Option<String>,
 }
 
 /// What changes as steps run.
@@ -337,6 +339,32 @@ impl Analyzer {
         self.mark_scanned(file);
     }
 
+    /// Does an issue template put this label on new issues by itself? Then anyone gets it.
+    fn template_applies(&self, label: &str) -> bool {
+        let dir = self.root.join(".github").join("ISSUE_TEMPLATE");
+        let Ok(rd) = std::fs::read_dir(dir) else { return false };
+        rd.filter_map(|e| e.ok()).any(|e| {
+            std::fs::read_to_string(e.path())
+                .map(|t| t.lines().any(|l| l.trim_start().starts_with("labels") && l.contains(label)) || {
+                    // a YAML list under `labels:`
+                    let mut on = false;
+                    t.lines().any(|l| {
+                        let tl = l.trim_start();
+                        if tl.starts_with("labels") {
+                            on = true;
+                            return false;
+                        }
+                        if on && tl.starts_with('-') {
+                            return tl.contains(label);
+                        }
+                        on = false;
+                        false
+                    })
+                })
+                .unwrap_or(false)
+        })
+    }
+
     fn mark_scanned(&self, file: &str) {
         let mut fs = self.files_scanned.borrow_mut();
         if !fs.iter().any(|f| f == file) {
@@ -526,7 +554,7 @@ impl Analyzer {
                 Some(Some(types)) => types.iter().all(|x| x == "labeled" || x == "unlabeled"),
                 _ => false,
             });
-        if label_only {
+        if label_only || cx.needs_label.is_some() {
             sev = sev_shift(sev, -1);
             notes.push("Runs only after someone with triage rights adds a label; the text it then reads is still the outsider's.".to_string());
         }
@@ -656,6 +684,7 @@ impl Analyzer {
             soft: None,
             gated,
             action_dir: None,
+            needs_label: None,
         };
         let mut wf_level = Level::default();
         self.env_into(wf.get("env"), &base, &Level::default(), &mut wf_level.env, &None);
@@ -747,7 +776,20 @@ impl Analyzer {
         cx.guard = guard.clone();
         cx.needs = st.needs.clone();
         cx.gated = gated;
-        cx.soft = base.soft.clone().or_else(|| expr::soft_gate(cond));
+        cx.soft = base.soft.clone().or_else(|| expr::soft_gate(cond)).or_else(|| {
+            // the job asks GitHub what the person may do before going on
+            let mut text = Vec::new();
+            job.strings(&mut text);
+            text.iter()
+                .any(|s| rx!(r"getCollaboratorPermissionLevel|collaborators/[^\s\x22']+/permission|checkCollaborator\b").is_match(s))
+                .then(|| "a collaborator-permission check inside the job".to_string())
+        });
+        cx.needs_label = base.needs_label.clone().or_else(|| {
+            let m = rx!(r"contains\(\s*(?:toJSON\()?github\.event\.(?:issue|pull_request)\.labels\.\*\.name\)?\s*,\s*'([^']+)'\s*\)|github\.event\.label\.name\s*==\s*'([^']+)'")
+                .find(cond)?;
+            let label = m.first_group()?.to_string();
+            (!self.template_applies(&label)).then_some(label)
+        });
         let mut lv = Level { env: wf_env.clone(), steps: OMap::new() };
         let before = Level { env: wf_env.clone(), steps: OMap::new() };
         self.env_into(job.get("env"), &cx, &before, &mut lv.env, &guard);

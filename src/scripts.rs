@@ -235,7 +235,18 @@ struct Picked {
 impl Picked {
     fn of(text: &str, words: &[&str]) -> Picked {
         let mut p = Picked { text: String::new(), lines: Vec::new() };
+        let mut doc = false;
         for (i, l) in text.lines().enumerate() {
+            let t = l.trim_start();
+            // comments and docstrings describe commands; they do not run them
+            let fence = t.matches("\"\"\"").count() + t.matches("'''").count();
+            let was_doc = doc;
+            if fence % 2 == 1 {
+                doc = !doc;
+            }
+            if was_doc || fence > 0 || t.starts_with('#') || t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
+                continue;
+            }
             if words.iter().any(|w| l.contains(w)) {
                 p.text.push_str(l);
                 p.text.push('\n');
