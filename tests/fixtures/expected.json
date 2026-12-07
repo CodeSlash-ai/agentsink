@@ -440,5 +440,59 @@
   "safe_ghaw_role_checked": {
     "vulnerable": false,
     "rules": []
+  },
+  "p2a_allowlist_names_author": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_allowlist_fixed_names": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_label_sticky": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_label_on_labelling": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "cfg_remote_agent_workflow": {
+    "vulnerable": false,
+    "rules": [],
+    "config": [
+      "AWI111"
+    ]
+  },
+  "safe_remote_agent_workflow_gated": {
+    "vulnerable": false,
+    "rules": [],
+    "config": []
+  },
+  "p2a_api_read_to_agent": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_api_read_to_agent_gated": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_scheduled_told_to_list": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_scheduled_told_bot_only": {
+    "vulnerable": false,
+    "rules": []
   }
 }

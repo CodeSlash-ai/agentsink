@@ -96,7 +96,8 @@ fn per_event_gate_reports_only_the_open_event() {
 fn cross_repo_reference_is_followed_with_repo_map() {
     let (case, shared) = (fix("p2s_cross_repo"), fix("_shared_org_repo"));
     let (an, findings) = scan(&case, &Options::default());
-    assert!(findings.is_empty());
+    // nothing can be traced into a workflow that is not there; the scan only notes that it looks like an agent
+    assert_eq!(findings.iter().map(|f| f.rule).collect::<Vec<_>>(), ["AWI111"]);
     assert_eq!(
         an.unresolved.borrow().iter().cloned().collect::<Vec<_>>(),
         ["acme/shared/.github/workflows/ai-label.yml@main"]

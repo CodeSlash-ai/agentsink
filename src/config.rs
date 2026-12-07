@@ -120,6 +120,17 @@ pub fn check(an: &Analyzer, job: &Y, wf: &Y, cx: &Ctx, jc: &JobCtx) {
             .iter()
             .find(|k| with.get(k).text().contains('*'))
             .map(|k| format!("`{k}: \"*\"`"));
+        let named = ["allowed_non_write_users", "allow-users"].iter().find(|k| specs::self_named(with.get(k).text())).copied();
+        if let (None, Some(k)) = (&open, named) {
+            out.add(
+                "AWI102",
+                "medium",
+                "AI agent is open to every user",
+                s.line,
+                format!("{} has `{k}` filled in from the event with whoever started the run, so its own check on that person always passes.", s.name),
+                "List the users that may start the agent by name, or leave the setting out.",
+            );
+        }
         if let Some(what) = open {
             out.add(
                 "AWI102",

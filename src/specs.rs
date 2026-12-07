@@ -35,6 +35,17 @@ fn w<'a>(with: Option<&'a YMap>, key: &str) -> &'a str {
     with.and_then(|m| m.get(key)).map(|v| v.text()).unwrap_or("")
 }
 
+/// An allow-list that lets everyone through: `*`, or an expression that fills in whoever started
+/// the run (the issue's author, the actor, the sender), which approves each person by naming them.
+pub fn open_list(value: &str) -> bool {
+    value.contains('*') || self_named(value)
+}
+
+pub fn self_named(value: &str) -> bool {
+    value.contains("${{")
+        && rx!(r"github\.(?:triggering_)?actor\b|github\.event\.(?:issue|pull_request|comment|review|discussion|sender)(?:\.user)?\.login|workflow_run\.(?:triggering_)?actor\.login").is_match(value)
+}
+
 impl AgentSpec {
     /// Can the agent run commands or call write APIs?
     pub fn tools(&self, with: Option<&YMap>) -> bool {
@@ -49,13 +60,13 @@ impl AgentSpec {
     /// Reason if the action itself refuses outsiders.
     pub fn gate(&self, with: Option<&YMap>) -> Option<String> {
         match self.kind {
-            Kind::Claude if !w(with, "allowed_non_write_users").contains('*') => Some(
+            Kind::Claude if !open_list(w(with, "allowed_non_write_users")) => Some(
                 "claude-code-action only runs for users with write access (allowed_non_write_users is not '*')".into(),
             ),
             // `opencode github run` asks GitHub for the actor's permission on every issue, comment
             // and review event and stops unless it is admin or write (read from its source, Dec 2026)
             Kind::OpenCode => Some("the opencode action only runs for users with write access".into()),
-            Kind::Codex if !w(with, "allow-users").contains('*') => {
+            Kind::Codex if !open_list(w(with, "allow-users")) => {
                 Some("codex-action only runs for users with write access (allow-users is not '*')".into())
             }
             _ => None,

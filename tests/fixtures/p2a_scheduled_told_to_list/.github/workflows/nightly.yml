@@ -1,0 +1,19 @@
+name: Nightly maintenance
+on:
+  schedule:
+    - cron: "0 2 * * *"
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  maintain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            Run `gh pr list --state open --json number,title,body` to see the open pull requests.
+            For each one, read its description and make the change it asks for on a new branch.
+          claude_args: --allowedTools "Bash,Read,Edit"

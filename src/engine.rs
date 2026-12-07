@@ -105,6 +105,9 @@ pub struct Ctx {
     pub action_dir: Option<PathBuf>,
     /// A label the job's `if:` requires and that no issue template applies by itself.
     pub needs_label: Option<String>,
+    /// A label whose presence the job tests while its author can still change what is read
+    /// (new commits, an edited body): the approval outlives what was approved.
+    pub sticky_label: Option<String>,
 }
 
 /// What changes as steps run.
@@ -402,6 +405,48 @@ impl Analyzer {
                 );
             }
         }
+    }
+
+    /// A job that hands an outsider-reachable event to a reusable workflow in another repository
+    /// which, by its name or the secrets it is given, runs an agent. The scan cannot read it, so
+    /// it says so instead of saying nothing.
+    fn unread_agent_workflow(&self, uses: &str, job: &Y, cx: &Ctx) {
+        if uses.starts_with("./") || !uses.contains(".github/workflows/") {
+            return;
+        }
+        let path = uses.split('@').next().unwrap_or("").to_lowercase();
+        let file = path.rsplit('/').next().unwrap_or("");
+        let named = rx!(r"claude|codex|gemini|opencode|copilot|\bai[-_]|[-_]ai\b|llm|gpt").is_match(file);
+        let mut text = Vec::new();
+        job.get("secrets").strings(&mut text);
+        let keyed = text.iter().any(|t| rx!(r"(?i)ANTHROPIC|OPENAI|CLAUDE|GEMINI|OPENCODE|CODEX|OPENROUTER").is_match(t));
+        if !named && !keyed {
+            return;
+        }
+        let line = job.get("uses").line();
+        let Some(t) = self.event_taint("an event outsiders can fire", String::new(), cx, &None, &cx.file, line) else { return };
+        if t.guard.is_some() || cx.soft.is_some() || line == 0 {
+            return;
+        }
+        let events = t.events.iter().cloned().collect::<Vec<_>>().join(", ");
+        let message = format!(
+            "`{uses}` looks like it runs an AI agent and is called on {events} with no check on who fired it; the called workflow is in another repository, so this scan cannot tell whether it checks."
+        );
+        self.keep(Finding {
+            rule: "AWI111",
+            severity: "low",
+            title: "AI agent runs in a workflow this scan cannot read".to_string(),
+            file: cx.file.clone(),
+            line,
+            message: message.clone(),
+            path: vec![Hop { text: message, file: cx.file.clone(), line }],
+            fix: "Check who started the run in the calling job, or scan the called repository too (--repo-map owner/repo=path).".to_string(),
+            source: "configuration".to_string(),
+            notes: Vec::new(),
+            suppressed: None,
+            confidence: "medium",
+            order: self.origin.get(),
+        });
     }
 
     /// What the repository's own agent settings files say (Claude Code's `.claude/settings*.json`).
@@ -705,10 +750,31 @@ impl Analyzer {
             .is_match(text);
         if told {
             let how = format!("{name} is told, or given the tools, to read the issue or pull request itself");
-            return self.event_taint(TOLD, how, cx, gate, &cx.file, ln);
+            let t = self.event_taint(TOLD, how, cx, gate, &cx.file, ln);
+            if t.is_some() || !cx.triggers.contains("schedule") {
+                return t;
+            }
+            // On a timer nobody starts the job, but a prompt that sends the agent through the open
+            // issues or pull requests has it read what anyone wrote. A list narrowed to one author
+            // or to merged pull requests is not that.
+            let lists = text.lines().any(|l| {
+                rx!(r"\bgh\s+(?:issue|pr)\s+list\b|\bgh\s+search\s+(?:issues|prs)\b|\bgh\s+api\b[^\n]*/(?:issues|pulls)\b").is_match(l)
+                    && !rx!(r"--author\b|\bauthor:|--app\b|--state[= ]+merged|is:merged").is_match(l)
+            });
+            return lists.then(|| Taint {
+                source: "issues and pull requests anyone can open, read later by this job".to_string(),
+                events: ["stored".to_string()].into_iter().collect(),
+                hops: vec![Hop {
+                    text: format!("{name} is told to go through the open issues or pull requests, which anyone may have written"),
+                    file: cx.file.clone(),
+                    line: ln,
+                }],
+                via_agent: false,
+                guard: gate.clone(),
+            });
         }
         let pointed = text.contains("github.event")
-            && rx!(r"github\.event\.(?:issue|pull_request)\.(?:number|html_url)|github\.event\.issue\.pull_request\.url").is_match(text);
+            && rx!(r"github\.event\.(?:issue|pull_request)\.(?:number|html_url)|github\.event\.issue\.pull_request\.url|github\.event\.(?:comment|review)\.html_url").is_match(text);
         if pointed {
             let how = format!("{name} is given the number of the issue or pull request and can look it up");
             // too weak a sign to hold against runs from forks, which get no secrets and a read-only token
@@ -776,6 +842,9 @@ impl Analyzer {
         if label_only || cx.needs_label.is_some() {
             sev = sev_shift(sev, -1);
             notes.push("Runs only after someone with triage rights adds a label; the text it then reads is still the outsider's.".to_string());
+        }
+        if let Some(label) = &cx.sticky_label {
+            notes.push(format!("The job tests that the label `{label}` is on the item, and it also runs when the author pushes new commits or edits the text: the label was given to an earlier version, and nothing takes it off."));
         }
         sev
     }
@@ -907,6 +976,7 @@ impl Analyzer {
             gated_author,
             action_dir: None,
             needs_label: None,
+            sticky_label: None,
         };
         let mut wf_level = Level::default();
         self.env_into(wf.get("env"), &base, &Level::default(), &mut wf_level.env, &None);
@@ -1022,12 +1092,34 @@ impl Analyzer {
                 .find(|j| st.checkers.contains(j))
                 .map(|j| format!("needs.{j}.outputs"));
         }
-        cx.needs_label = base.needs_label.clone().or_else(|| {
-            let m = rx!(r"contains\(\s*(?:toJSON\()?github\.event\.(?:issue|pull_request)\.labels\.\*\.name\)?\s*,\s*'([^']+)'\s*\)|github\.event\.label\.name\s*==\s*'([^']+)'")
-                .find(cond)?;
-            let label = m.first_group()?.to_string();
-            (!self.template_applies(&label)).then_some(label)
-        });
+        cx.needs_label = base.needs_label.clone();
+        cx.sticky_label = base.sticky_label.clone();
+        if cx.needs_label.is_none() && cx.sticky_label.is_none() {
+            let found = rx!(r"contains\(\s*(?:toJSON\()?github\.event\.(?:issue|pull_request)\.labels\.\*\.name\)?\s*,\s*'([^']+)'\s*\)|github\.event\.label\.name\s*==\s*'([^']+)'")
+                .find(cond);
+            if let Some(m) = found {
+                let label = m.first_group().unwrap_or("").to_string();
+                // The label being present is not the label being added: where the job also runs
+                // when the author pushes commits or edits the text, the approval given with the
+                // label covers whatever comes after it.
+                let presence = m.get(1).map(|g| !g.is_empty()).unwrap_or(false);
+                let on_labelling = rx!(r"github\.event\.action\s*==\s*'labeled'|github\.event\.label\.name").is_match(cond);
+                let moving = cx.triggers.iter().any(|(k, types)| {
+                    (k == "pull_request_target" || k == "issues")
+                        && match types {
+                            None => k == "pull_request_target",
+                            Some(ts) => ts.iter().any(|t| t == "synchronize" || t == "edited"),
+                        }
+                });
+                if !label.is_empty() && !self.template_applies(&label) {
+                    if presence && !on_labelling && moving {
+                        cx.sticky_label = Some(label);
+                    } else {
+                        cx.needs_label = Some(label);
+                    }
+                }
+            }
+        }
         let mut lv = Level { env: wf_env.clone(), steps: OMap::new(), checked: BTreeSet::new() };
         let before = Level { env: wf_env.clone(), steps: OMap::new(), checked: BTreeSet::new() };
         self.env_into(job.get("env"), &cx, &before, &mut lv.env, &guard);
@@ -1039,6 +1131,7 @@ impl Analyzer {
             let ok = callee.as_ref().map(|c| c.get("jobs").as_map().is_some()).unwrap_or(false);
             if !ok || depth >= MAX_DEPTH {
                 self.unresolved.borrow_mut().insert(uses.to_string());
+                self.unread_agent_workflow(uses, job, &cx);
                 return;
             }
             let (target, callee) = (target.unwrap(), callee.unwrap());
@@ -1334,7 +1427,7 @@ impl Analyzer {
                 );
             }
         }
-        if !spec.implicit_context && tools {
+        if tools && (!spec.implicit_context || cx.triggers.contains("schedule")) {
             let mut said = String::new();
             if let Some(m) = with {
                 for (_, v) in m.iter() {
@@ -1345,7 +1438,11 @@ impl Analyzer {
             let pointed_at = self.prompt_files(&said);
             said.push_str(&pointed_at);
             if let Some(t) = self.fetched_by_agent(&said, spec.name, cx, &gate, ln) {
-                fed.push(vec![t]);
+                // an action that reads the triggering item itself is covered below; on a timer
+                // only what its prompt sends it to read counts
+                if !spec.implicit_context || t.events.contains("stored") {
+                    fed.push(vec![t]);
+                }
             }
         }
         if spec.implicit_context {
@@ -1588,6 +1685,32 @@ impl Analyzer {
             for (name, ts) in self.js_payload_outputs(script, cx, lv, guard).iter() {
                 let cur = outs.get(name).cloned().unwrap_or_default();
                 outs.insert(name.clone(), merge2(&cur, ts));
+            }
+            // the issue or pull request read back through the API is its author's text all the
+            // same, though no `github.event` field is named
+            if (s.contains("issues.") || s.contains("pulls.")) && rx!(r"\b(?:body|title)\b").is_match(s) {
+                if let Some(m) = rx!(r"\b(?:issues|pulls)\.(?:get|listComments|listReviews|listReviewComments|listForRepo|list|listCommits)\s*\(").find(s) {
+                    let ln = script.as_ystr().map(|y| y.line_of(s[..m.start].matches('\n').count())).unwrap_or(script.line());
+                    let mut api = self.fetched_taints("gh issue view 0 --json body", ln, cx, lv, guard, &cx.file);
+                    for t in api.iter_mut() {
+                        if let Some(h) = t.hops.first_mut() {
+                            h.text = "actions/github-script reads the issue or pull request back through the API: text its author wrote".to_string();
+                        }
+                    }
+                    if !api.is_empty() {
+                        let texty = rx!(r"(?i)body|title|text|content|comment|context|description|prompt|details|issue|diff|message|data");
+                        let names: Vec<String> =
+                            rx!(r#"core\.setOutput\(\s*['"]([\w-]+)['"]"#).find_all(s).iter().map(|m| m.get(1).unwrap_or("").to_string()).collect();
+                        for n in names.into_iter().filter(|n| texty.is_match(n)) {
+                            let cur = outs.get(&n.to_lowercase()).cloned().unwrap_or_default();
+                            outs.insert(n.to_lowercase(), merge2(&cur, &api));
+                        }
+                        if rx!(r"\breturn\b[^;\n]*(?:\{|\.data|body|title)").is_match(s) {
+                            let cur = outs.get("result").cloned().unwrap_or_default();
+                            outs.insert("result", merge2(&cur, &api));
+                        }
+                    }
+                }
             }
             if !outs.is_empty() {
                 lv.steps.insert(sid, outs);
