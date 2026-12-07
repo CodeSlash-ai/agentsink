@@ -9,7 +9,7 @@
 use crate::model::{merge, merge2, sev_rank, sev_shift, Finding, Hop, Taint};
 use crate::omap::OMap;
 use crate::shell::{self, TMap};
-use crate::yaml::{load, YMap, Y};
+use crate::yaml::{load, load_shared, YMap, Y};
 use crate::rx::Rx;
 use crate::{expr, rx, scripts, specs};
 use std::cell::{Cell, RefCell};
@@ -317,8 +317,16 @@ impl Analyzer {
             if !text.contains("uses:") {
                 continue;
             }
-            for m in rx!(r#"(?m)^\s*(?:-\s*)?uses:\s*["']?([^\s"'#]+)"#).find_all(&text) {
-                if let Some(target) = self.local(m.get(1).unwrap_or("")) {
+            for line in text.lines() {
+                // `uses: ./.github/workflows/x.yml` or `- uses: owner/repo/.github/workflows/x.yml@ref`
+                let t = line.trim_start().trim_start_matches("- ").trim_start();
+                let Some(rest) = t.strip_prefix("uses:") else { continue };
+                let name = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+                let name = name.split(|c: char| c.is_whitespace() || c == '#' || c == '"' || c == '\'').next().unwrap_or("");
+                if !name.contains("workflows/") {
+                    continue;
+                }
+                if let Some(target) = self.local(name) {
                     if !called.contains(&target) {
                         called.push(target);
                     }
@@ -883,7 +891,7 @@ impl Analyzer {
         let uses = job.get("uses").text();
         if !uses.is_empty() {
             let target = self.local(uses);
-            let callee = target.as_ref().filter(|t| t.is_file()).and_then(|t| load(t));
+            let callee = target.as_ref().filter(|t| t.is_file()).and_then(|t| load_shared(t));
             let ok = callee.as_ref().map(|c| c.get("jobs").as_map().is_some()).unwrap_or(false);
             if !ok || depth >= MAX_DEPTH {
                 self.unresolved.borrow_mut().insert(uses.to_string());
@@ -1414,7 +1422,7 @@ impl Analyzer {
     fn composite(&self, uses: &str, with: Option<&YMap>, sid: &str, env: &TMap, cx: &Ctx, lv: &mut Level, files: &mut TMap, jc: &JobCtx, guard: &Option<String>, depth: usize) {
         let base = self.local(uses);
         let action_file = base.as_ref().and_then(|b| ["action.yml", "action.yaml"].iter().map(|n| b.join(n)).find(|p| p.is_file()));
-        let action = action_file.as_ref().and_then(|f| load(f));
+        let action = action_file.as_ref().and_then(|f| load_shared(f));
         let runs = action.as_ref().map(|a| a.get("runs"));
         let is_composite = runs.map(|r| r.as_map().is_some() && r.get("using").text() == "composite").unwrap_or(false);
         if !is_composite || depth >= MAX_DEPTH {

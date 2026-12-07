@@ -1,14 +1,13 @@
 //! Caches shared by the threads of one scan. A thread that finds another thread already working
-//! out the value it needs waits for it, unless it is in the middle of working something out
-//! itself: then it computes its own copy, so two threads can never wait on each other.
+//! out the value it needs waits for it. Two threads cannot end up waiting on each other because
+//! the caches form a ladder: a shell script's result only asks for results of scripts one call
+//! deeper (the depth is part of the key), then for program summaries, then for single-file facts,
+//! and nothing asks back up. A wait still gives up after a few seconds and computes its own copy.
 
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
-
-thread_local! { static HOLDING: Cell<usize> = Cell::new(0); }
 
 struct State<K, V> {
     done: HashMap<K, V>,
@@ -36,7 +35,7 @@ impl<K: Eq + Hash + Clone, V: Clone> Shared<K, V> {
             if let Some(v) = st.done.get(key) {
                 return Some(v.clone());
             }
-            if st.busy.contains(key) && HOLDING.with(|h| h.get()) == 0 {
+            if st.busy.contains(key) {
                 let (next, timed_out) = match self.ready.wait_timeout(st, Duration::from_secs(5)) {
                     Ok((g, t)) => (g, t.timed_out()),
                     Err(e) => {
@@ -50,7 +49,6 @@ impl<K: Eq + Hash + Clone, V: Clone> Shared<K, V> {
                 }
             }
             st.busy.insert(key.clone());
-            HOLDING.with(|h| h.set(h.get() + 1));
             return None;
         }
     }
@@ -59,7 +57,6 @@ impl<K: Eq + Hash + Clone, V: Clone> Shared<K, V> {
         let mut st = self.state().lock().unwrap_or_else(|e| e.into_inner());
         st.busy.remove(&key);
         st.done.insert(key, value);
-        HOLDING.with(|h| h.set(h.get().saturating_sub(1)));
         self.ready.notify_all();
     }
 
@@ -75,7 +72,6 @@ impl<K: Eq + Hash + Clone, V: Clone> Shared<K, V> {
                 if !self.2 {
                     let mut st = self.0.state().lock().unwrap_or_else(|e| e.into_inner());
                     st.busy.remove(self.1);
-                    HOLDING.with(|h| h.set(h.get().saturating_sub(1)));
                     self.0.ready.notify_all();
                 }
             }

@@ -454,10 +454,10 @@ struct FileWords {
 }
 
 fn file_words(path: &Path) -> Arc<FileWords> {
-    let key = path.to_path_buf();
-    if let Some(hit) = FILE_WORDS.get(&key) {
-        return hit;
-    }
+    FILE_WORDS.get_or(&path.to_path_buf(), || file_words_uncached(path))
+}
+
+fn file_words_uncached(path: &Path) -> Arc<FileWords> {
     let text = read(path).unwrap_or_default();
     let words = text
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -467,9 +467,7 @@ fn file_words(path: &Path) -> Arc<FileWords> {
     let mut names: Vec<String> = script_tokens(&text).iter().map(|(_, _, t)| t.rsplit('/').next().unwrap_or(t).to_string()).collect();
     names.sort();
     names.dedup();
-    let fw = Arc::new(FileWords { words, names });
-    FILE_WORDS.note(key, fw.clone());
-    fw
+    Arc::new(FileWords { words, names })
 }
 
 /// What a script can read: the words in its own text and in the text of every script it names.
@@ -500,10 +498,10 @@ impl Reach {
 }
 
 fn reach_of(path: &Path, index: &Index) -> Arc<Reach> {
-    let key = path.to_path_buf();
-    if let Some(hit) = REACH.get(&key) {
-        return hit;
-    }
+    REACH.get_or(&path.to_path_buf(), || reach_uncached(path, index))
+}
+
+fn reach_uncached(path: &Path, index: &Index) -> Arc<Reach> {
     let mut files = Vec::new();
     let mut done: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     done.insert(path.to_path_buf());
@@ -519,9 +517,7 @@ fn reach_of(path: &Path, index: &Index) -> Arc<Reach> {
         }
         files.push(fw);
     }
-    let reach = Arc::new(Reach { files });
-    REACH.note(key, reach.clone());
-    reach
+    Arc::new(Reach { files })
 }
 
 fn one_signature(ts: &[Taint]) -> String {
