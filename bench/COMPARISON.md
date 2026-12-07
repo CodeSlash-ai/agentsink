@@ -3,6 +3,9 @@
 Run on 7 December 2026 with agentsink 0.2.0 (the Rust version), ci-agent-audit 0.1.4 and agentic-actions-guard 1.10.39.
 Aikido's Opengrep rules were not run.
 
+> Sections 1 to 4 were run on 7 December 2026 against two other scanners with an earlier build. Sections 5 and 6
+> were run on 8 December 2026 against thirteen, with the current build.
+
 **Read this first.** The 45 labelled cases were written or chosen by the authors of agentsink while building
 it (five are minimised from real public workflows, see section 4), and the "safe" labels are our judgement. The table shows how the three tools behave on these
 patterns. It is not an independent benchmark, and it says nothing about patterns we did not think of.
@@ -172,6 +175,149 @@ What this shows, and its limits:
   and agents behind a reusable workflow in another repository that the other scanners do flag when
   given that repository.
 
+## 5. Thirteen tools, pair by pair: can a tool tell the vulnerable workflow from the fixed one?
+
+Run on 8 December 2026. 25 kinds of path, each as a small vulnerable workflow and a fixed twin from
+`tests/fixtures` (the twin differs by the one thing that makes it safe: a trust check, a quoted value, a narrower
+list). Every tool was run on both. "tells apart" means it reports something at high or critical on the vulnerable
+workflow and nothing that high on the twin; "flags both" means it cannot tell them apart; "misses" means it is
+silent on the vulnerable one. Tools that never report high on any of these workflows are left out of the table.
+
+The same caveat as section 1 applies, more strongly: we wrote these pairs, some minimised from real workflows,
+while building the detection for them. The table shows what the tools do on these patterns. It is not an
+independent benchmark.
+
+| Kind of path | agentsink | agent-ci-trigger-audit | agentic-actions-guard | agentic-workflow-guard | ci-agent-audit | gh-prompt-scan | grackle |
+|---|---|---|---|---|---|---|---|
+| Issue or comment text in an agent prompt (`p2a_claude_open` / `safe_guarded_assoc`) | **tells apart** | **tells apart** | flags both | flags both | **tells apart** | misses | misses |
+| Event text passed to an agent command line (`p2a_cli_env` / `safe_static_prompt`) | **tells apart** | **tells apart** | flags both | flags both | flags both | misses | **tells apart** |
+| Model answer pasted into a shell step (`p2s_inference_shell` / `safe_inference_comment`) | **tells apart** | misses | flags both | flags both | flags both | **tells apart** | misses |
+| Agent in a script the step calls (shell, Python) (`p2a_called_shell` / `safe_called_gated`) | **tells apart** | misses | flags both | flags both | misses | misses | misses |
+| Script reads the event file itself (`p2a_script_payload` / `safe_script_payload_gated`) | **tells apart** | flags both | misses | misses | **tells apart** | misses | misses |
+| Event file handed to the agent (`p2a_event_file` / `safe_event_file_gated`) | **tells apart** | flags both | flags both | misses | flags both | misses | **tells apart** |
+| Issue text fetched with gh inside the job (`p2a_gh_fetch` / `safe_gh_fetch_gated`) | **tells apart** | flags both | misses | misses | **tells apart** | misses | misses |
+| Pull request files checked out, then read by an agent (`real_pr_checkout_agent` / `safe_pr_checkout_agent_gated`) | **tells apart** | misses | flags both | flags both | flags both | misses | misses |
+| Files from a fork run, picked up by a privileged run (`p2a_artifact_from_fork_run` / `safe_artifact_same_repo`) | **tells apart** | flags both | flags both | flags both | flags both | misses | misses |
+| Stored issues read on a schedule (`p2a_scheduled_sweep` / `safe_scheduled_numbers_only`) | **tells apart** | flags both | flags both | flags both | flags both | misses | misses |
+| Stored pull requests, everyone except a bot (`p2a_scheduled_not_bot` / `safe_scheduled_bot_prs`) | **tells apart** | flags both | flags both | flags both | flags both | misses | misses |
+| Agent told to fetch the issue itself (`p2a_told_to_fetch` / `safe_told_to_fetch_gated`) | **tells apart** | flags both | flags both | flags both | flags both | misses | misses |
+| Model answer run by a program the step calls (`real_script_answer_to_exec` / `safe_script_answer_args`) | **tells apart** | misses | misses | misses | misses | misses | misses |
+| Model answer through a rendering helper into a command (`p2s_answer_rendered_to_exec` / `safe_answer_to_temp_file`) | **tells apart** | misses | misses | misses | misses | misses | misses |
+| Model answer (HTTP call) into inline JavaScript (`real_http_model_answer_to_js` / `safe_http_model_answer_env`) | **tells apart** | misses | flags both | flags both | misses | misses | misses |
+| Model answer into a program written inline in the step (`p2s_inline_program` / `safe_inline_program_args`) | **tells apart** | misses | flags both | flags both | misses | misses | flags both |
+| Model answer loosely filtered, then pasted (`p2s_loose_word_filter` / `safe_fixed_word_filter`) | **tells apart** | misses | flags both | flags both | misses | flags both | misses |
+| Model verdict approves or merges (`p2w_verdict_approves` / `safe_verdict_approves_gated`) | **tells apart** | misses | flags both | flags both | **tells apart** | misses | misses |
+| Agent framework (crew of agents) in a called script (`real_script_crew_agents` / `safe_script_crew_readonly`) | **tells apart** | misses | misses | misses | misses | misses | misses |
+| Compiled agentic workflow (gh-aw) open to everyone (`p2a_ghaw_open_to_all` / `safe_ghaw_role_checked`) | **tells apart** | misses | misses | flags both | misses | misses | misses |
+| Allow-list filled in with whoever started the run (`p2a_allowlist_names_author` / `safe_allowlist_fixed_names`) | **tells apart** | flags both | flags both | flags both | flags both | misses | misses |
+| Label still on the pull request after new commits (`p2a_label_sticky` / `safe_label_on_labelling`) | **tells apart** | flags both | flags both | flags both | flags both | flags both | misses |
+| Issue read back through the API, then given to an agent (`p2a_api_read_to_agent` / `safe_api_read_to_agent_gated`) | **tells apart** | flags both | flags both | flags both | **tells apart** | misses | misses |
+| Scheduled agent told to go through open pull requests (`p2a_scheduled_told_to_list` / `safe_scheduled_told_bot_only`) | **tells apart** | flags both | flags both | flags both | flags both | misses | misses |
+| Agent mention posted under a privileged token (`p2a_mention_relay` / `safe_mention_relay_same_repo`) | **tells apart** | flags both | flags both | flags both | flags both | misses | misses |
+| **told apart** | **25** | **2** | **0** | **0** | **5** | **1** | **2** |
+| flags both | 0 | 12 | 19 | 19 | 12 | 2 | 1 |
+
+Also run: poutine, semgrep-rules, sisakulint, zizmor. They are general workflow linters: on these pairs they either report nothing at high or report the same
+thing on both workflows, so none of them tells a pair apart.
+
+17 of the 25 kinds are told apart by agentsink and by no other tool:
+
+- Agent in a script the step calls (shell, Python)
+- Pull request files checked out, then read by an agent
+- Files from a fork run, picked up by a privileged run
+- Stored issues read on a schedule
+- Stored pull requests, everyone except a bot
+- Agent told to fetch the issue itself
+- Model answer run by a program the step calls
+- Model answer through a rendering helper into a command
+- Model answer (HTTP call) into inline JavaScript
+- Model answer into a program written inline in the step
+- Model answer loosely filtered, then pasted
+- Agent framework (crew of agents) in a called script
+- Compiled agentic workflow (gh-aw) open to everyone
+- Allow-list filled in with whoever started the run
+- Label still on the pull request after new commits
+- Scheduled agent told to go through open pull requests
+- Agent mention posted under a privileged token
+
+Several of these are the same idea in different places (a model answer run by a called program, by an inline
+program, through a rendering helper). Counted as ideas rather than rows, the ones no other tool separates are:
+agents and model calls inside called or inline programs; a pull request's checked-out files; files from a fork's
+run; stored issues and pull requests read on a timer (by a step, or by the agent because its prompt says so);
+an agent told to fetch the item itself; a filter that looks like a sanitiser and is not; compiled gh-aw
+workflows; an allow-list that names whoever asks; a label that outlives what it approved; an agent mention posted
+under a privileged token.
+
+## 6. A larger public corpus
+
+10,129 public repositories: those with at least 100 stars that have workflow files, plus repositories whose
+workflows mention an AI agent or a model key. Each was downloaded as a partial copy (workflow files and the scripts
+next to them) and scanned by agentsink and the thirteen other tools. Nothing was run, no project is named here, and
+nobody was contacted.
+
+| Tool | Repositories with any finding | Findings |
+|---|---|---|
+| zizmor | 9,937 | 633,184 |
+| sisakulint | 9,676 | 458,529 |
+| octoscan | 7,753 | 368,735 |
+| semgrep-rules | 8,861 | 292,637 |
+| poutine | 8,432 | 131,822 |
+| agentic-actions-guard | 5,225 | 52,326 |
+| actionlint | 4,401 | 50,794 |
+| agentic-workflow-guard | 5,617 | 32,965 |
+| agent-ci-trigger-audit | 1,953 | 25,219 |
+| ci-agent-audit | 1,512 | 4,858 |
+| gh-prompt-scan | 1,820 | 3,597 |
+| aikido-opengrep | 411 | 750 |
+| grackle | 74 | 84 |
+
+agentsink on the same repositories: 86 paths at high or critical, 488 at medium, and 2,181 more that it traced
+and judged blocked by a trust check (kept, shown with `--show-guarded`).
+
+**What the AI-specific tools flag at high where agentsink reports no path.** On a first cut of 7,259 repositories
+there were about 24,700 such rows. We sampled 163 of them, one per repository, across the rules with the most
+rows, from a development split of four fifths of the repositories. One reviewer agent read each workflow; a second
+then tried to refute every claimed miss.
+
+| Outcome | Rows |
+|---|---|
+| Real path that agentsink missed (survived the second reviewer) | 16 |
+| Claimed miss, refuted | 2 |
+| The other tool was wrong (keyword match, trusted trigger, gated job, no agent at all) | 122 |
+| True but generic workflow hygiene, no model involved | 18 |
+| Could not be decided from the download | 5 |
+
+The misses fell into a few shapes, most of which agentsink has since been taught: text read back through the API
+in `actions/github-script`, a scheduled agent sent to read open pull requests by its prompt, an agent wrapper
+action it did not know, and agents started through a project's own binary (still missed).
+
+**How often agentsink was right, before the fixes that review led to.** Every high or critical path on that first
+cut, and 32 medium ones, were read the same way (first reviewer told to refute; second reviewer told to refute
+what the first accepted).
+
+| Set | Read | Real | False alarm | Unsure or disputed |
+|---|---|---|---|---|
+| High and critical | 77 | 36 | 39 | 2 |
+| Medium (sample) | 32 | 23 | 7 | 2 |
+
+Half of the high findings on popular repositories were false alarms. Most of the causes are fixed in the current
+build, checked against these verdicts: every path called real is still reported (three of them one level lower),
+and 30 of the 46 false alarms are gone or rated lower. The fixed causes were agents started with no tools, trust
+checks behind a job or step output or in the calling workflow, and agent names inside strings. Sixteen remain:
+permissions taken from the wrong job for a finding inside a script, checks done inside called scripts, approval
+environments, and values that are provably numbers or hashes. Of the 86 high or critical paths the current build
+reports on the full corpus, 45 were in the reviewed set (34 real, 9 false alarm, 2 unsure) and 41 are new and
+unreviewed.
+
+The directions added after this review (section 5's last rows, plus AWI004, AWI005 and AWI111) were each read by
+a separate validator agent against real hits. All eleven said to keep them with changes, and several said the first
+version rated too high or matched too loosely; the stricter versions are what is in the build, and their hits
+have not been reviewed again.
+
+The reviewers are language-model agents reading static files. Their verdicts are a second opinion, not ground
+truth, and no finding was confirmed by running anything.
+
+
 ## What this does and does not show
 
 - On the cases we wrote, the other two scanners catch most vulnerable workflows. What each misses
@@ -186,9 +332,9 @@ What this shows, and its limits:
 - The other tools check things agentsink does not: unpinned action versions, disabled permission
   prompts as a rule of their own, unrestricted network egress, pushes straight to the default branch.
   They complement it.
-- The low alarm rate on public workflows could also mean agentsink misses real problems there. About
-  15 of its findings on that set were read by hand; none of the workflows the other tools flagged and
-  agentsink did not were reviewed.
+- The low alarm rate on public workflows could also mean agentsink misses real problems there. Section 6
+  measures that on a sample: about one in ten of the sampled rows that other tools flagged and agentsink
+  did not was a real path.
 
 ## Reproduce
 
