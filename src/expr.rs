@@ -153,9 +153,14 @@ fn atom_trusted(atom: &str, commenters: bool) -> bool {
     if rx!(r"github\.event\.(sender|comment\.user|issue\.user|pull_request\.user)\.login\s*==\s*'[^']+'").is_match(&low) {
         return !low.contains("[bot]");
     }
-    if rx!(r"github\.(triggering_)?actor\s*==\s*github\.repository_owner|github\.repository_owner\s*==\s*github\.(triggering_)?actor")
-        .is_match(&low)
-    {
+    // the person compared with the repository owner, or with a name kept in a repository variable
+    let who = r"github\.(?:(?:triggering_)?actor|event\.(?:sender|comment\.user|review\.user|issue\.user|pull_request\.user)\.login)";
+    let fixed = r"(?:github\.repository_owner|vars\.\w+)";
+    if rx!(&format!(r"{who}\s*==\s*{fixed}|{fixed}\s*==\s*{who}")).is_match(&low) {
+        return true;
+    }
+    // a list of allowed names kept in a repository variable: contains(format(',{0},', vars.X), format(',{0},', login))
+    if low.starts_with("contains(") && low.contains("vars.") && rx!(who).is_match(&low) && !low.contains("github.event.comment.body") {
         return true;
     }
     if rx!(r"head\.repo\.full_name\s*==\s*github\.repository|github\.repository\s*==\s*github\.event\.pull_request\.head\.repo\.full_name")
@@ -179,6 +184,52 @@ fn trusted(expr: &str, commenters: bool) -> bool {
     atom_trusted(e, commenters)
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum Verdict {
+    /// Cannot be true on this event.
+    Dead,
+    /// True only for people the repository trusts.
+    Trusted,
+    Open,
+}
+
+/// What a condition means on one event: `github.event_name == 'issues' && ...` cannot hold on a
+/// comment, so that branch says nothing about comments.
+fn verdict(expr: &str, event: &str, commenters: bool) -> Verdict {
+    let e = strip_parens(expr);
+    let ors = split_top(e, "||");
+    if ors.len() > 1 {
+        let live: Vec<Verdict> = ors.iter().map(|o| verdict(o, event, commenters)).filter(|v| *v != Verdict::Dead).collect();
+        return if live.is_empty() {
+            Verdict::Dead
+        } else if live.iter().all(|v| *v == Verdict::Trusted) {
+            Verdict::Trusted
+        } else {
+            Verdict::Open
+        };
+    }
+    let ands = split_top(e, "&&");
+    if ands.len() > 1 {
+        let parts: Vec<Verdict> = ands.iter().map(|a| verdict(a, event, commenters)).collect();
+        return if parts.contains(&Verdict::Dead) {
+            Verdict::Dead
+        } else if parts.contains(&Verdict::Trusted) {
+            Verdict::Trusted
+        } else {
+            Verdict::Open
+        };
+    }
+    if let Some(m) = rx!(r"^github\.event_name\s*(==|!=)\s*'([\w-]+)'$").find(e) {
+        let same = m.get(2) == Some(event);
+        return if (m.get(1) == Some("==")) == same { Verdict::Open } else { Verdict::Dead };
+    }
+    if atom_trusted(e, commenters) {
+        Verdict::Trusted
+    } else {
+        Verdict::Open
+    }
+}
+
 fn body(cond: &str) -> String {
     let b = cond.trim();
     match rx!(r"(?s)^\$\{\{(.*?)\}\}$").find(b) {
@@ -199,20 +250,10 @@ pub fn gated_events(cond: &str, triggers: &BTreeSet<String>) -> BTreeSet<String>
     if b.to_lowercase() == "false" {
         return triggers.clone();
     }
-    let branches = split_top(strip_parens(&b), "||");
     let mut gated = BTreeSet::new();
     for event in triggers {
         let commenters = COMMENTER_EVENTS.contains(&event.as_str());
-        let ok = branches.iter().all(|br| {
-            let named: Vec<String> = rx!(r"github\.event_name\s*==\s*'([\w-]+)'")
-                .find_all(br)
-                .iter()
-                .map(|m| m.get(1).unwrap_or("").to_string())
-                .collect();
-            let relevant = named.is_empty() || named.contains(event);
-            !relevant || trusted(br, commenters)
-        });
-        if ok {
+        if verdict(&b, event, commenters) != Verdict::Open {
             gated.insert(event.clone());
         }
     }
