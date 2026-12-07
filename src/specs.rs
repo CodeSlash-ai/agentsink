@@ -77,6 +77,16 @@ impl AgentSpec {
             Kind::Codex if w(with, "sandbox") == "read-only" || w(with, "permission-profile") == ":read-only" => {
                 Some("it runs in Codex's read-only sandbox".into())
             }
+            Kind::Gemini => {
+                // settings JSON: "tools": {"core": [...]} or the older "coreTools": [...]
+                let settings = w(with, "settings");
+                let list = rx!(r#"(?s)"(?:core|coreTools)"\s*:\s*\[(.*?)\]"#).find(settings)?.get(1)?.to_string();
+                if rx!(r#""run_shell_command"|"write_file"|"replace"|"edit""#).is_match(&list) {
+                    return None;
+                }
+                let shown: String = list.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(90).collect();
+                Some(format!("its tools are limited to an allow-list ({shown})"))
+            }
             _ => None,
         }
     }
@@ -147,8 +157,42 @@ pub fn cli_in(line: &str) -> Option<String> {
 }
 
 /// A `gh` command on this line that prints issue or pull request text, if any.
+/// A `gh` command that lists issues or pull requests with their text: what it returns was written
+/// by whoever opened them, whatever started this job.
+pub fn gh_stored(line: &str) -> Option<&'static str> {
+    if !line.contains("gh ") && !line.contains("gh\t") {
+        return None;
+    }
+    let texty = rx!(r"\b(?:body|title|comments|reviews|commits|message)\b");
+    if let Some(m) = rx!(r"\bgh\s+(issue|pr)\s+list\b([^|;&\n]*)").find(line) {
+        let rest = m.get(2).unwrap_or("");
+        let fields = rx!(r"--json[= ]\s*(\S+)").find(rest).and_then(|j| j.get(1));
+        // a list narrowed to one named author or to the bot's own items is not outsider text
+        let own = rx!(r"--author[= ]|--app[= ]|--assignee[= ]").is_match(rest);
+        if fields.map(|f| texty.is_match(f)).unwrap_or(false) && !own && !rest.contains("--web") {
+            return Some(if m.get(1) == Some("issue") { "gh issue list" } else { "gh pr list" });
+        }
+    }
+    if let Some(m) = rx!(r"\bgh\s+search\s+(?:issues|prs)\b([^|;&\n]*)").find(line) {
+        let fields = rx!(r"--json[= ]\s*(\S+)").find(m.get(1).unwrap_or("")).and_then(|j| j.get(1));
+        if fields.map(|f| texty.is_match(f)).unwrap_or(false) {
+            return Some("gh search");
+        }
+    }
+    if let Some(m) = rx!(r"\bgh\s+api\b([^|;&\n]*)").find(line) {
+        let rest = m.get(1).unwrap_or("");
+        let reads = rx!(r"/(?:issues|pulls)(?:/comments)?(?=[\s\x22'?]|$)").is_match(rest);
+        let writes = rx!(r"(?:-X|--method)[= ]\s*(?i:post|patch|put|delete)|\s(?:-f|-F|--field|--raw-field|--input)\b").is_match(rest);
+        let filter = rx!(r"(?:--jq|-q)[= ]\s*(\x22[^\x22]*\x22|'[^']*'|\S+)").find(rest).and_then(|j| j.get(1));
+        if reads && !writes && filter.map(|f| texty.is_match(f)).unwrap_or(true) {
+            return Some("gh api");
+        }
+    }
+    None
+}
+
 pub fn gh_fetch(line: &str) -> Option<&'static str> {
-    if !line.contains("gh") {
+    if !line.contains("gh ") && !line.contains("gh\t") {
         return None;
     }
     let texty = rx!(r"\b(?:body|title|comments|reviews|commits|message|patch|content)\b");

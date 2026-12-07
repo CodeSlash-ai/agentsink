@@ -242,5 +242,19 @@
   "safe_script_crew_readonly": {
     "vulnerable": false,
     "rules": []
+  },
+  "safe_answer_as_data": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_scheduled_sweep": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_scheduled_numbers_only": {
+    "vulnerable": false,
+    "rules": []
   }
 }

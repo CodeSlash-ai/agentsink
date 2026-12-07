@@ -1,0 +1,30 @@
+name: Reply
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+  issues: write
+jobs:
+  reply:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          jq -n --arg b "$ISSUE_BODY" '{model:"llama-3.3-70b-versatile",messages:[{role:"user",content:$b}]}' > request.json
+          RESPONSE=$(curl -s https://api.groq.com/openai/v1/chat/completions -H "Authorization: Bearer $GROQ_API_KEY" -d @request.json)
+          echo "$RESPONSE" > result.json
+          # the answer is only ever data below: trimmed, parsed, written to a file
+          SLUG=$(echo "$RESPONSE" | jq -r '.choices[0].message.content' | tr -d '\n' | xargs)
+          LENGTH=$(python3 -c "import json; print(len(json.load(open('result.json'))['choices']))")
+          WORDS=$(echo "$RESPONSE" | python3 -c "import sys, json; print(len(json.load(sys.stdin)))")
+          ANSWER=$(echo "$RESPONSE" | jq -r '.choices[0].message.content')
+          cat > response.md << 'EOF'
+          ## Answer
+          $ANSWER
+          EOF
+          echo "$SLUG $LENGTH $WORDS" >> "$GITHUB_STEP_SUMMARY"

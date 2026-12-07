@@ -110,7 +110,13 @@ pub fn mentions_file(text: &str, fname: &str) -> bool {
     while let Some(i) = text[from..].find(fname) {
         let (a, b) = (from + i, from + i + fname.len());
         let before = text[..a].chars().next_back().map(word_char).unwrap_or(false);
-        let after = text[b..].chars().next().map(word_char).unwrap_or(false);
+        // a full stop or dash that ends a sentence is not part of the name ("Read notes.json. Then ...")
+        let mut rest = text[b..].chars();
+        let after = match (rest.next(), rest.next()) {
+            (Some('.' | '-'), next) => next.map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false),
+            (Some(c), _) => word_char(c),
+            (None, _) => false,
+        };
         if !before && !after {
             return true;
         }

@@ -485,9 +485,28 @@ impl Analyzer {
             }
             groups.push(named);
         }
+        let mut stored = specs::gh_stored(text);
         if let Some(what) = specs::gh_fetch(text) {
             let how = format!("`{what}` fetches text an outsider wrote");
-            groups.extend(self.event_taint("issue or pull request text fetched with `gh`", how, cx, &None, file, ln).map(|t| vec![t]));
+            let t = self.event_taint("issue or pull request text fetched with `gh`", how, cx, &None, file, ln);
+            // on a timer nobody triggers the job, but the item it reads was still written by anyone
+            if t.is_none() && cx.triggers.contains("schedule") {
+                stored = Some(what);
+            }
+            groups.extend(t.map(|t| vec![t]));
+        }
+        if let Some(what) = stored {
+            groups.push(vec![Taint {
+                source: "issues and pull requests anyone can open, read later by this job".to_string(),
+                events: ["stored".to_string()].into_iter().collect(),
+                hops: vec![Hop {
+                    text: format!("`{what}` reads issues or pull requests that anyone may have written, whatever started this job"),
+                    file: file.to_string(),
+                    line: ln,
+                }],
+                via_agent: false,
+                guard: None,
+            }]);
         }
         guarded(merge(groups.iter().map(|g| &g[..])), guard)
     }
