@@ -851,9 +851,13 @@ impl Analyzer {
             // read each command whole (continued lines joined); a list narrowed to an author, an
             // app, a label, an assignee, merged items or another repository is not everyone's text
             let joined = text.replace("\\\n", " ");
+            // a list narrowed by a label is the maintainers' own, unless the agent is then sent to
+            // read the comments on those items, which anyone can write
+            let reads_comments = rx!(r"/comments\b|--comments\b|--json[= ]\s*\S*comments").is_match(&joined);
             let line = joined.lines().find(|l| {
-                rx!(r"\bgh\s+(?:issue|pr)\s+list\b|\bgh\s+search\s+(?:issues|prs)\b|\bgh\s+api\b[^\n]*/(?:issues|pulls)(?:[?\s\x22']|$)").is_match(l)
-                    && !rx!(r"--author\b|(?:^|[\s\x22'])author:|--app\b|--state[= ]+merged|is:merged|--label\b|\s-l\s|\blabel:|--assignee\b|(?:--repo|\s-R)\s|(?:-X|--method)[= ]\s*(?i:post|patch|put|delete)").is_match(l)
+                rx!(r"\bgh\s+(?:issue|pr)\s+list\b|\bgh\s+search\s+(?:issues|prs)\b|\bgh\s+api\b[^\n]*/(?:issues|pulls)(?:[?\s\x22']|$|/[^\s/]+/comments)").is_match(l)
+                    && !rx!(r"--author\b|(?:^|[\s\x22'])author:|--app\b|--state[= ]+merged|is:merged|--assignee\b|(?:--repo|\s-R)[= ]\s*(?![^\n]{0,24}[Gg]ithub)\S|(?:-X|--method)[= ]\s*(?i:post|patch|put|delete)").is_match(l)
+                    && (reads_comments || !rx!(r"--label\b|\s-l\s|\blabel:").is_match(l))
             });
             let lists = line.is_some();
             // only titles unless the command asks for the text or the agent is also sent to read single items
@@ -1826,7 +1830,9 @@ impl Analyzer {
                             let cur = outs.get(&n.to_lowercase()).cloned().unwrap_or_default();
                             outs.insert(n.to_lowercase(), merge2(&cur, &api));
                         }
-                        if rx!(r"\breturn\s+[^;\n]*(?:\.data\b|\.body\b|\.title\b|\bbody\b|\btitle\b)").is_match(s) && !rx!(r"\breturn\s+[^;\n]*(?:\.length|\.includes\(|\.number\b|\.id\b)").is_match(s) {
+                        if (rx!(r"\breturn\s+[^;\n]*(?:\.data\b|\.body\b|\.title\b|\bbody\b|\btitle\b)").is_match(s) && !rx!(r"\breturn\s+[^;\n]*(?:\.length|\.includes\(|\.number\b|\.id\b)").is_match(s))
+                            || rx!(r"(?s)\breturn\s*\{[^}]{0,400}\b(?:body|title)\s*:").is_match(s)
+                        {
                             let cur = outs.get("result").cloned().unwrap_or_default();
                             outs.insert("result", merge2(&cur, &api));
                         }

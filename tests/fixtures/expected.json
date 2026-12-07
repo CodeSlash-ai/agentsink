@@ -536,5 +536,11 @@
     "rules": [
       "AWI005"
     ]
+  },
+  "p2a_allowlist_names_commenter": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

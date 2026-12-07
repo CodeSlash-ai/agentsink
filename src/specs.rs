@@ -42,10 +42,13 @@ pub fn open_list(value: &str) -> bool {
 }
 
 pub fn self_named(value: &str) -> bool {
-    // the login has to be the value, not something a condition compares
-    value.contains("${{")
-        && !rx!(r"==|!=|contains\(|startsWith\(").is_match(value)
-        && rx!(r"github\.(?:triggering_)?actor\b|github\.event\.(?:issue|pull_request|comment|review|discussion|sender)(?:\.user)?\.login|workflow_run\.(?:triggering_)?actor\.login").is_match(value)
+    if !value.contains("${{") {
+        return false;
+    }
+    // a login that a condition compares is not an entry of the list: take the comparisons out
+    // and see whether a login is still left as a value
+    let bare = rx!(r"[\w.\[\]]+\s*[!=]=\s*(?:'[^']*'|[\w.\[\]]+)|(?:contains|startsWith|endsWith)\([^)]*\)").replace_all(value, |_| String::new());
+    rx!(r"github\.(?:triggering_)?actor\b|github\.event\.(?:issue|pull_request|comment|review|discussion|sender)(?:\.user)?\.login|workflow_run\.(?:triggering_)?actor\.login").is_match(&bare)
 }
 
 impl AgentSpec {

@@ -69,7 +69,7 @@ impl Out<'_> {
 /// what it says. The bot is trusted, but the body of its pull request quotes release notes,
 /// changelogs and commit lists written by the upstream projects: third-party text with a say in
 /// what gets merged.
-fn upstream_text(an: &Analyzer, job: &Y, cx: &Ctx, found: &[Site]) {
+fn upstream_text(an: &Analyzer, job: &Y, wf: &Y, cx: &Ctx, found: &[Site]) {
     let mut parts = Vec::new();
     job.strings(&mut parts);
     let text = parts.join("\n");
@@ -89,6 +89,16 @@ fn upstream_text(an: &Analyzer, job: &Y, cx: &Ctx, found: &[Site]) {
         r"|pulls\.merge\b|enablePullRequestAutoMerge"
     ))
     .find(&text);
+    // the approve or merge may sit in a later job that reads this one's verdict
+    let mut all = Vec::new();
+    wf.get("jobs").strings(&mut all);
+    let whole: String = all.join("\n").lines().filter(|l| !rx!(r"(?i)disallowed").is_match(l)).collect::<Vec<_>>().join("\n");
+    let later = if acts.is_none() && whole.contains("needs.") {
+        rx!(r"\bgh\s+pr\s+review\b[^\n]*--approve|\bgh\s+pr\s+merge\b|event:\s*['\x22]?APPROVE|event=APPROVE|pulls\.merge\b|enablePullRequestAutoMerge").find(&whole)
+    } else {
+        None
+    };
+    let acts = acts.or(later);
     let (Some(bot), Some(acts)) = (bot, acts) else { return };
     let Some(site) = found.first() else { return };
     if site.line == 0 {
@@ -139,7 +149,7 @@ pub fn check(an: &Analyzer, job: &Y, wf: &Y, cx: &Ctx, jc: &JobCtx) {
         return;
     }
     let out = Out { an, file: &cx.file };
-    upstream_text(an, job, cx, &found);
+    upstream_text(an, job, wf, cx, &found);
     let outsider = cx.triggers.iter().any(|(k, _)| expr::is_external(k));
     let gated = cx.guard.is_some();
     let trig = |name: &str| cx.triggers.iter().any(|(k, _)| k == name);

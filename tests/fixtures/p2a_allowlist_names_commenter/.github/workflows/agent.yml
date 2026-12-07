@@ -1,0 +1,21 @@
+name: Issue agent
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: write
+  issues: write
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          allowed_non_write_users: ${{ (github.event_name == 'issues' && github.event.issue.user.login) || '' }}
+          prompt: |
+            Work on this issue: ${{ github.event.issue.title }}
+            ${{ github.event.issue.body }}
+          claude_args: --allowedTools "Bash,Read,Edit"
