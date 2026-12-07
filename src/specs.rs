@@ -27,6 +27,7 @@ pub enum Kind {
     ClaudeBase,
     ClaudeReview,
     Codex,
+    OpenCode,
     Other,
 }
 
@@ -51,6 +52,9 @@ impl AgentSpec {
             Kind::Claude if !w(with, "allowed_non_write_users").contains('*') => Some(
                 "claude-code-action only runs for users with write access (allowed_non_write_users is not '*')".into(),
             ),
+            // `opencode github run` asks GitHub for the actor's permission on every issue, comment
+            // and review event and stops unless it is admin or write (read from its source, Dec 2026)
+            Kind::OpenCode => Some("the opencode action only runs for users with write access".into()),
             Kind::Codex if !w(with, "allow-users").contains('*') => {
                 Some("codex-action only runs for users with write access (allow-users is not '*')".into())
             }
@@ -146,10 +150,24 @@ pub static SPECS: &[AgentSpec] = &[
     spec("Claude Code Base Action", &["anthropics/claude-code-base-action"], &["prompt", "claude_args", "settings", "system_prompt", "append_system_prompt"], &["structured_output"], false, false, Kind::ClaudeBase),
     spec("Claude Code Security Review", &["anthropics/claude-code-security-review"], &[], &[], true, false, Kind::ClaudeReview),
     spec("OpenAI Codex Action", &["openai/codex-action"], &["prompt", "codex-args"], &["final-message"], false, false, Kind::Codex),
+    spec("OpenCode", &["anomalyco/opencode/github", "sst/opencode/github"], &["prompt"], &["*"], true, false, Kind::OpenCode),
     spec("iFlow CLI", &["iflow-ai/iflow-cli-action"], &["prompt"], &["*"], false, true, Kind::Other),
     spec("OpenHands", &["all-hands-ai/openhands", "openhands/"], &["prompt"], &["*"], false, true, Kind::Other),
-    spec("PR-Agent", &["qodo-ai/pr-agent", "codium-ai/pr-agent"], &["prompt"], &["*"], true, true, Kind::Other),
+    spec("PR-Agent", &["qodo-ai/pr-agent", "codium-ai/pr-agent", "the-pr-agent/pr-agent", "docker://pragent/pr-agent", "docker://codiumai/pr-agent"], &["prompt"], &["*"], true, true, Kind::Other),
     spec("Qwen Code", &["qwenlm/qwen-code-action"], &["prompt"], &["*"], false, true, Kind::Other),
+    spec(
+        "review agent",
+        &[
+            "pgup-ai/jbot-review-action", "shaftoe/pi-coding-agent-action", "menil/issue-and-pr-agent-actions", "codescene-oss/pr-refactoring-agent",
+            "google-labs-code/jules-invoke", "google-labs-code/jules-action", "coderabbitai/ai-pr-reviewer", "coderabbitai/openai-pr-reviewer",
+            "continuedev/continue", "warpdotdev/warp-agent-action", "opendevin/opendevin",
+        ],
+        &["prompt"],
+        &["*"],
+        false,
+        true,
+        Kind::Other,
+    ),
     spec("Cursor / Amp / other agent", &["sourcegraph/amp", "warpdotdev/oz-agent-action", "block/goose-action"], &["prompt"], &["*"], false, true, Kind::Other),
 ];
 

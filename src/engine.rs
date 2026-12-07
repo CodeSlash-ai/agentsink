@@ -1113,9 +1113,20 @@ impl Analyzer {
                     .collect(),
             );
         }
-        let taints = merge(fed.iter().map(|g| &g[..]));
+        let mut taints = merge(fed.iter().map(|g| &g[..]));
         if taints.is_empty() {
             return;
+        }
+        // The action's own check is on whoever started the run. Issues read off a list were written
+        // by whoever opened them, and a run on a timer has nobody to check.
+        if guard.is_none() {
+            if let Some(own) = spec.gate(with) {
+                for t in taints.iter_mut() {
+                    if t.guard.as_deref() == Some(own.as_str()) && !t.events.is_empty() && t.events.iter().all(|e| e == "stored") {
+                        t.guard = None;
+                    }
+                }
+            }
         }
         if tools {
             let mut notes = jc.notes();
