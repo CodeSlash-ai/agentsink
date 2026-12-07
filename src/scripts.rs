@@ -1,20 +1,600 @@
-//! Reading the script files a workflow calls.
+//! Scripts a workflow calls: finding them on disk, reading the shell ones, summarising the rest.
+//!
+//! Shell scripts are read line by line by `shell::analyze`, the same way as a `run:` block.
+//! Python and JavaScript are not traced statement by statement; they are summarised: does the
+//! file (or a local module it imports) start an AI agent or call a model, and which inputs does
+//! it read.
 
 use crate::engine::RunHost;
-use crate::model::Taint;
-use crate::shell::{Nested, TMap};
-use std::path::PathBuf;
+use crate::model::{merge, Taint};
+use crate::omap::OMap;
+use crate::rx;
+use crate::shell::{self, AgentCall, Host, Nested, TMap};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
+const SHELL_EXT: [&str; 2] = ["sh", "bash"];
+const CODE_EXT: [&str; 5] = ["py", "js", "mjs", "cjs", "ts"];
+const MAX_BYTES: u64 = 512_000;
+const MAX_FILES: usize = 50_000;
+const MAX_NESTING: usize = 4;
+const MAX_IMPORTS: usize = 40;
+const SKIP_DIRS: [&str; 9] = [".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__", ".tox", "vendor"];
+/// Commands that run the script named after them.
+const RUNNERS: [&str; 22] = [
+    "bash", "sh", "zsh", "dash", "source", ".", "node", "bun", "deno", "tsx", "ts-node", "npx", "uv", "uvx", "poetry",
+    "pipenv", "pdm", "hatch", "pnpm", "yarn", "xvfb-run", "bunx",
+];
+
+fn ext_of(p: &Path) -> &str {
+    p.extension().and_then(|e| e.to_str()).unwrap_or("")
+}
+
+fn read(path: &Path) -> Option<String> {
+    if std::fs::metadata(path).ok()?.len() > MAX_BYTES {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&std::fs::read(path).ok()?).to_string())
+}
+
+/// Script files of the known repositories, for looking a script up by the tail of its path.
 pub struct Index {
     pub roots: Vec<PathBuf>,
+    files: RefCell<Option<Vec<PathBuf>>>,
 }
 
 impl Index {
     pub fn new(roots: Vec<PathBuf>) -> Index {
-        Index { roots }
+        Index { roots, files: RefCell::new(None) }
+    }
+
+    fn load(&self) {
+        if self.files.borrow().is_some() {
+            return;
+        }
+        let mut found: Vec<PathBuf> = Vec::new();
+        for root in &self.roots {
+            let mut stack = vec![root.clone()];
+            while let Some(d) = stack.pop() {
+                if found.len() >= MAX_FILES {
+                    break;
+                }
+                let Ok(entries) = std::fs::read_dir(&d) else { continue };
+                for e in entries.filter_map(|e| e.ok()) {
+                    let Ok(kind) = e.file_type() else { continue };
+                    let p = e.path();
+                    if kind.is_symlink() {
+                        continue;
+                    }
+                    if kind.is_dir() {
+                        if !SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()) {
+                            stack.push(p);
+                        }
+                    } else if SHELL_EXT.contains(&ext_of(&p)) || CODE_EXT.contains(&ext_of(&p)) {
+                        found.push(p);
+                    }
+                }
+            }
+        }
+        found.sort();
+        *self.files.borrow_mut() = Some(found);
+    }
+
+    pub fn inside(&self, path: &Path) -> bool {
+        self.roots.iter().any(|r| path.starts_with(r))
+    }
+
+    /// The one script whose path ends with `tail`; None when there is none or more than one.
+    pub fn by_tail(&self, tail: &str) -> Option<PathBuf> {
+        let parts: Vec<&str> = tail.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+        if parts.is_empty() || parts.contains(&"..") {
+            return None;
+        }
+        self.load();
+        let files = self.files.borrow();
+        let mut hits = files.as_ref()?.iter().filter(|f| {
+            let comps: Vec<_> = f.components().rev().take(parts.len()).collect();
+            comps.len() == parts.len() && comps.iter().rev().zip(&parts).all(|(c, p)| c.as_os_str().to_str() == Some(*p))
+        });
+        let first = hits.next()?.clone();
+        hits.next().is_none().then_some(first)
+    }
+
+    fn existing(&self, cand: &Path) -> Option<PathBuf> {
+        let c = std::fs::canonicalize(cand).ok()?;
+        (c.is_file() && self.inside(&c)).then_some(c)
+    }
+
+    /// File a script token points at. A path that begins with a variable is matched by its tail.
+    pub fn resolve(&self, token: &str, tail_only: bool, dirs: &[PathBuf], action_dir: Option<&Path>) -> Option<PathBuf> {
+        let mut tok = token.trim_matches(|c| c == '"' || c == '\'').to_string();
+        if let Some(a) = action_dir {
+            tok = rx!(r"\$\{\{\s*github\.action_path\s*\}\}|\$\{?GITHUB_ACTION_PATH\}?").replace_all(&tok, |_| a.to_string_lossy().to_string());
+        }
+        let root = self.roots[0].to_string_lossy().to_string();
+        tok = rx!(r"\$\{\{\s*github\.workspace\s*\}\}|\$\{?GITHUB_WORKSPACE\}?").replace_all(&tok, |_| root.clone());
+        if tok.contains('$') || tail_only {
+            let tail = rx!(r"^.*(?:\$\{\{[^}]*\}\}|\$\{?\w+\}?)/?").replace_all(&tok, |_| String::new());
+            let tail = tail.trim_start_matches('/');
+            if tail.is_empty() || tail.contains('$') {
+                return None;
+            }
+            return dirs.iter().find_map(|d| self.existing(&d.join(tail))).or_else(|| self.by_tail(tail));
+        }
+        if tok.starts_with('/') {
+            return self.existing(Path::new(&tok));
+        }
+        dirs.iter().find_map(|d| self.existing(&d.join(&tok)))
     }
 }
 
-pub fn follow(_host: &mut RunHost, _text: &str, _line: usize, _vars: &TMap, _files: &mut TMap, _here: &[Taint]) -> Option<Nested> {
-    None
+// ------------------------------------------------------------ Python / JavaScript summary
+
+/// What a Python or JavaScript program does, as far as this scanner cares.
+#[derive(Default, Debug)]
+pub struct Summary {
+    /// What it starts: "`claude`", "an agent SDK", "a model API".
+    pub agent: Option<String>,
+    pub agent_file: Option<PathBuf>,
+    pub line: usize,
+    /// An agent that can run commands, as opposed to a plain model call.
+    pub tools: bool,
+    pub env_read: BTreeSet<String>,
+    pub args: bool,
+    pub stdin: bool,
+    /// Reads the text of the triggering issue, pull request or comment from the event itself.
+    pub reads_event: bool,
+    pub writes_output: bool,
+    pub unsafe_flags: bool,
+}
+
+fn line_at(text: &str, pos: usize) -> usize {
+    text[..pos].matches('\n').count() + 1
+}
+
+fn local_imports(path: &Path, text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let dir = path.parent().unwrap_or(Path::new("."));
+    if ext_of(path) == "py" {
+        for m in rx!(r"(?m)^\s*(?:from\s+(\.*[\w.]*)\s+import\s+([\w, ]+)|import\s+([\w.]+))").find_all(text) {
+            let mut mods: Vec<String> = Vec::new();
+            if let Some(whole) = m.get(3) {
+                mods.push(whole.to_string());
+            } else {
+                let base = m.get(1).unwrap_or("");
+                mods.push(base.to_string());
+                for n in m.get(2).unwrap_or("").split(',') {
+                    let sep = if base.ends_with('.') || base.is_empty() { "" } else { "." };
+                    mods.push(format!("{base}{sep}{}", n.trim()));
+                }
+            }
+            for module in mods {
+                let dots = module.len() - module.trim_start_matches('.').len();
+                let rel = module.trim_start_matches('.').replace('.', "/");
+                if rel.is_empty() {
+                    continue;
+                }
+                let mut bases: Vec<PathBuf> = Vec::new();
+                if let Some(b) = path.ancestors().nth(dots.max(1)) {
+                    bases.push(b.to_path_buf());
+                }
+                if dots == 0 {
+                    bases.extend(path.ancestors().skip(2).take(2).map(|p| p.to_path_buf()));
+                }
+                for b in bases {
+                    for cand in [b.join(format!("{rel}.py")), b.join(&rel).join("__init__.py")] {
+                        if cand.is_file() {
+                            out.push(cand);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for m in rx!(r#"(?:require\(|from\s+|import\s+)["'](\.{1,2}/[^"']+)["']"#).find_all(text) {
+            let base = dir.join(m.get(1).unwrap_or(""));
+            let name = base.to_string_lossy().to_string();
+            let mut cands = vec![base.clone()];
+            cands.extend([".js", ".mjs", ".cjs", ".ts"].iter().map(|e| PathBuf::from(format!("{name}{e}"))));
+            cands.push(base.join("index.js"));
+            if let Some(hit) = cands.into_iter().find(|c| c.is_file()) {
+                out.push(hit);
+            }
+        }
+    }
+    out
+}
+
+const NAMES: &str = "claude|codex|gemini|aider|goose|opencode|copilot|cursor-agent|qwen";
+
+pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary {
+    let mut s = Summary::default();
+    let Ok(path) = std::fs::canonicalize(path) else { return s };
+    if seen.contains(&path) || seen.len() >= MAX_IMPORTS || !index.inside(&path) {
+        return s;
+    }
+    seen.push(path.clone());
+    let Some(text) = read(&path) else { return s };
+    for m in rx!(r#"os\.environ(?:\.get\(|\[)\s*["'](\w+)["']|os\.getenv\(\s*["'](\w+)["']|process\.env\.(\w+)|process\.env\[\s*["'](\w+)["']"#)
+        .find_all(&text)
+    {
+        if let Some(name) = m.first_group() {
+            s.env_read.insert(name.to_string());
+        }
+    }
+    s.args = rx!(r"sys\.argv|argparse|click\.|typer\.|process\.argv|yargs|commander").is_match(&text);
+    s.stdin = rx!(r"sys\.stdin|process\.stdin|fileinput\.input").is_match(&text);
+    s.reads_event = (rx!(concat!(
+        r"GITHUB_EVENT_PATH|context\.payload\b",
+        r"|(?:issues|pulls)\.(?:get|listComments|listReviews|listReviewComments)\(|\bget_issue\(|\bget_pull\(",
+        r#"|\bgh["',\s]+(?:issue|pr)["',\s]+view\b"#
+    ))
+    .is_match(&text)
+        && rx!(r#"(?:\.|\[\s*["'])(?:body|title)\b"#).is_match(&text))
+        || rx!(r#"\bgh["',\s]+pr["',\s]+diff\b"#).is_match(&text);
+    s.writes_output = text.contains("GITHUB_OUTPUT") || text.contains("core.setOutput");
+    s.unsafe_flags =
+        rx!(r"dangerously-skip-permissions|--yolo|danger-full-access|bypassPermissions|dangerously-bypass").is_match(&text);
+
+    let cli = rx!(&format!(
+        concat!(
+            r#"\[\s*["']({n})["']\s*(?:,\s*["'](?:-|exec\b|run\b)|\]\s*\+)"#, // ["claude", "-p", ...]
+            r#"|["'`]({n})\s+(?:-|exec\s|run\s)"#,                             // "claude -p ..."
+            r#"|which\(\s*["']({n})["']"#,
+            r#"|(?:spawn|spawnSync|execFile|execFileSync|exec|execSync|run|Popen|check_output|call)\(\s*["'`]({n})\b"#,
+            r#"|(?:get|getenv)\([^)\n]*,\s*["']({n})["']\s*\)"#
+        ),
+        n = NAMES
+    ))
+    .find(&text);
+    let sdk = rx!(r"claude_agent_sdk|claude_code_sdk|@anthropic-ai/claude-agent-sdk|@anthropic-ai/claude-code|openai[-_]agents|\bagents\s+import\s+Agent")
+        .find(&text);
+    let mut model = rx!(concat!(
+        r"(?m)^\s*(?:import|from)\s+(anthropic|openai|google\.generativeai|google\.genai|litellm|langchain\w*|mistralai|cohere|boto3)\b",
+        r#"|(?:require\(|from\s+)["'](@anthropic-ai/sdk|openai|@google/generative-ai|@google/genai|ai|@ai-sdk/[\w-]+|@aws-sdk/client-bedrock-runtime)["']"#,
+        r"|api\.anthropic\.com|api\.openai\.com|generativelanguage\.googleapis\.com|models\.github\.ai|models\.inference\.ai\.azure\.com|openrouter\.ai/api"
+    ))
+    .find(&text);
+    if model.as_ref().and_then(|m| m.get(1)) == Some("boto3") && !rx!(r"bedrock|invoke_model|converse\(").is_match(&text) {
+        model = None;
+    }
+    if let Some(m) = cli {
+        s.agent = Some(format!("`{}`", m.first_group().unwrap_or("agent")));
+        s.tools = true;
+        s.line = line_at(&text, m.start);
+    } else if let Some(m) = sdk {
+        s.agent = Some("an agent SDK".to_string());
+        s.tools = true;
+        s.line = line_at(&text, m.start);
+    } else if let Some(m) = model {
+        s.agent = Some("a model API".to_string());
+        s.line = line_at(&text, m.start);
+    }
+    if s.agent.is_some() {
+        s.agent_file = Some(path.clone());
+    }
+
+    for imp in local_imports(&path, &text) {
+        let sub = summarize(&imp, index, seen);
+        s.env_read.extend(sub.env_read);
+        s.writes_output |= sub.writes_output;
+        s.unsafe_flags |= sub.unsafe_flags;
+        s.reads_event |= sub.reads_event;
+        if sub.agent.is_some() && (s.agent.is_none() || (sub.tools && !s.tools)) {
+            s.agent = sub.agent;
+            s.tools = sub.tools;
+            s.line = sub.line;
+            s.agent_file = sub.agent_file;
+        }
+    }
+    s
+}
+
+// ------------------------------------------------------------ calls on a command line
+
+struct Invocation {
+    token: String,
+    /// The path came after `$(...)`, so only its tail is known.
+    tail_only: bool,
+    /// What follows the script on its command line.
+    args: String,
+    /// Something is piped or redirected into it.
+    stdin: bool,
+}
+
+fn is_runner(word: &str) -> bool {
+    let base = word.rsplit('/').next().unwrap_or("");
+    RUNNERS.contains(&base) || rx!(r"^python[\d.]*$").is_match(base)
+}
+
+fn is_shell_script(token: &str) -> bool {
+    let t = token.trim_matches(|c| c == '"' || c == '\'');
+    SHELL_EXT.iter().any(|e| t.ends_with(&format!(".{e}")))
+}
+
+/// Script files that a command line runs (as opposed to mentions).
+fn invocations(text: &str) -> Vec<Invocation> {
+    let token = rx!(
+        r#"(?<![\w./$}"'-])["']?((?:\$\{\{[^}]*\}\}|\$\{?\w+\}?|[\w.@+-]|/)+\.(?:sh|bash|py|mjs|cjs|js|ts))["']?(?![\w.-])"#
+    );
+    let lead = rx!(
+        r#"^(?:\w+=(?:"[^"]*"|'[^']*'|\S*)\s+|(?:then|do|else|if|while|!|time|exec|sudo|nohup|env)\s+|timeout\s+(?:-\S+\s+)*\S+\s+)"#
+    );
+    let mut out: Vec<Invocation> = Vec::new();
+    // (start of its simple command, was followed, is a shell script)
+    let mut prev: Option<(usize, bool, bool)> = None;
+    for m in token.find_all(text) {
+        let Some(tok) = m.get(1) else { continue };
+        let seg = text[..m.start].rfind(|c| matches!(c, ';' | '|' | '&' | '(' | '`' | '\n')).map(|i| i + 1).unwrap_or(0);
+        let mut prefix = text[seg..m.start].trim_start();
+        while let Some(l) = lead.find(prefix) {
+            prefix = &prefix[l.end..];
+        }
+        let first = prefix.split_whitespace().next().unwrap_or("");
+        let run = match prev {
+            Some((pseg, followed, shell)) if pseg == seg => followed && shell,
+            _ => prefix.trim_matches(|c: char| c == '"' || c == '\'' || c.is_whitespace()).is_empty() || is_runner(first),
+        };
+        prev = Some((seg, run, is_shell_script(tok)));
+        if !run {
+            continue;
+        }
+        let rest = &text[m.end..];
+        let stop = rest.find(|c| matches!(c, ';' | '|' | '&' | '>' | '<' | ')' | '\n')).unwrap_or(rest.len());
+        let piped = text[..seg].trim_end().ends_with('|') && !text[..seg].trim_end().ends_with("||");
+        out.push(Invocation {
+            token: tok.to_string(),
+            tail_only: text[..m.start].trim_end_matches(|c| c == '"' || c == '\'').ends_with(')'),
+            args: rest[..stop].trim_start_matches(|c| c == '"' || c == '\'').to_string(),
+            stdin: piped || rest[stop..].starts_with('<'),
+        });
+    }
+    out
+}
+
+/// `python -m package.module` on a command line: (candidate relative paths, what follows).
+fn module_runs(text: &str) -> Vec<(Vec<String>, String)> {
+    rx!(r"\bpython[\d.]*\s+(?:-[A-Za-z]\s+)*-m\s+([A-Za-z_][\w.]*)([^;|&><)\n]*)")
+        .find_all(text)
+        .iter()
+        .map(|m| {
+            let rel = m.get(1).unwrap_or("").replace('.', "/");
+            (vec![format!("{rel}.py"), format!("{rel}/__main__.py")], m.get(2).unwrap_or("").to_string())
+        })
+        .collect()
+}
+
+fn words(args: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quote, mut any) = (Vec::new(), String::new(), None::<char>, false);
+    for c in args.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                any = true;
+            }
+            None if c.is_whitespace() => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            None => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Taints of each argument that follows a script on its command line.
+fn arg_taints(host: &mut RunHost, args: &str, line: usize, vars: &TMap, files: &TMap, name: &str, here: &str) -> Vec<Vec<Taint>> {
+    words(args)
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let direct = host.expr_taints(w, line);
+            let mut groups: Vec<&[Taint]> = vec![&direct];
+            for m in rx!(r"\$(?:\{[#!]?([A-Za-z_]\w*|[0-9@*])|([A-Za-z_]\w*|[0-9@*]))").find_all(w) {
+                if let Some(ts) = m.first_group().and_then(|n| vars.get(n)) {
+                    groups.push(ts);
+                }
+            }
+            for (fname, ts) in files.iter() {
+                if shell::mentions_file(w, fname) {
+                    groups.push(ts);
+                }
+            }
+            merge(groups).iter().map(|t| t.then(format!("passed as argument {} to {name}", i + 1), here, line)).collect()
+        })
+        .collect()
+}
+
+fn add(into: &mut TMap, key: &str, ts: &[Taint]) {
+    let cur = into.get(key).cloned().unwrap_or_default();
+    into.insert(key, merge([&cur[..], ts]));
+}
+
+/// Follow the scripts a command line runs. None when it runs none that can be read.
+pub fn follow(host: &mut RunHost, text: &str, line: usize, vars: &TMap, files: &mut TMap, here: &[Taint]) -> Option<Nested> {
+    if host.stack.len() >= MAX_NESTING {
+        return None;
+    }
+    let an = host.an;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    dirs.extend(host.script_dir.clone());
+    if !host.workdir.is_empty() && !host.workdir.contains('$') {
+        dirs.push(an.root.join(&host.workdir));
+    }
+    dirs.push(an.root.clone());
+    dirs.extend(host.cx.action_dir.clone());
+    let action_dir = host.cx.action_dir.clone();
+
+    let mut targets: Vec<(PathBuf, String, bool)> = Vec::new();
+    for inv in invocations(text) {
+        if let Some(p) = an.index.resolve(&inv.token, inv.tail_only, &dirs, action_dir.as_deref()) {
+            targets.push((p, inv.args, inv.stdin));
+        }
+    }
+    for (cands, args) in module_runs(text) {
+        if let Some(p) = cands.iter().find_map(|c| an.index.resolve(c, false, &dirs, None)) {
+            targets.push((p, args, false));
+        }
+    }
+    let mut out = Nested::default();
+    let mut found = false;
+    for (path, args, stdin) in targets {
+        if host.stack.contains(&path) {
+            continue;
+        }
+        found = true;
+        let rel = an.rel(&path);
+        let caller = host.in_script.clone().unwrap_or_else(|| host.cx.file.clone());
+        let passed = arg_taints(host, &args, line, vars, files, &rel, &caller);
+        if SHELL_EXT.contains(&ext_of(&path)) {
+            shell_script(host, &path, &rel, vars, files, &passed, &mut out);
+        } else {
+            program(host, &path, &rel, line, vars, &passed, if stdin { here } else { &[] }, &caller, &mut out);
+        }
+    }
+    found.then_some(out)
+}
+
+fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: &mut TMap, passed: &[Vec<Taint>], out: &mut Nested) {
+    let Some(text) = read(path) else { return };
+    host.an.note_script(rel);
+    let mut env: TMap = OMap::new();
+    for (k, v) in vars.iter() {
+        if !rx!(r"^[0-9@*]$").is_match(k) {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    for (i, ts) in passed.iter().enumerate().filter(|(i, ts)| *i < 9 && !ts.is_empty()) {
+        env.insert((i + 1).to_string(), ts.clone());
+    }
+    let all = merge(passed.iter().map(|g| &g[..]));
+    if !all.is_empty() {
+        env.insert("@", all.clone());
+        env.insert("*", all);
+    }
+    let saved = (host.in_script.take(), host.script_dir.take());
+    host.in_script = Some(rel.to_string());
+    host.script_dir = path.parent().map(|p| p.to_path_buf());
+    host.stack.push(path.to_path_buf());
+    let res = shell::analyze(&text, &|off| off + 1, &env, host, rel, files);
+    let mut produced: Vec<Taint> = Vec::new();
+    for a in &res.agents {
+        if a.file.is_none() {
+            let made: Vec<Taint> = a.taints.iter().map(|t| host.agent_hop(t, &a.cli, a.line)).collect();
+            produced = merge([&produced[..], &made[..]]);
+        }
+    }
+    host.stack.pop();
+    (host.in_script, host.script_dir) = saved;
+
+    files.extend_from(&res.files);
+    for mut a in res.agents {
+        if a.file.is_none() {
+            a.file = Some(rel.to_string());
+        }
+        out.agents.push(a);
+    }
+    for mut s in res.sinks {
+        if s.file.is_none() {
+            s.file = Some(rel.to_string());
+        }
+        out.sinks.push(s);
+    }
+    for (k, v) in res.outputs.iter() {
+        add(&mut out.outputs, k, v);
+    }
+    for (k, v) in res.env_writes.iter() {
+        add(&mut out.env_writes, k, v);
+    }
+    out.produced = merge([&out.produced[..], &produced[..]]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn program(
+    host: &mut RunHost,
+    path: &Path,
+    rel: &str,
+    line: usize,
+    vars: &TMap,
+    passed: &[Vec<Taint>],
+    stdin: &[Taint],
+    caller: &str,
+    out: &mut Nested,
+) {
+    let an = host.an;
+    let s = summarize(path, &an.index, &mut Vec::new());
+    let Some(agent) = s.agent.clone() else { return };
+    an.note_script(rel);
+    let mut fed: Vec<Vec<Taint>> = Vec::new();
+    for name in &s.env_read {
+        if let Some(ts) = vars.get(name) {
+            fed.push(ts.iter().map(|t| t.then(format!("read by {rel} from environment variable {name}"), caller, line)).collect());
+        }
+    }
+    if s.args {
+        fed.extend(passed.iter().cloned());
+    }
+    if s.stdin {
+        fed.push(stdin.iter().map(|t| t.then(format!("piped into {rel}"), caller, line)).collect());
+    }
+    if s.reads_event {
+        let text = format!("{rel} reads issue, pull request or comment text itself (the event file or the GitHub API)");
+        fed.extend(an.event_taint("issue, pull request or comment text read by a script", text, host.cx, host.guard, caller, line).map(|t| vec![t]));
+    }
+    let taints = merge(fed.iter().map(|g| &g[..]));
+    let at = s.agent_file.as_deref().map(|p| an.rel(p)).unwrap_or_else(|| rel.to_string());
+    let what = if at == rel { format!("{agent} in {rel}") } else { format!("{agent} in {at} (run by {rel})") };
+    let produced: Vec<Taint> =
+        taints.iter().map(|t| t.then_agent(format!("{what} writes its answer under that text's influence"), &at, s.line)).collect();
+    out.agents.push(AgentCall {
+        cli: agent,
+        line: s.line,
+        taints,
+        same_line: false,
+        unsafe_flags: s.unsafe_flags,
+        tools: s.tools,
+        file: Some(at),
+        what: Some(what),
+    });
+    if s.writes_output {
+        add(&mut out.outputs, "*", &produced);
+    }
+    out.produced = merge([&out.produced[..], &produced[..]]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(text: &str) -> Vec<String> {
+        invocations(text).into_iter().map(|i| i.token).collect()
+    }
+
+    #[test]
+    fn finds_scripts_that_are_run_not_merely_named() {
+        assert_eq!(run("./scripts/review.sh \"$BODY\""), ["./scripts/review.sh"]);
+        assert_eq!(run("FOO=1 python3 -u tools/triage.py --issue 3"), ["tools/triage.py"]);
+        assert_eq!(run("cd x && bash \"$GITHUB_ACTION_PATH/run.sh\""), ["$GITHUB_ACTION_PATH/run.sh"]);
+        assert_eq!(run("with_seat.sh python3 write.py"), ["with_seat.sh", "write.py"]);
+        assert_eq!(run("OUT=$(node .github/scripts/ask.mjs)"), [".github/scripts/ask.mjs"]);
+        assert!(run("chmod +x scripts/review.sh").is_empty());
+        assert!(run("cat scripts/review.py | head").is_empty());
+        assert!(run("git add src/main.ts").is_empty());
+        assert!(run("SCRIPT=scripts/x.py").is_empty());
+        assert!(run("curl -fsSL https://example.com/install.sh").is_empty());
+        assert_eq!(run("python tool.py config.py"), ["tool.py"]);
+    }
+
+    #[test]
+    fn splits_arguments_like_a_shell() {
+        assert_eq!(words(r#"--title "$TITLE" 'a b' c"#), ["--title", "$TITLE", "a b", "c"]);
+    }
 }

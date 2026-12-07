@@ -139,6 +139,31 @@ pub fn cli_in(line: &str) -> Option<String> {
     m.get(1).map(|s| s.to_string())
 }
 
+/// A `gh` command on this line that prints issue or pull request text, if any.
+pub fn gh_fetch(line: &str) -> Option<&'static str> {
+    let texty = rx!(r"\b(?:body|title|comments|reviews|commits|message|patch|content)\b");
+    if let Some(m) = rx!(r"\bgh\s+(issue|pr)\s+view\b([^|;&\n]*)").find(line) {
+        let rest = m.get(2).unwrap_or("");
+        let fields = rx!(r"--json[= ]\s*(\S+)").find(rest).and_then(|j| j.get(1));
+        if fields.map(|f| texty.is_match(f)).unwrap_or(true) && !rest.contains("--web") {
+            return Some(if m.get(1) == Some("issue") { "gh issue view" } else { "gh pr view" });
+        }
+    }
+    if rx!(r"\bgh\s+pr\s+diff\b").is_match(line) {
+        return Some("gh pr diff");
+    }
+    if let Some(m) = rx!(r"\bgh\s+api\b([^|;&\n]*)").find(line) {
+        let rest = m.get(1).unwrap_or("");
+        let reads = rx!(r"/(?:issues|pulls)/[^\s/]+(?:/(?:comments|reviews|commits|files))?(?=[\s\x22']|$)|/(?:issues|pulls)/comments/").is_match(rest);
+        let writes = rx!(r"(?:-X|--method)[= ]\s*(?i:post|patch|put|delete)|\s(?:-f|-F|--field|--raw-field|--input)\b").is_match(rest);
+        let filter = rx!(r"(?:--jq|-q)[= ]\s*(\x22[^\x22]*\x22|'[^']*'|\S+)").find(rest).and_then(|j| j.get(1));
+        if reads && !writes && filter.map(|f| texty.is_match(f)).unwrap_or(true) {
+            return Some("gh api");
+        }
+    }
+    None
+}
+
 pub fn cli_unsafe(script: &str) -> bool {
     rx!(r"--dangerously-skip-permissions|--yolo\b|--dangerously-bypass-approvals-and-sandbox|danger-full-access|--allow-all-tools|--approval-mode[= ]yolo")
         .is_match(script)
@@ -147,6 +172,26 @@ pub fn cli_unsafe(script: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gh_commands_that_print_outsider_text() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("gh issue view 3", Some("gh issue view")),
+            ("gh issue view \"$N\" --json title,body > issue.json", Some("gh issue view")),
+            ("gh pr view $PR --json number,state", None),
+            ("gh pr view $PR --web", None),
+            ("gh pr diff \"$PR\" > pr.diff", Some("gh pr diff")),
+            ("gh api repos/o/r/issues/3/comments", Some("gh api")),
+            ("gh api repos/o/r/issues/3 --jq '.type.name'", None),
+            ("gh api repos/o/r/pulls/3 --jq .body", Some("gh api")),
+            ("gh api repos/o/r/issues/3/comments -f body=hello", None),
+            ("gh api -X POST repos/o/r/issues/3/labels", None),
+            ("gh api repos/o/r/releases/latest", None),
+        ];
+        for (line, want) in cases {
+            assert_eq!(gh_fetch(line), *want, "{line}");
+        }
+    }
 
     #[test]
     fn cli_detection() {

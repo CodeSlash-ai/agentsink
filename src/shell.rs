@@ -26,6 +26,8 @@ pub struct AgentCall {
     pub unsafe_flags: bool,
     pub tools: bool,
     pub file: Option<String>,
+    /// How to name the agent in the report, when it is not simply the command `cli`.
+    pub what: Option<String>,
 }
 
 #[derive(Default)]
@@ -57,6 +59,10 @@ pub trait Host {
     /// Turns a taint that entered an agent CLI into the taint of that agent's output.
     fn agent_hop(&mut self, t: &Taint, cli: &str, line: usize) -> Taint;
     /// Follow a call to a script file on this line, if there is one.
+    /// Attacker text a command reads while the job runs: the event file, `gh issue view` and the like.
+    fn runtime_taints(&mut self, _text: &str, _line: usize) -> Vec<Taint> {
+        Vec::new()
+    }
     fn call(&mut self, _text: &str, _line: usize, _vars: &TMap, _files: &mut TMap, _here: &[Taint]) -> Option<Nested> {
         None
     }
@@ -178,6 +184,7 @@ fn line_taints(host: &mut dyn Host, text: &str, ln: usize, tv: &TMap, files: &TM
             via_var.extend(ts.iter().map(|t| t.then(format!("read back from file {fname}"), file, ln)));
         }
     }
+    via_var.extend(host.runtime_taints(text, ln));
     (direct, via_var)
 }
 
@@ -214,6 +221,8 @@ pub fn analyze(
         merge(groups)
     };
     let unsafe_flags = specs::cli_unsafe(script);
+    // Text fetched at run time on the lines read so far.
+    let mut fetched: Vec<Taint> = Vec::new();
 
     for (idx, (offset, text)) in lines.iter().enumerate() {
         let stripped = text.trim();
@@ -223,6 +232,10 @@ pub fn analyze(
         let ln = line_of(*offset);
         let (direct, via_var) = line_taints(host, text, ln, &tv, &files, file);
         let here = merge2(&direct, &via_var);
+        let now = host.runtime_taints(text, ln);
+        if !now.is_empty() {
+            fetched = merge2(&fetched, &now);
+        }
         res.all_taints = merge2(&res.all_taints, &here);
         let mut body: Vec<Taint> = Vec::new();
         if let Some(hm) = rx!(r#"<<-?\s*['"]?([A-Za-z_]\w*)['"]?"#).find(text) {
@@ -240,7 +253,7 @@ pub fn analyze(
         let mut produced: Vec<Taint> = Vec::new();
         let mut agentish = false;
         if let Some(cli) = &cli {
-            let fed = if here.is_empty() { anywhere.clone() } else { here.clone() };
+            let fed = if here.is_empty() { merge2(&anywhere, &fetched) } else { here.clone() };
             produced = fed.iter().map(|t| host.agent_hop(t, cli, ln)).collect();
             res.agents.push(AgentCall {
                 cli: cli.clone(),
@@ -250,6 +263,7 @@ pub fn analyze(
                 unsafe_flags,
                 tools: true,
                 file: None,
+                what: None,
             });
             agentish = true;
         } else if let Some(nested) = host.call(text, ln, &tv, &mut files, &here) {
@@ -299,7 +313,8 @@ pub fn analyze(
                     tv.insert(var, produced.clone());
                 } else {
                     let (rd, rv) = line_taints(host, rhs, ln, &tv, &files, file);
-                    let rhs_t = if passes_text(rhs) { merge2(&rd, &rv) } else { Vec::new() };
+                    // a command that answers with its own data drops the taint, unless it is the fetch itself
+                    let rhs_t = if passes_text(rhs) { merge2(&rd, &rv) } else { host.runtime_taints(rhs, ln) };
                     if rhs_t.is_empty() {
                         tv.remove(var);
                     } else {

@@ -135,5 +135,67 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "p2a_called_shell": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_called_gated": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_called_python": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2s_called_model_output": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "safe_called_no_agent": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_called_reads_event": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_event_file": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_event_file_gated": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_script_payload": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_script_payload_gated": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_gh_fetch": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_gh_fetch_gated": {
+    "vulnerable": false,
+    "rules": []
   }
 }

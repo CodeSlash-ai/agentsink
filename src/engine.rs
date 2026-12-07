@@ -10,6 +10,7 @@ use crate::model::{merge, merge2, sev_rank, sev_shift, Finding, Hop, Taint};
 use crate::omap::OMap;
 use crate::shell::{self, TMap};
 use crate::yaml::{load, YMap, Y};
+use crate::rx::Rx;
 use crate::{expr, rx, scripts, specs};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -233,6 +234,16 @@ fn prompt_mentions(prompt: &str, fname: &str) -> bool {
     false
 }
 
+/// Is `name` in `text` as an identifier of its own (not a property, not part of a longer name)?
+fn has_word(text: &str, name: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    text.match_indices(name).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + name.len()..].chars().next();
+        !before.map(|c| part(c) || c == '.').unwrap_or(false) && !after.map(part).unwrap_or(false)
+    })
+}
+
 impl Analyzer {
     pub fn new(root: &Path, repos: &[(String, PathBuf)], name: Option<&str>) -> Analyzer {
         let root = canon(root);
@@ -317,6 +328,11 @@ impl Analyzer {
             }
         }
         path.to_string_lossy().to_string()
+    }
+
+    /// Record a script file that was read.
+    pub fn note_script(&self, file: &str) {
+        self.mark_scanned(file);
     }
 
     fn mark_scanned(&self, file: &str) {
@@ -407,6 +423,71 @@ impl Analyzer {
             for r in expr::refs(body) {
                 groups.push(self.ref_taints(&r, cx, lv, ln));
             }
+        }
+        guarded(merge(groups.iter().map(|g| &g[..])), guard)
+    }
+
+    /// Taint for something that reads the triggering issue, pull request or comment by itself,
+    /// when an outsider can fire one of the workflow's triggers.
+    pub fn event_taint(&self, source: &str, text: String, cx: &Ctx, gate: &Option<String>, file: &str, ln: usize) -> Option<Taint> {
+        let mut live: BTreeSet<String> = cx.triggers.iter().map(|(k, _)| k.clone()).filter(|k| expr::is_external(k)).collect();
+        if live.is_empty() && cx.unknown_caller {
+            live = expr::EXTERNAL_EVENTS.iter().map(|s| s.to_string()).collect();
+        }
+        let open: BTreeSet<String> = live.difference(&cx.gated).cloned().collect();
+        let gated_out = !live.is_empty() && open.is_empty();
+        let live = if open.is_empty() { live } else { open };
+        if live.is_empty() {
+            return None;
+        }
+        let why = cx
+            .guard
+            .clone()
+            .or(gate.clone())
+            .or(if gated_out { Some("the job's `if:` keeps outsiders out".to_string()) } else { None });
+        Some(Taint {
+            source: source.to_string(),
+            events: live,
+            hops: vec![Hop { text, file: file.to_string(), line: ln }],
+            via_agent: false,
+            guard: why,
+        })
+    }
+
+    /// Event fields named after `prefix` in a piece of code (`.issue.body` after the event file,
+    /// `context.payload.comment.body`), as taints. A whole object (`.issue`) counts as its body.
+    fn payload_taints(&self, text: &str, dotted: &Rx, how: &str, cx: &Ctx, lv: &Level, file: &str, ln: usize) -> Vec<Taint> {
+        let mut groups: Vec<Vec<Taint>> = Vec::new();
+        for m in dotted.find_all(text) {
+            let path = m.get(1).unwrap_or("");
+            let mut r = format!("github.event.{path}");
+            if matches!(path, "issue" | "pull_request" | "comment" | "review" | "discussion") {
+                r.push_str(".body");
+            }
+            let mut ts = self.ref_taints(&r, cx, lv, ln);
+            for t in &mut ts {
+                t.hops = vec![Hop { text: format!("an outsider writes `{r}`, {how}"), file: file.to_string(), line: ln }];
+            }
+            groups.push(ts);
+        }
+        merge(groups.iter().map(|g| &g[..]))
+    }
+
+    /// Attacker text a shell line reads while the job runs.
+    pub fn fetched_taints(&self, text: &str, ln: usize, cx: &Ctx, lv: &Level, guard: &Option<String>, file: &str) -> Vec<Taint> {
+        let mut groups: Vec<Vec<Taint>> = Vec::new();
+        if text.contains("GITHUB_EVENT_PATH") {
+            let named = self.payload_taints(text, rx!(r"(?<![\w\])])\.((?:[a-z_]+\.)*[a-z_]+)\b(?!\s*\()"), "read here from the event file", cx, lv, file, ln);
+            let whole = rx!(r#"\bcat\s+"?\$\{?GITHUB_EVENT_PATH|<\s*"?\$\{?GITHUB_EVENT_PATH|\bjq\s+(?:-\w+\s+)*(?:'\.'|"\."|\.)\s"#).is_match(text);
+            if named.is_empty() && whole {
+                let how = "the whole event, with the issue, pull request or comment text in it, is read from the event file".to_string();
+                groups.extend(self.event_taint("issue, pull request or comment text in the event file", how, cx, &None, file, ln).map(|t| vec![t]));
+            }
+            groups.push(named);
+        }
+        if let Some(what) = specs::gh_fetch(text) {
+            let how = format!("`{what}` fetches text an outsider wrote");
+            groups.extend(self.event_taint("issue or pull request text fetched with `gh`", how, cx, &None, file, ln).map(|t| vec![t]));
         }
         guarded(merge(groups.iter().map(|g| &g[..])), guard)
     }
@@ -815,30 +896,9 @@ impl Analyzer {
             }
         }
         if spec.implicit_context {
-            let mut live: BTreeSet<String> = cx.triggers.iter().map(|(k, _)| k.clone()).filter(|k| expr::is_external(k)).collect();
-            if live.is_empty() && cx.unknown_caller {
-                live = expr::EXTERNAL_EVENTS.iter().map(|s| s.to_string()).collect();
-            }
-            let open: BTreeSet<String> = live.difference(&cx.gated).cloned().collect();
-            let gated_out = !live.is_empty() && open.is_empty();
-            let live = if open.is_empty() { live } else { open };
-            if !live.is_empty() {
-                let why = cx.guard.clone().or(gate.clone()).or(if gated_out {
-                    Some("the job's `if:` keeps outsiders out".to_string())
-                } else {
-                    None
-                });
-                fed.push(vec![Taint {
-                    source: "issue, pull request or comment text read by the action".to_string(),
-                    events: live,
-                    hops: vec![Hop {
-                        text: format!("{} reads the triggering issue, pull request or comment itself", spec.name),
-                        file: cx.file.clone(),
-                        line: ln,
-                    }],
-                    via_agent: false,
-                    guard: why,
-                }]);
+            let text = format!("{} reads the triggering issue, pull request or comment itself", spec.name);
+            if let Some(t) = self.event_taint("issue, pull request or comment text read by the action", text, cx, &gate, &cx.file, ln) {
+                fed.push(vec![t]);
             }
         }
         let taints = merge(fed.iter().map(|g| &g[..]));
@@ -897,10 +957,8 @@ impl Analyzer {
             if call.unsafe_flags {
                 notes.push("The agent is started with its permission checks switched off.".to_string());
             }
-            let (file, what) = match &call.file {
-                Some(f) => (f.as_str(), call.cli.clone()),
-                None => (cx.file.as_str(), format!("the `{}` command", call.cli)),
-            };
+            let file = call.file.as_deref().unwrap_or(&cx.file);
+            let what = call.what.clone().unwrap_or_else(|| format!("the `{}` command", call.cli));
             self.report(
                 "AWI001",
                 if jc.privileged() { "high" } else { "medium" },
@@ -925,10 +983,9 @@ impl Analyzer {
                     k.to_lowercase(),
                     v.iter()
                         .map(|t| {
-                            let (f, l) = t.hops.last().map(|h| (h.file.clone(), h.line)).unwrap_or((cx.file.clone(), 0));
-                            let f = if f.is_empty() { cx.file.clone() } else { f };
-                            let _ = f;
-                            t.then(format!("written to step output `{k}`"), &cx.file, l)
+                            // a hop inside a called script has that file's line numbers, not this one's
+                            let at = t.hops.last().filter(|h| h.file == cx.file).map(|h| h.line).unwrap_or(run.line);
+                            t.then(format!("written to step output `{k}`"), &cx.file, at)
                         })
                         .collect(),
                 );
@@ -949,8 +1006,24 @@ impl Analyzer {
         if s.is_empty() {
             return;
         }
-        let direct = self.value_taints(script, cx, lv, guard);
-        let dline = direct.first().and_then(|t| t.hops.last()).map(|h| h.line).unwrap_or(0);
+        // `${{ toJSON(x) }}` arrives as a quoted JavaScript literal: data, not code.
+        let (mut pasted, mut quoted): (Vec<Vec<Taint>>, Vec<Vec<Taint>>) = (Vec::new(), Vec::new());
+        let mut dline = 0;
+        for (off, body) in expr::expressions(s) {
+            let ln = script.as_ystr().map(|y| y.line_of(s[..off].matches('\n').count())).unwrap_or(0);
+            let ts: Vec<Vec<Taint>> = expr::refs(body).iter().map(|r| self.ref_taints(r, cx, lv, ln)).collect();
+            let ts = guarded(merge(ts.iter().map(|g| &g[..])), guard);
+            if rx!(r"(?is)^\s*tojson\(.*\)\s*$").is_match(body) {
+                quoted.push(ts.iter().map(|t| t.then("passed to actions/github-script as a quoted value", &cx.file, ln)).collect());
+            } else {
+                if dline == 0 && ts.iter().any(|t| t.via_agent) {
+                    dline = ln;
+                }
+                pasted.push(ts);
+            }
+        }
+        let direct = merge(pasted.iter().map(|g| &g[..]));
+        let quoted = merge(quoted.iter().map(|g| &g[..]));
         self.report_sink("js-injection", "pasted into the JavaScript of actions/github-script by ${{ }}", &direct, cx, jc, &cx.file, dline);
         let mut groups: Vec<&[Taint]> = Vec::new();
         for (k, ts) in env.iter() {
@@ -965,6 +1038,7 @@ impl Analyzer {
         }
         let used: Vec<Taint> =
             merge(groups).iter().map(|t| t.then("read from process.env in actions/github-script", &cx.file, script.line())).collect();
+        let used = merge2(&used, &quoted);
         if !used.is_empty() && rx!(r"github\.(rest|graphql|request)|octokit|exec\.(exec|getExecOutput)").is_match(s) {
             let kind = if rx!(r"createComment|createReview|updateComment").is_match(s)
                 && !rx!(r"addLabels|merge|update\(|createRelease|dispatch").is_match(s)
@@ -983,17 +1057,148 @@ impl Analyzer {
                 .map(|m| m.get(1).unwrap_or("").to_string())
                 .collect();
             let returns = s.contains("return");
-            if !flowing.is_empty() && (!names.is_empty() || returns) {
-                let mut outs: TMap = OMap::new();
+            let mut outs: TMap = OMap::new();
+            if !flowing.is_empty() {
                 for n in names {
                     outs.insert(n.to_lowercase(), flowing.clone());
                 }
                 if returns {
                     outs.insert("result", flowing.clone());
                 }
+            }
+            for (name, ts) in self.js_payload_outputs(script, cx, lv, guard).iter() {
+                let cur = outs.get(name).cloned().unwrap_or_default();
+                outs.insert(name.clone(), merge2(&cur, ts));
+            }
+            if !outs.is_empty() {
                 lv.steps.insert(sid, outs);
             }
         }
+    }
+
+    /// Outputs of an actions/github-script step that carry text read from `context.payload`.
+    ///
+    /// Line-based: follows `const x = context.payload.issue.body`, objects (`const issue =
+    /// context.payload.issue` then `issue.title`), destructuring and variables built from those,
+    /// into `core.setOutput(name, ...)` and `return`.
+    fn js_payload_outputs(&self, script: &Y, cx: &Ctx, lv: &Level, guard: &Option<String>) -> TMap {
+        let mut outs: TMap = OMap::new();
+        let s = script.text();
+        if !s.contains("context") || !s.contains("payload") {
+            return outs;
+        }
+        let how = "read here from the event payload";
+        let source = |path: &str, ln: usize| -> Vec<Taint> {
+            if !path.contains('.') {
+                return Vec::new(); // a whole object; its fields are followed where they are used
+            }
+            let r = format!("github.event.{}", path.replace('?', ""));
+            let mut ts = self.ref_taints(&r, cx, lv, ln);
+            for t in &mut ts {
+                t.hops = vec![Hop { text: format!("an outsider writes `{r}`, {how}"), file: cx.file.clone(), line: ln }];
+            }
+            guarded(ts, guard)
+        };
+        let mut objects: Vec<(String, String)> = Vec::new(); // variable -> payload object it holds
+        let mut vars: TMap = OMap::new();
+        let lines: Vec<&str> = s.split('\n').collect();
+        let mut i = 0;
+        while i < lines.len() {
+            let ln = script.as_ystr().map(|y| y.line_of(i)).unwrap_or(0);
+            let mut text = lines[i].to_string();
+            // a call that runs over several lines is read as one
+            if rx!(r"core\.setOutput\(|\breturn\b").is_match(&text) {
+                let mut j = i;
+                while text.matches('(').count() > text.matches(')').count() && j + 1 < lines.len() && j < i + 12 {
+                    j += 1;
+                    text.push(' ');
+                    text.push_str(lines[j].trim());
+                }
+                i = j;
+            }
+            i += 1;
+            if text.trim_start().starts_with("//") {
+                continue;
+            }
+            if let Some(m) = rx!(r"(?:const|let|var)\s*\{([^}]*)\}\s*=\s*(?:github\.)?context\??\.payload\b((?:\??\.\w+)*)").find(&text) {
+                let base = m.get(2).unwrap_or("").replace('?', "");
+                let base = base.trim_start_matches('.');
+                for item in m.get(1).unwrap_or("").split(',') {
+                    let item = item.split('=').next().unwrap_or("").trim();
+                    let (key, alias) = item.split_once(':').map(|(k, a)| (k.trim(), a.trim())).unwrap_or((item, item));
+                    if key.is_empty() || !rx!(r"^\w+$").is_match(alias) {
+                        continue;
+                    }
+                    if base.is_empty() {
+                        objects.push((alias.to_string(), key.to_string()));
+                    } else {
+                        let ts = source(&format!("{base}.{key}"), ln);
+                        if !ts.is_empty() {
+                            vars.insert(alias, ts);
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(m) =
+                rx!(r"(?:^|\s)(\w+)\s*=\s*(?:github\.)?context\??\.payload\??\.(\w+)\s*(?:\|\|\s*\{\s*\}\s*)?;?\s*$").find(&text)
+            {
+                objects.push((m.get(1).unwrap_or("").to_string(), m.get(2).unwrap_or("").to_string()));
+                continue;
+            }
+            let mut here: Vec<Vec<Taint>> = Vec::new();
+            for m in rx!(r"context\??\.payload\??\.((?:\w+\??\.)*\w+)").find_all(&text) {
+                here.push(source(m.get(1).unwrap_or(""), ln));
+            }
+            for m in rx!(r"(?<![\w.])(\w+)\??\.((?:\w+\??\.)*\w+)").find_all(&text) {
+                if let Some((_, obj)) = objects.iter().find(|(v, _)| v == m.get(1).unwrap_or("")) {
+                    here.push(source(&format!("{obj}.{}", m.get(2).unwrap_or("")), ln));
+                }
+            }
+            for m in rx!(r"(?<![\w.'\x22])([A-Za-z_$][\w$]*)\b(?!\s*:)").find_all(&text) {
+                if let Some(ts) = vars.get(m.get(1).unwrap_or("")) {
+                    here.push(ts.clone());
+                }
+            }
+            let here = merge(here.iter().map(|g| &g[..]));
+            if let Some(m) = rx!(r"^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*\+?=(?!=)").find(&text) {
+                let name = m.get(1).unwrap_or("");
+                if !here.is_empty() {
+                    let cur = vars.get(name).cloned().unwrap_or_default();
+                    vars.insert(name, merge2(&cur, &here));
+                } else if !text[m.end..].trim().is_empty() && !text.contains("+=") {
+                    vars.remove(name);
+                }
+            }
+            if here.is_empty() {
+                continue;
+            }
+            for m in rx!(r#"core\.setOutput\(\s*['"`]([\w-]+)['"`]\s*,(.*)"#).find_all(&text) {
+                // only what is inside this call counts, not the rest of the line
+                let arg = m.get(2).unwrap_or("");
+                let mut inside: Vec<Vec<Taint>> = Vec::new();
+                for t in &here {
+                    let named = vars.iter().any(|(v, ts)| ts.iter().any(|x| x.source == t.source) && has_word(arg, v));
+                    let direct = arg.contains("payload") || objects.iter().any(|(v, _)| arg.contains(&format!("{v}.")) || arg.contains(&format!("{v}?.")));
+                    if named || direct {
+                        inside.push(vec![t.clone()]);
+                    }
+                }
+                let ts = merge(inside.iter().map(|g| &g[..]));
+                if !ts.is_empty() {
+                    let name = m.get(1).unwrap_or("").to_lowercase();
+                    let cur = outs.get(&name).cloned().unwrap_or_default();
+                    let ts: Vec<Taint> = ts.iter().map(|t| t.then(format!("set as step output `{name}`"), &cx.file, ln)).collect();
+                    outs.insert(name, merge2(&cur, &ts));
+                }
+            }
+            if rx!(r"^\s*return\b").is_match(&text) {
+                let cur = outs.get("result").cloned().unwrap_or_default();
+                let ts: Vec<Taint> = here.iter().map(|t| t.then("returned as the step's `result` output", &cx.file, ln)).collect();
+                outs.insert("result", merge2(&cur, &ts));
+            }
+        }
+        outs
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1074,6 +1279,10 @@ impl<'a> shell::Host for RunHost<'a> {
     fn agent_hop(&mut self, t: &Taint, cli: &str, line: usize) -> Taint {
         let file = self.in_script.as_deref().unwrap_or(&self.cx.file);
         t.then_agent(format!("`{cli}` writes its answer under that text's influence"), file, line)
+    }
+    fn runtime_taints(&mut self, text: &str, line: usize) -> Vec<Taint> {
+        let file = self.in_script.clone().unwrap_or_else(|| self.cx.file.clone());
+        self.an.fetched_taints(text, line, self.cx, self.lv, self.guard, &file)
     }
     fn call(&mut self, text: &str, line: usize, vars: &TMap, files: &mut TMap, here: &[Taint]) -> Option<shell::Nested> {
         if !self.an.follow_scripts {

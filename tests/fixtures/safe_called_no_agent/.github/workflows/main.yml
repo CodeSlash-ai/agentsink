@@ -1,0 +1,12 @@
+name: Check issue form
+on:
+  issues:
+    types: [opened]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: python3 .github/scripts/check_form.py

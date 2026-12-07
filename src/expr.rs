@@ -134,6 +134,11 @@ fn atom_trusted(atom: &str, commenters: bool) -> bool {
     if low.starts_with('!') {
         return rx!(r"^!\s*github\.event\.pull_request\.head\.repo\.fork$").is_match(&low);
     }
+    if rx!(r"^contains\(\s*fromjson\(\s*'\[[^\]]*\]'\s*\)\s*,\s*github\.(?:(?:triggering_)?actor|event\.(?:sender|comment\.user|review\.user|issue\.user|pull_request\.user)\.login)\s*\)$")
+        .is_match(&low)
+    {
+        return !low.contains("[bot]"); // a fixed list of user names
+    }
     if low.contains("author_association") {
         let values: Vec<String> =
             rx!(r#"['"]([A-Z_]+)['"]"#).find_all(atom).iter().map(|m| m.get(1).unwrap_or("").to_string()).collect();
@@ -262,6 +267,8 @@ mod tests {
             ("github.actor == github.repository_owner", true),
             ("github.event.pull_request.head.repo.full_name == github.repository", true),
             ("contains(github.event.comment.body, '@bot')", false),
+            ("contains(fromJSON('[\"alice\", \"bob\"]'), github.event.comment.user.login)", true),
+            ("contains(fromJSON('[\"alice\", \"dependabot[bot]\"]'), github.actor)", false),
             ("", false),
         ];
         for (cond, gated) in cases {
