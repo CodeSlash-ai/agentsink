@@ -437,6 +437,18 @@ pub fn analyze(
             }
         }
 
+        // `cp answer.txt out/raw.txt`: the copy holds what the file held
+        if !agentish && !via_var.is_empty() && (text.contains("cp ") || text.contains("mv ")) {
+            if let Some(m) = rx!(r#"^\s*(?:cp|mv)\s+(?:-\w+\s+)*.*\s"?([\w./${}-]+)"?\s*$"#).find(text) {
+                let target = m.get(1).unwrap_or("").to_string();
+                if ordinary_file(&target) {
+                    let copied: Vec<Taint> = via_var.iter().map(|t| t.then(format!("copied to file {target}"), file, ln)).collect();
+                    let cur = files.get(&target).cloned().unwrap_or_default();
+                    files.insert(target, merge2(&cur, &copied));
+                }
+            }
+        }
+
         if !agentish && (!here.is_empty() || !body.is_empty()) {
             for target in redirect_targets(text) {
                 if ordinary_file(&target) {
@@ -579,6 +591,8 @@ pub fn analyze(
             .is_match(text)
             {
                 Some(("github-write", "passed to a `gh` command that changes the repository"))
+            } else if rx!(r"\bgit\s+apply\b|\bgit\s+am\b|\bpatch\s+(?:-\w+\s+)*-p\d").is_match(text) {
+                Some(("git-write", "applied to the checkout as a patch"))
             } else if rx!(r"\bgit\s+(?:push|commit|tag|merge|checkout\s+-b|branch|config|remote)\b").is_match(text) {
                 Some(("git-write", "passed to a git command that writes"))
             } else if rx!(r"\b(?:curl|wget)\b").is_match(text) {

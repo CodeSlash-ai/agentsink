@@ -1189,6 +1189,31 @@ impl Analyzer {
     fn run_step(&self, st: &Y, sid: &str, env: &TMap, cx: &Ctx, lv: &mut Level, files: &mut TMap, jc: &JobCtx, guard: &Option<String>, depth: usize) {
         let run = st.get("run").as_ystr().unwrap();
         let workdir = st.get("working-directory").text().to_string();
+        // actions/ai-inference also leaves its answer in a file and gives the path as `response-file`:
+        // reading that path, written out or through an environment variable, reads the model's answer
+        let mut step_text = Vec::new();
+        st.strings(&mut step_text);
+        if step_text.iter().any(|t| t.contains("outputs.response-file")) {
+            let pat = rx!(r"\$\{\{\s*steps\.([\w-]+)\.outputs\.response-file\s*\}\}");
+            let answer = |id: &str| lv.steps.get(&id.to_lowercase()).and_then(|o| o.get("response")).cloned().unwrap_or_default();
+            for m in pat.find_all(&run.s) {
+                let ts = answer(m.get(1).unwrap_or(""));
+                if !ts.is_empty() {
+                    files.insert(m.as_str().to_string(), ts);
+                }
+            }
+            if let Some(envs) = st.get("env").as_map() {
+                for (k, v) in envs.iter() {
+                    if let Some(m) = pat.find(v.text()) {
+                        let ts = answer(m.get(1).unwrap_or(""));
+                        if !ts.is_empty() {
+                            files.insert(format!("${k}"), ts.clone());
+                            files.insert(format!("${{{k}}}"), ts);
+                        }
+                    }
+                }
+            }
+        }
         let res = {
             let mut host = RunHost { an: self, cx, lv, guard, depth, stack: Vec::new(), workdir, script_dir: None, in_script: None };
             shell::analyze(&run.s, &|off| run.line_of(off), env, &mut host, &cx.file, files)
