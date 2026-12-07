@@ -173,6 +173,28 @@ fn command_only(rhs: &str) -> bool {
     rx!(r"^\S+\s+\S").is_match(rhs) && !rhs.starts_with('"')
 }
 
+/// Whether a double-quoted string is open at the end of the line, given whether one was open at
+/// its start. Single quotes, escapes and comments are respected well enough for prose-like scripts.
+fn quote_open_after(line: &str, mut open: bool) -> bool {
+    let mut single = false;
+    let mut prev = ' ';
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        let before = std::mem::replace(&mut prev, c);
+        match c {
+            '\\' if !single => {
+                chars.next();
+            }
+            '\'' if !open => single = !single,
+            '"' if !single => open = !open,
+            '#' if !open && !single && before.is_whitespace() => break,
+            _ => {}
+        }
+    }
+    // an apostrophe in prose ("don't") must not leave the rest of the script looking quoted
+    open
+}
+
 /// Is tainted text run as code on this line? Piped into a shell or handed to `xargs <command>`
 /// counts wherever it sits; for `eval`, `bash -c`, `python -c` and the like it has to come after
 /// the construct, because text that is only piped in as data is not executed.
@@ -252,6 +274,9 @@ pub fn analyze(
 
     // Delimiter of the heredoc whose body is being read: its lines are text, not commands.
     let mut heredoc: Option<String> = None;
+    // A double-quoted string opened on an earlier line is still open.
+    let mut in_string = false;
+    let mut string_lines = 0usize;
 
     for (idx, (offset, text)) in lines.iter().enumerate() {
         let stripped = text.trim();
@@ -280,18 +305,29 @@ pub fn analyze(
         }
         res.all_taints = merge2(&res.all_taints, &here);
         let mut body: Vec<Taint> = Vec::new();
-        if let Some(hm) = text.contains("<<").then(|| rx!(r#"<<-?\s*['"]?([A-Za-z_]\w*)['"]?"#).find(text)).flatten() {
-            let delim = hm.get(1).unwrap_or("");
+        if let Some(hm) = text.contains("<<").then(|| rx!(r#"<<-?\s*(['"]?)([A-Za-z_]\w*)['"]?"#).find(text)).flatten() {
+            let delim = hm.get(2).unwrap_or("");
+            // a quoted delimiter (<<'EOF') keeps $VAR literal: only ${{ }} reaches the text
+            let literal = !hm.get(1).unwrap_or("").is_empty();
             for (_, nxt) in lines.iter().skip(idx + 1).take(199) {
                 if nxt.trim() == delim {
                     break;
                 }
                 let (d2, v2) = line_taints(host, nxt, ln, &tv, &files, file);
-                body = merge([&body[..], &d2[..], &v2[..]]);
+                body = if literal { merge2(&body, &d2) } else { merge([&body[..], &d2[..], &v2[..]]) };
             }
         }
 
-        let cli = specs::cli_in(text);
+        // a line that begins inside a string opened on an earlier line is text, not a command
+        let textual = in_body || in_string;
+        in_string = quote_open_after(text, in_string);
+        // a string that stays open for this long is more likely a miscount than a string
+        string_lines = if in_string { string_lines + 1 } else { 0 };
+        if string_lines > 80 {
+            in_string = false;
+            string_lines = 0;
+        }
+        let cli = if textual { None } else { specs::cli_in(text) };
         let mut produced: Vec<Taint> = Vec::new();
         let mut agentish = false;
         if let Some(cli) = &cli {
@@ -308,7 +344,7 @@ pub fn analyze(
                 what: None,
             });
             agentish = true;
-        } else if specs::model_api_in(text) {
+        } else if !textual && specs::model_api_in(text) {
             let fed = merge2(&here, &body);
             produced = fed.iter().map(|t| host.agent_hop(t, "a model API", ln)).collect();
             res.agents.push(AgentCall {
@@ -429,7 +465,7 @@ pub fn analyze(
                 file: None,
             });
         }
-        if !via_var.is_empty() && !agentish && !in_body {
+        if !via_var.is_empty() && !agentish && !textual {
             let found: Option<(&'static str, &str)> = if runs_tainted(text, &tv, &files) || command_position(text, &tv) {
                 Some(("shell-exec", "run as a command"))
             } else if rx!(r"\bgh\s+(?:issue|pr)\s+(?:comment|review)\b|\bgh\s+api\b[^\n]*/comments\b").is_match(text) {

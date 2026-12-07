@@ -150,7 +150,7 @@ pub fn cli_in(line: &str) -> Option<String> {
     ))
     .find(line)?;
     let rest = &line[m.end..];
-    if rx!(r"^\s+(--version|-v|-V|--help|-h|update|upgrade|install|doctor|login|logout|mcp|config)\b").is_match(rest) {
+    if rx!(r"^\s+(--version|-v|-V|--help|-h|update|upgrade|install|doctor|login|logout|mcp|config|api|auth|models|session|serve|completion)\b").is_match(rest) {
         return None;
     }
     m.get(1).map(|s| s.to_string())
