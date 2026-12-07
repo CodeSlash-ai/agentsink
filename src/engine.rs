@@ -20,6 +20,8 @@ const MAX_DEPTH: usize = 5;
 /// Key under which a job's file map remembers that the workspace holds a pull request's files.
 const WORKSPACE: &str = "\u{0}workspace";
 const PR_FILES: &str = "files of the pull request's branch";
+const TOLD: &str = "issue or pull request text the agent fetches itself";
+const POINTED: &str = "issue or pull request the agent is pointed at by number";
 
 const FIX_AGENT: &str = "Keep outsiders away from this agent: gate the job on `author_association` being OWNER, MEMBER or COLLABORATOR, or remove the agent's tools, secrets and write permissions and treat what it returns as untrusted.";
 const FIX_CODE: &str = "Never execute model output. Pass it through `env:` and use it as a quoted \"$VAR\" argument, and check it against a fixed allow-list first.";
@@ -617,6 +619,51 @@ impl Analyzer {
         guarded(merge(groups.iter().map(|g| &g[..])), guard)
     }
 
+    /// An agent that is told, or given the tools, to read the issue or pull request itself: no
+    /// attacker text passes through the workflow file, but the agent reads it all the same.
+    /// `text` is everything the step says: its prompt, its tool lists, the prompt file it points at.
+    fn fetched_by_agent(&self, text: &str, name: &str, cx: &Ctx, gate: &Option<String>, ln: usize) -> Option<Taint> {
+        let told = (text.contains("gh") || text.contains("mcp__github"))
+            && rx!(concat!(
+                r"\bgh\s+(?:issue|pr)\s+(?:view|diff|list)\b|\bgh\s+search\s+(?:issues|prs)\b|\bgh\s+api\b[^\n]*/(?:issues|pulls)\b",
+                r"|Bash\(gh(?:[ :*)]|\s+(?:issue|pr|api))",
+                r"|mcp__github__(?:get_issue|get_issue_comments|issue_read|get_pull_request|pull_request_read|list_issues|search_issues)"
+            ))
+            .is_match(text);
+        if told {
+            let how = format!("{name} is told, or given the tools, to read the issue or pull request itself");
+            return self.event_taint(TOLD, how, cx, gate, &cx.file, ln);
+        }
+        let pointed = text.contains("github.event")
+            && rx!(r"github\.event\.(?:issue|pull_request)\.(?:number|html_url)|github\.event\.issue\.pull_request\.url").is_match(text);
+        if pointed {
+            let how = format!("{name} is given the number of the issue or pull request and can look it up");
+            return self.event_taint(POINTED, how, cx, gate, &cx.file, ln);
+        }
+        None
+    }
+
+    /// Text of the repository files a step points its agent at: `prompt-file`, and the command file
+    /// behind a `/name` prompt.
+    fn prompt_files(&self, values: &str) -> String {
+        let mut out = String::new();
+        let mut names: Vec<String> = rx!(r"(?m)^\s*/([\w-]+)").find_all(values).iter().filter_map(|m| m.get(1)).map(|n| format!(".claude/commands/{n}.md")).collect();
+        names.extend(rx!(r"([\w./-]+\.(?:md|txt|prompt|toml|yml|yaml))\b").find_all(values).iter().filter_map(|m| m.get(1)).map(|n| n.to_string()));
+        // only files that are prompts by their place or name, not every file the step mentions
+        names.retain(|n| {
+            let l = n.to_lowercase();
+            ["prompt", "agent", "instruction", ".claude/", "command", "skill"].iter().any(|w| l.contains(w))
+        });
+        for n in names.into_iter().take(12) {
+            let p = self.root.join(n.trim_start_matches("./"));
+            if p.starts_with(&self.root) && std::fs::metadata(&p).map(|m| m.is_file() && m.len() < 200_000).unwrap_or(false) {
+                out.push_str(&std::fs::read_to_string(&p).unwrap_or_default());
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     // --------------------------------------------------------------- findings
 
     fn grade(&self, base: &'static str, t: &Taint, cx: &Ctx, notes: &mut Vec<String>) -> &'static str {
@@ -624,6 +671,10 @@ impl Analyzer {
         if !t.events.is_empty() && t.events.iter().all(|e| expr::FORK_LIMITED.contains(&e.as_str())) {
             sev = sev_shift(sev, -2);
             notes.push("Only reachable through pull_request-type events, where runs from forks get a read-only token and no secrets; it takes someone who can push a branch, or a repository that passes secrets to fork runs.".to_string());
+        }
+        if t.source == POINTED {
+            sev = sev_shift(sev, -1);
+            notes.push("The prompt carries only the number: whether the agent goes on to read the text depends on its instructions and tools.".to_string());
         }
         if !t.events.is_empty() && t.events.iter().all(|e| e == "repository_dispatch") {
             sev = sev_shift(sev, -1);
@@ -1122,6 +1173,20 @@ impl Analyzer {
                 );
             }
         }
+        if !spec.implicit_context && tools {
+            let mut said = String::new();
+            if let Some(m) = with {
+                for (_, v) in m.iter() {
+                    said.push_str(v.text());
+                    said.push('\n');
+                }
+            }
+            let pointed_at = self.prompt_files(&said);
+            said.push_str(&pointed_at);
+            if let Some(t) = self.fetched_by_agent(&said, spec.name, cx, &gate, ln) {
+                fed.push(vec![t]);
+            }
+        }
         if spec.implicit_context {
             let text = format!("{} reads the triggering issue, pull request or comment itself", spec.name);
             if let Some(t) = self.event_taint("issue, pull request or comment text read by the action", text, cx, &gate, &cx.file, ln) {
@@ -1228,7 +1293,14 @@ impl Analyzer {
                 .get(WORKSPACE)
                 .map(|ws| ws.iter().map(|t| t.then(format!("`{}` works in that checkout and reads its files", call.cli), &cx.file, call.line)).collect())
                 .unwrap_or_default();
-            let call_taints = merge2(&call.taints, &from_tree);
+            let mut call_taints = merge2(&call.taints, &from_tree);
+            if call_taints.is_empty() && call.file.is_none() {
+                // nothing flows in through the script: is the agent sent to fetch it?
+                let mut said = step_text.join("\n");
+                let pointed_at = self.prompt_files(&said);
+                said.push_str(&pointed_at);
+                call_taints.extend(self.fetched_by_agent(&said, &format!("`{}`", call.cli), cx, guard, call.line));
+            }
             let mut notes = jc.notes();
             if call.unsafe_flags {
                 notes.push("The agent is started with its permission checks switched off.".to_string());

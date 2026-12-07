@@ -341,5 +341,21 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "p2a_told_to_fetch": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_told_to_fetch_gated": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_pointed_by_number": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
   }
 }
