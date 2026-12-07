@@ -91,7 +91,11 @@ pub fn as_text(findings: &[Finding], stats: &Stats) -> String {
         stats.agent_steps
     ));
     for u in &stats.unresolved {
-        out.push(format!("not followed (not found here, or in another repository): {u}"));
+        if u.starts_with("shell scripts ") {
+            out.push(format!("not followed: {u}"));
+        } else {
+            out.push(format!("not followed (not found here, or in another repository): {u}"));
+        }
     }
     out.join("\n")
 }

@@ -375,6 +375,7 @@ impl Analyzer {
                 eprintln!("WORK {} {}", self.script_work.get(), f.display());
             }
             if self.over_budget() {
+                self.unresolved.borrow_mut().insert(format!("shell scripts called from {} past the script budget (--script-budget)", self.rel(f)));
                 eprintln!(
                     "agentsink: {}: stopped following shell scripts after {} KB of them; findings past that point are not reported (raise with --script-budget KB, 0 for no limit)",
                     self.rel(f),
