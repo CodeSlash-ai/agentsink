@@ -220,10 +220,11 @@ fn item_author(event: &str) -> Option<&'static str> {
 }
 
 /// Did whoever commented write all the text this finding is about? A source such as the issue's
-/// body, or text fetched while the job runs, was written by the author of the issue instead.
+/// body, or text fetched while the job runs, was written by the author of the issue instead, and
+/// an agent action that reads the thread itself reads that author's text too.
 fn commenter_wrote(f: &Finding) -> bool {
     sources(f).iter().all(|s| {
-        s.starts_with("github.event.comment") || s.starts_with("github.event.review") || s.starts_with("issue, pull request or comment text read by")
+        s.starts_with("github.event.comment") || s.starts_with("github.event.review")
     })
 }
 
@@ -455,6 +456,23 @@ fn command_position(text: &[char], word: usize) -> bool {
     })
 }
 
+/// Commands that start another command from their arguments, or read an argument as a program
+/// in their own language.
+const RUNS_ITS_ARGUMENT: [&str; 26] = [
+    "watch", "env", "timeout", "nohup", "nice", "time", "exec", "command", "xargs", "sudo", "setsid", "flock", "stdbuf", "chroot", "ssh",
+    "su", "psql", "mysql", "sqlite3", "jq", "sed", "awk", "perl", "ruby", "php", "find",
+];
+
+/// Is the command that the text before a paste belongs to one that runs its arguments?
+fn wraps_a_command(before: &str) -> bool {
+    let command = before.rsplit(|c| matches!(c, ';' | '|' | '&' | '(' | '{')).next().unwrap_or("");
+    let word = command.split_whitespace().find(|w| {
+        !matches!(*w, "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!") && !rx!(r"^[A-Za-z_][A-Za-z0-9_]*=").is_match(w)
+    });
+    let name = word.unwrap_or("").trim_matches(|c| c == '"' || c == '\'' || c == '\\');
+    RUNS_ITS_ARGUMENT.contains(&name.rsplit('/').next().unwrap_or(""))
+}
+
 /// Second look at what the first pass took for a plain argument: the rest of its line may hand
 /// it to a shell, and the word it is in may be the command itself.
 fn recheck_shell(text: &[char], pastes: &mut [Paste]) {
@@ -464,7 +482,8 @@ fn recheck_shell(text: &[char], pastes: &mut [Paste]) {
         let line: String = text[line_start..line_end].iter().collect();
         let word = (line_start..p.start).rev().find(|&j| text[j].is_whitespace() || matches!(text[j], ';' | '|' | '&' | '(' | '{')).map_or(line_start, |j| j + 1);
         let assigned = rx!(r"^[A-Za-z_][A-Za-z0-9_]*=").is_match(&text[word..p.start].iter().collect::<String>());
-        if runs_its_arguments(&line) || (!assigned && command_position(text, word)) {
+        let before: String = text[line_start..p.start].iter().collect();
+        if runs_its_arguments(&line) || wraps_a_command(&before) || (!assigned && command_position(text, word)) {
             p.around = Around::Unclear;
         }
     }
@@ -925,6 +944,27 @@ fn steps_at<'a>(y: &'a Y, line: usize, out: &mut Vec<&'a Y>) {
     }
 }
 
+/// The steps that come after `step` in the list it is in.
+fn later_steps<'a>(y: &'a Y, step: &Y) -> Option<&'a [Y]> {
+    match y {
+        Y::Map(m) => m.iter().find_map(|(_, v)| later_steps(v, step)),
+        Y::Seq(items, _) => match items.iter().position(|i| std::ptr::eq(i, step)) {
+            Some(at) => Some(&items[at + 1..]),
+            None => items.iter().find_map(|v| later_steps(v, step)),
+        },
+        _ => None,
+    }
+}
+
+/// Does this step push with the credentials the checkout left behind?
+fn pushes(step: &Y) -> bool {
+    let uses = step.get("uses").text().to_lowercase();
+    let actions = ["stefanzweifel/git-auto-commit-action", "ad-m/github-push-action", "peter-evans/create-pull-request", "endbug/add-and-commit"];
+    let mut text = Vec::new();
+    step.strings(&mut text);
+    actions.iter().any(|a| uses.starts_with(a)) || text.iter().any(|t| rx!(r"\bgit\b[^\n;|&]*\bpush\b").is_match(t))
+}
+
 fn persist_credentials(f: &Finding, doc: &Y, lines: &[&str]) -> Option<Suggestion> {
     let mut found = Vec::new();
     steps_at(doc, f.line, &mut found);
@@ -932,6 +972,10 @@ fn persist_credentials(f: &Finding, doc: &Y, lines: &[&str]) -> Option<Suggestio
         [one] => one,
         _ => return None,
     };
+    // a later `git push` in the job works because the token is still there
+    if later_steps(doc, step)?.iter().any(pushes) {
+        return None;
+    }
     let at = f.line - 1;
     let (col, rest) = key_at(lines[at], "uses")?;
     if !rest.to_lowercase().trim_matches(|c| c == '"' || c == '\'').starts_with("actions/checkout") {
@@ -994,6 +1038,7 @@ mod tests {
             suppressed: None,
             confidence: "high",
             order: 0,
+            anchor: String::new(),
         }
     }
 
@@ -1035,6 +1080,15 @@ mod tests {
         let out = fixed("AWI001", 6, wf).unwrap();
         assert!(out.contains("github.event.comment.author_association) && contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.issue.author_association)\n"), "{out}");
         let wf = "on: [issue_comment, workflow_dispatch]\njobs:\n  a:\n    runs-on: ubuntu-latest\n    if: ${{ contains(github.event.comment.body, '/go') }}\n    steps:\n      - uses: x/agent@v1\n";
+        // an agent action that reads the thread itself reads the author's text, whatever the prompt names
+        let thread = "on:\n  issue_comment:\njobs:\n  a:\n    if: github.event.issue.pull_request || contains(github.event.comment.body, '@bot')\n    steps:\n      - uses: x/agent@v1\n";
+        let mut f = finding("AWI001", 7);
+        f.source = "github.event.comment.body".to_string();
+        assert!(commenter_wrote(&f));
+        f.notes = vec!["Also reachable from: `issue, pull request or comment text read by the action`".to_string()];
+        assert!(!commenter_wrote(&f));
+        let s = trust_gate(&f, &yaml::parse(thread).unwrap(), &thread.lines().collect::<Vec<_>>()).unwrap();
+        assert!(s.edits[0].insert[0].ends_with("github.event.comment.author_association) && contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), github.event.issue.author_association))"), "{:?}", s.edits);
         // text the job collects itself, on a timer or from other runs: the event's author did not write it
         let timed = "on:\n  schedule:\n    - cron: '0 0 * * *'\n  issues:\njobs:\n  a:\n    steps:\n      - uses: x/agent@v1\n";
         assert!(fixed("AWI001", 8, timed).is_some());
@@ -1061,7 +1115,7 @@ mod tests {
         let single = "jobs:\n  a:\n    steps:\n      - run: |\n          gh issue comment 1 --body '${{ steps.ai.outputs.text }}'\n          echo 'said: ${{ steps.ai.outputs.text }}'\n";
         let out = fixed("AWI002", 5, single).unwrap();
         assert!(out.contains("          gh issue comment 1 --body \"$TEXT\"\n          echo 'said: '\"$TEXT\"''\n"), "{out}");
-        for line in ["echo \"X=${{ steps.ai.outputs.text }}\" >> \"$GITHUB_ENV\"", "echo \"${{ steps.ai.outputs.text }}\" | bash", "if ${{ steps.ai.outputs.text }}; then echo yes; fi", "\"${{ steps.ai.outputs.text }}\" --help", "A=1 ${{ steps.ai.outputs.text }}", "gh api x --jq '.[] | select(.a == \"${{ steps.ai.outputs.text }}\")'", "python3 -c 'print(${{ steps.ai.outputs.text }})'", "eval ${{ steps.ai.outputs.text }}", "bash -c \"${{ steps.ai.outputs.text }}\"", "n=$(( ${{ steps.ai.outputs.text }} + 1 ))", "[ 1 -eq ${{ steps.ai.outputs.text }} ]", "cat <<EOF\n          ${{ steps.ai.outputs.text }}\n          EOF"] {
+        for line in ["watch -n1 \"${{ steps.ai.outputs.text }}\"", "env \"${{ steps.ai.outputs.text }}\" ./run", "timeout 60 \"${{ steps.ai.outputs.text }}\"", "nohup \"${{ steps.ai.outputs.text }}\"", "A=1 /usr/bin/nice ${{ steps.ai.outputs.text }}", "find . -name \"${{ steps.ai.outputs.text }}\"", "echo \"X=${{ steps.ai.outputs.text }}\" >> \"$GITHUB_ENV\"", "echo \"${{ steps.ai.outputs.text }}\" | bash", "if ${{ steps.ai.outputs.text }}; then echo yes; fi", "\"${{ steps.ai.outputs.text }}\" --help", "A=1 ${{ steps.ai.outputs.text }}", "gh api x --jq '.[] | select(.a == \"${{ steps.ai.outputs.text }}\")'", "python3 -c 'print(${{ steps.ai.outputs.text }})'", "eval ${{ steps.ai.outputs.text }}", "bash -c \"${{ steps.ai.outputs.text }}\"", "n=$(( ${{ steps.ai.outputs.text }} + 1 ))", "[ 1 -eq ${{ steps.ai.outputs.text }} ]", "cat <<EOF\n          ${{ steps.ai.outputs.text }}\n          EOF"] {
             let wf = format!("jobs:\n  a:\n    steps:\n      - run: |\n          {line}\n");
             let at = if line.starts_with("cat") { 6 } else { 5 };
             assert!(fixed("AWI002", at, &wf).is_none(), "{line}");
@@ -1100,6 +1154,14 @@ mod tests {
         let wf = "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/checkout@v4\n        with:\n          ref: x\n          persist-credentials: true\n";
         assert!(fixed("AWI107", 4, wf).unwrap().contains("      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - uses"));
         assert!(fixed("AWI107", 5, wf).unwrap().ends_with("          ref: x\n          persist-credentials: false\n"));
+        // a later step pushes with the token the checkout left
+        for later in ["      - run: |\n          git add -A\n          git push origin HEAD\n", "      - uses: peter-evans/create-pull-request@v6\n"] {
+            let wf = format!("jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n      - run: make\n{later}");
+            assert!(fixed("AWI107", 4, &wf).is_none(), "{later}");
+        }
+        // a push before the checkout, or in another job, does not use its token
+        assert!(fixed("AWI107", 5, "jobs:\n  a:\n    steps:\n      - run: git push\n      - uses: actions/checkout@v4\n      - run: git status\n").is_some());
+        assert!(fixed("AWI107", 4, "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n  b:\n    steps:\n      - run: git push\n").is_some());
         let s = pin_action(&finding("AWI103", 4), &wf.lines().collect::<Vec<_>>()).unwrap();
         assert!(s.edits.is_empty());
         assert_eq!(s.example, ["      - uses: actions/checkout@<full commit SHA> # v4"]);

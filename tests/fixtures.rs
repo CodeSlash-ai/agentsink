@@ -282,7 +282,7 @@ fn baseline_of_a_safe_tree_leaves_new_findings() {
     assert_eq!(doc["stats"]["baseline_known"], 0);
     // SARIF carries the same identity as the JSON report
     let (_, sarif) = cli(&["scan", s(&fix("p2s_cross_job")), "--format", "sarif"]);
-    assert_eq!(json(&sarif)["runs"][0]["results"][0]["partialFingerprints"]["agentsink/v2"], doc["findings"][0]["fingerprint"]);
+    assert_eq!(json(&sarif)["runs"][0]["results"][0]["partialFingerprints"]["agentsink/v3"], doc["findings"][0]["fingerprint"]);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -320,8 +320,10 @@ fn baseline_that_cannot_be_used_stops_the_scan() {
     let bad = dir.join("bad.json");
     std::fs::write(&bad, "not a report").unwrap();
     assert_eq!(cli(&["scan", s(&case), "--baseline", s(&bad)]).0, 2);
-    // a report from before fingerprints were written
-    std::fs::write(&bad, r#"{"findings": [{"rule": "AWI002", "severity": "critical"}]}"#).unwrap();
+    // a report from before fingerprints were written, and one whose fingerprints are of an older kind
+    std::fs::write(&bad, r#"{"fingerprints": 3, "findings": [{"rule": "AWI002", "severity": "critical"}]}"#).unwrap();
+    assert_eq!(cli(&["scan", s(&case), "--baseline", s(&bad)]).0, 2);
+    std::fs::write(&bad, r#"{"findings": [{"rule": "AWI002", "severity": "critical", "fingerprint": "0123456789abcdef"}]}"#).unwrap();
     assert_eq!(cli(&["scan", s(&case), "--baseline", s(&bad)]).0, 2);
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -401,7 +403,9 @@ fn suggested_trust_check_is_one_the_scan_accepts() {
     // the workflow runs on comments and on new issues: one branch for each
     let line = suggestion["edits"][0]["insert"][0].as_str().unwrap();
     assert!(line.starts_with("    if: (github.event_name == 'issue_comment' && contains(fromJSON("), "{line}");
-    assert!(line.contains("github.event.comment.author_association") && line.contains("github.event.issue.author_association"), "{line}");
+    // the action reads the thread itself, so on a comment the issue's author has to be trusted too
+    assert_eq!(line.matches("github.event.comment.author_association").count(), 1, "{line}");
+    assert_eq!(line.matches("github.event.issue.author_association").count(), 2, "{line}");
     apply_suggestion(&dir, suggestion);
 
     assert_eq!(cli(&["scan", s(&dir)]).0, 0);
@@ -497,7 +501,8 @@ fn suggestions_are_printed_only_when_asked_for() {
     let case = fix("p2a_claude_open");
     let (code, text) = cli(&["scan", s(&case), "--min-severity", "info", "--suggest"]);
     assert_eq!(code, 1);
-    assert!(text.contains("\n  suggest: let only owners, members and collaborators of the repository start the job `claude`\n    .github/workflows/main.yml:9\n      +     if: (github.event_name == "), "{text}");
+    assert!(text.contains("\n  suggest: let only owners, members and collaborators of the repository start the job `claude`; on a comment or review"), "{text}");
+    assert!(text.contains("\n    .github/workflows/main.yml:9\n      +     if: (github.event_name == "), "{text}");
     assert!(text.contains("      +       - uses: anthropics/claude-code-action@<full commit SHA> # v1\n"), "{text}");
     assert!(text.contains("      +         with:\n      +           persist-credentials: false\n"), "{text}");
     // without the option, and in the formats that have no place for it, nothing changes
@@ -507,4 +512,64 @@ fn suggestions_are_printed_only_when_asked_for() {
     let (code, sarif) = cli(&["scan", s(&case), "--format", "sarif", "--suggest"]);
     assert_eq!(code, 1);
     assert_eq!(sarif, cli(&["scan", s(&case), "--format", "sarif"]).1);
+}
+
+/// A repository with one workflow, from `tests/baseline_cases`.
+fn one_workflow(dir: &Path, case: &str) -> PathBuf {
+    let repo = dir.join(case);
+    let workflows = repo.join(".github").join("workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("baseline_cases").join(format!("{case}.yml"));
+    std::fs::copy(from, workflows.join("x.yml")).unwrap();
+    repo
+}
+
+/// Scan `head` against the baseline of `base`; the rule and severity of what is reported as new.
+fn new_against(tag: &str, base: &str, head: &str) -> Vec<(String, String)> {
+    let dir = temp_dir(tag);
+    let file = baseline_of(&one_workflow(&dir, base), &dir);
+    let (_, out) = cli(&["scan", s(&one_workflow(&dir, head)), "--baseline", s(&file), "--format", "json", "--fail-on", "never"]);
+    std::fs::remove_dir_all(&dir).ok();
+    let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+    json(&out)["findings"].as_array().unwrap().iter().map(|f| (text(&f["rule"]), text(&f["severity"]))).collect()
+}
+
+#[test]
+fn baseline_does_not_hide_the_same_paste_in_a_new_job() {
+    // the paste in `reply` is gone and a job that can release pastes the same output
+    let new = new_against("baseline-new-job", "new_job_base", "new_job_head");
+    assert!(new.contains(&("AWI002".to_string(), "critical".to_string())), "{new:?}");
+}
+
+#[test]
+fn baseline_does_not_hide_another_command_with_the_same_message() {
+    // `gh issue edit --add-label` became `gh pr merge --admin`: the same words in the report
+    let new = new_against("baseline-other-command", "other_command_base", "other_command_head");
+    assert_eq!(new, [("AWI003".to_string(), "medium".to_string())]);
+    // and the line itself may still move
+    assert!(new_against("baseline-other-command-same", "other_command_head", "other_command_head").is_empty());
+}
+
+#[test]
+fn baseline_does_not_hide_a_job_that_gained_power() {
+    // same agent step, already high: now with contents and packages write and a cloud secret
+    let new = new_against("baseline-more-power", "more_power_base", "more_power_head");
+    assert!(new.contains(&("AWI001".to_string(), "high".to_string())), "{new:?}");
+}
+
+#[test]
+fn suggested_check_on_a_comment_covers_the_thread_the_action_reads() {
+    let dir = temp_dir("suggest-thread");
+    let repo = one_workflow(&dir, "comment_agent_reads_thread");
+    let before = report_of(&repo, true);
+    let finding = live(&before, "AWI001")[0];
+    assert_eq!(finding["source"], "github.event.comment.body");
+    let line = finding["suggestion"]["edits"][0]["insert"][0].as_str().unwrap();
+    assert!(line.starts_with("    if: (github.event.issue.pull_request || contains(github.event.comment.body, '@bot')) && (contains("), "{line}");
+    assert!(line.contains("github.event.comment.author_association") && line.contains("github.event.issue.author_association"), "{line}");
+    apply_suggestion(&repo, &finding["suggestion"]);
+    let after = report_of(&repo, false);
+    assert_eq!(after["stats"]["agent_steps"], before["stats"]["agent_steps"]);
+    assert!(live(&after, "AWI001").is_empty());
+    std::fs::remove_dir_all(&dir).ok();
 }

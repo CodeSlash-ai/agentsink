@@ -79,7 +79,8 @@ pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Findin
         let count = files.len();
         an.run(Some(files));
         ci::scan(&an, &path, count);
-        let findings = an.sorted_findings();
+        let mut findings = an.sorted_findings();
+        baseline::set_anchors(&root, &mut findings);
         return (an, findings);
     }
     // Many workflow files: each thread analyses every n-th one with its own analyzer.
@@ -111,6 +112,7 @@ pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Findin
     }
     // pipeline files of other CI systems (experimental), after the workflows
     ci::scan(&an, &path, files.len());
-    let findings = an.sorted_findings();
+    let mut findings = an.sorted_findings();
+    baseline::set_anchors(&root, &mut findings);
     (an, findings)
 }

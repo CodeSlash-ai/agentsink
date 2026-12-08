@@ -158,6 +158,7 @@ pub fn as_json_with(findings: &[Finding], stats: &Stats, suggestions: &[Option<S
         .collect();
     let v = json!({
         "version": crate::VERSION,
+        "fingerprints": crate::baseline::FINGERPRINTS,
         "stats": stats.to_json(),
         "findings": list,
     });
@@ -207,7 +208,7 @@ pub fn as_sarif(findings: &[Finding]) -> String {
                 "message": {"text": format!("{} Fix: {}{notes}", f.message, f.fix)},
                 "locations": [loc(&f.file, f.line, None)],
                 "codeFlows": [{"threadFlows": [{"locations": f.path.iter().map(|h| json!({"location": loc(&h.file, h.line, Some(&h.text))})).collect::<Vec<_>>()}]}],
-                "partialFingerprints": {"agentsink/v2": f.fingerprint()},
+                "partialFingerprints": {"agentsink/v3": f.fingerprint()},
                 "properties": {"severity": f.severity, "confidence": f.confidence, "security-severity": score(f.severity)},
             });
             if let Some(s) = &f.suppressed {

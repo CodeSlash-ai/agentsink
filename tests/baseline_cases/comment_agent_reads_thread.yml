@@ -1,0 +1,21 @@
+name: Assistant
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+  issues: write
+jobs:
+  assist:
+    runs-on: ubuntu-latest
+    if: github.event.issue.pull_request || contains(github.event.comment.body, '@bot')
+    steps:
+      - uses: actions/checkout@v4
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          allowed_non_write_users: "*"
+          prompt: |
+            Answer: ${{ github.event.comment.body }}
+          claude_args: --allowedTools "Bash,Read,Write,Edit"
+

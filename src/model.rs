@@ -113,6 +113,10 @@ pub struct Finding {
     /// Position of the workflow file that led here, among the files scanned: the earliest one
     /// wins when two reach the same finding, whichever thread got there first.
     pub order: usize,
+    /// Where the sink is, in words that do not move with line numbers: the job it is in and the
+    /// text of its line. Filled in from the files when the scan is over (`baseline::set_anchors`)
+    /// and used only for the fingerprint.
+    pub anchor: String,
 }
 
 impl Finding {
@@ -122,11 +126,21 @@ impl Finding {
     }
     /// Identity of a finding across two scans of a repository (`--baseline`). It leaves out line
     /// numbers, so a line added above does not make the finding a new one, and it leaves out the
-    /// severity, which is compared separately. Two findings can share it (the same paste in two
-    /// steps of one file), so a baseline is matched by count.
+    /// severity, which is compared separately. It holds what a pull request can change without
+    /// changing the rule, file, source or message: the job the sink is in, the text of the sink's
+    /// line, and what that job runs with. Two findings can still share it (the same line twice in
+    /// one job), so a baseline is matched by count.
     pub fn fingerprint(&self) -> String {
+        let power: Vec<&str> = self.notes.iter().filter(|n| n.starts_with("The job runs with:")).map(|n| n.as_str()).collect();
         let mut hash = FNV_OFFSET;
-        for part in [self.rule, self.file.as_str(), self.source.as_str(), without_line_numbers(&self.message).as_str()] {
+        for part in [
+            self.rule,
+            self.file.as_str(),
+            self.source.as_str(),
+            without_line_numbers(&self.message).as_str(),
+            self.anchor.as_str(),
+            power.join("\n").as_str(),
+        ] {
             hash = fnv1a(hash, part.as_bytes());
             hash = fnv1a(hash, &[0]);
         }
@@ -170,6 +184,7 @@ mod tests {
             suppressed: None,
             confidence: "high",
             order: 0,
+            anchor: String::new(),
         }
     }
 
@@ -183,5 +198,15 @@ mod tests {
         // a version in an action reference is not a line number
         assert_ne!(finding(1, "`a/b@v1` is pinned to a tag").fingerprint(), finding(1, "`a/b@v2` is pinned to a tag").fingerprint());
         assert_eq!(fnv1a(FNV_OFFSET, b"a"), 0xaf63_dc4c_8601_ec8c);
+        // another job, another sink line, or a job with more to lose: another finding
+        let mut moved = finding(7, "m");
+        moved.anchor = "release\u{0}x".to_string();
+        assert_ne!(moved.fingerprint(), finding(7, "m").fingerprint());
+        let mut stronger = finding(7, "m");
+        stronger.notes = vec!["The job runs with: token with write access to contents.".to_string()];
+        assert_ne!(stronger.fingerprint(), finding(7, "m").fingerprint());
+        let mut other_note = finding(7, "m");
+        other_note.notes = vec!["Also reachable from: `x`".to_string()];
+        assert_eq!(other_note.fingerprint(), finding(7, "m").fingerprint());
     }
 }

@@ -68,10 +68,12 @@ change: a file and line, then the lines to take out there (`-`) and the lines to
 - AWI001 on a job that nothing guards: an `if:` on `author_association`, written for the events the
   workflow runs on (triggers an outsider cannot fire keep running) and joined to an `if:` the job
   already has with `&&`. On a comment or review, when the agent also reads the issue or pull
-  request under it, the condition asks for both the commenter and that item's author.
+  request under it (the prompt names it, the job fetches it, or the agent action reads the thread
+  itself), the condition asks for both the commenter and that item's author.
 - AWI002 where the text is pasted by `${{ }}` into a `run:` script or into `actions/github-script`:
   the expression moves to `env:` and the script reads `"$NAME"` or `process.env.NAME`.
-- AWI107: `persist-credentials: false` on the checkout.
+- AWI107: `persist-credentials: false` on the checkout, unless a later step of the job pushes
+  (`git push`, or an action that commits or opens a pull request) and so needs the token.
 - AWI103: the `uses:` line with the place for a commit SHA left open. agentsink does not use the
   network, so it does not look the SHA up.
 
@@ -80,7 +82,7 @@ finding keeps its `fix:` line alone. The `if:` is passed through the same code t
 a job is guarded, so agentsink does not suggest a check it would not accept itself. An expression is
 moved only where the quoting around it is understood: not inside a here-document, backquotes or a
 folded block (`run: >`), not on a command that reads its arguments as a program (`eval`, `bash -c`,
-`jq`, arithmetic, a pipe into a shell), not where it is the command itself, not in a PowerShell
+`jq`, `env`, `timeout`, `xargs`, arithmetic, a pipe into a shell), not where it is the command itself, not in a PowerShell
 step, and not where the text was pasted as JavaScript code rather than into a string. A script that
 writes `$GITHUB_ENV`, or JavaScript that starts programs or evaluates text, gets no suggestion: the
 variable could go the same way. The `if:` is only suggested for text that the author of the event
@@ -194,13 +196,16 @@ Both scans read the whole repository, never only the changed files: an edit to a
 paths through workflows that did not change. With a baseline the scan still runs in full; findings
 that are in the baseline are left out of the report and of the exit code, and one line says how many.
 
-A finding is the same finding when its rule, file, source and what the text reaches are the same.
-Line numbers are not part of that, so a line added above does not make everything new. A finding
+A finding is the same finding when its rule, file, source and what the text reaches are the same,
+and so are the job the sink is in, the text of the sink's line (runs of digits apart) and what that
+job runs with (its token's write access and its secrets). Line numbers are not part of that, so a
+line added above does not make everything new; the same paste in a new job, another command on the
+line, or a job that gained permissions or secrets does. A finding
 that is more severe than it was in the baseline counts as new, and so does a second copy of a known
 one and one whose trust check is gone. In a JSON report this identity is the `fingerprint` of each
 finding; in SARIF it is the `partialFingerprints` entry. Write the baseline with the same
 `--min-severity` and `--show-guarded` as the scan that reads it. A baseline that cannot be read, or
-that an older version wrote without fingerprints, ends the scan with exit code 2.
+that another version wrote with fingerprints of a different kind, ends the scan with exit code 2.
 
 The workflow runs on `pull_request`, where a pull request from a fork gets a read-only token and no
 secrets. That is why the results are annotations (`--format github`) and not a comment: the job
