@@ -290,6 +290,10 @@ that copies the author's association into an output or the prompt and names no r
 See [bench/COMPARISON.md](bench/COMPARISON.md) for runs against thirteen other open-source scanners,
 with their caveats.
 
+The labelled cases can be run against any scanner: [bench/suite/](bench/suite/README.md) lists them,
+says what each one shows, and has a small runner that prints how often a tool flags a vulnerable
+workflow and leaves its fixed twin alone.
+
 ## Development
 
 ```
@@ -297,6 +301,7 @@ cargo build --release
 cargo test --test fixtures             # the labelled cases
 cargo test --lib                       # unit tests
 ./target/release/agentsink-bench cases # fixture table; add other scanners with --tool
+python3 -I bench/suite/gen_cases.py     # after adding a fixture: rebuild bench/suite/cases.json
 ```
 
 The source is in `src/`: `yaml.rs` (loading with line numbers), `expr.rs` (`${{ }}` and `if:`),
