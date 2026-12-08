@@ -172,7 +172,23 @@ steps:
 - Commit messages read with `git log`, as a low-trust source (two levels down): outside
   contributors wrote some of them.
 - An agent that handles a dependency bot's pull requests in a job that can approve or merge: the
-  pull request quotes release notes written upstream.
+  pull request quotes release notes written upstream. The bot may be picked in an earlier job.
+- Text gathered into a file by a group of commands (`{ ...; } >> prompt.md`), by a `jq` program
+  that runs over several lines, or by `actions/github-script` (`fs.writeFileSync`), and files a
+  converter makes from those (`--input a.json --output b.json`). A prompt file that names such a
+  file sends the agent to it.
+- A prompt assembled as one string over several lines (`prompt="...` to the closing quote).
+- A script that branches on its first argument (`case "$1" in prepare) ... run) ...`) is read one
+  subcommand at a time, with the files one call leaves for the next.
+- Logs of earlier workflow runs (`gh run view --log`). On a timer, they count as outsider text when
+  the workflow they come from can be started by an issue or a pull request, not when it only runs on
+  a timer or by hand; when the job does not say which workflow, the finding is one level lower.
+- An agent started with a GitHub MCP server (`@modelcontextprotocol/server-github`,
+  `github-mcp-server`): it can read the issue itself.
+- A program that starts a command with an agent's permission mode (`danger-full-access`,
+  `bypassPermissions`) without naming a known agent, and a project's own binary started the way
+  agents are (`"$AGENT_BIN" --model ... < prompt`), one level lower because its tools are unknown.
+- A helper that lists discussions, issues or pull requests through the GraphQL API and prints them.
 
 ## What lowers or removes a finding
 
@@ -204,6 +220,23 @@ steps:
   presence and also runs when the author pushes commits or edits the text gets no reduction.
 - Text that arrives with a push, and counters, costs and run states among an agent's outputs.
 - A job whose only secret is the model API key and whose token is read-only is rated medium, not high.
+- A job that insists a needed job succeeded (`always() && needs.check.result == 'success'`) inherits
+  that job's check. Inside an `||` it does not.
+- A check two jobs back: a job that needs a job that went past a home-made authorisation check.
+- An approval environment: `environment:` named for it (`external-contributor`, `manual-approval`)
+  or on a job named for approving. One level down with a note, because the environment's protection
+  rules are not in the repository. An environment named after what the job does (`pr-review`) is not one.
+- A step that works out whether the pull request comes from this repository, when the agent step
+  only runs on its output.
+- A label the job refuses (`!contains(labels, 'skip')`) is not a label it waits for.
+- Agents that cannot act, one level down each: Claude Code with `Bash`, `Write` and `Edit` in
+  `--disallowedTools` (this holds in an outsider's checkout too), or with a shell limited to
+  commands that read (`Bash(gh issue view:*)`); opencode with edits denied and the shell denied or
+  limited (`OPENCODE_PERMISSION`); Codex Action with a `permission-profile` that a TOML file in the
+  repository defines as read-only with no network; `--sandbox read-only` passed as list items from
+  a Python or JavaScript program.
+- A `gh` command elsewhere in the step does not make an agent "told to fetch" when its tool
+  allow-list has no `gh`.
 
 ## Limits
 
@@ -218,12 +251,14 @@ steps:
 - Shell reading is line-based. It does not understand functions or loops over data.
 - Issues listed from another repository (`--repo "$OTHER"`) are not assumed to be open to outsiders.
 - A check done inside a called script (a permission lookup, a fork test) is not seen.
-- In `actions/github-script`, `context.payload` and API reads are followed into `core.setOutput` and
-  `return` only, not into files the script writes.
+- In `actions/github-script`, `context.payload` and API reads are followed into `core.setOutput`,
+  `return` and files written with a fixed path, not further.
 - A workflow that drives megabytes of shell reaches the script budget (`--script-budget`): from
   there on only the scripts the workflow calls directly are read. The report says when this happens.
-- Agents started through a wrapper the scanner does not know (a project's own binary, a command
-  named in a repository variable) are not seen.
+- Agents started through a wrapper the scanner does not know are seen only by the two signs above
+  (an agent's permission mode, or a binary given a model and a prompt). Others are missed.
+- A Python or JavaScript program called from several jobs is not split by subcommand the way a shell
+  script is: a finding in it can carry the permissions of the wrong job.
 - A gh-aw finding rates what the agent may ask for. It does not weigh that system's own output
   sanitising and threat-detection pass.
 - A file written in one job and downloaded as an artifact in another is not followed.
