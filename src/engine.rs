@@ -489,6 +489,7 @@ impl Analyzer {
             suppressed: None,
             confidence: if answered { "high" } else { "medium" },
             order: self.origin.get(),
+            anchor: String::new(),
         });
     }
 
@@ -534,6 +535,7 @@ impl Analyzer {
             suppressed: None,
             confidence: "medium",
             order: self.origin.get(),
+            anchor: String::new(),
         });
     }
 
@@ -1208,6 +1210,7 @@ impl Analyzer {
             suppressed: if open.is_empty() { t.guard.clone() } else { None },
             confidence,
             order: self.origin.get(),
+            anchor: String::new(),
         };
         self.keep(f);
     }

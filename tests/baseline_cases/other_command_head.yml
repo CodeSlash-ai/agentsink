@@ -1,0 +1,28 @@
+name: Bot
+on:
+  issues:
+    types: [opened]
+permissions:
+  issues: write
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Ask the model
+        id: ask
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          REQ=$(jq -n --arg u "$ISSUE_BODY" '{model:"gpt-4o-mini",messages:[{role:"user",content:$u}]}')
+          ANSWER=$(curl -sS https://api.openai.com/v1/chat/completions -H "Authorization: Bearer $OPENAI_API_KEY" -d "$REQ" | jq -r ".choices[0].message.content")
+          echo "text=$ANSWER" >> "$GITHUB_OUTPUT"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ANSWER: ${{ steps.ask.outputs.text }}
+        run: |
+          gh pr merge "$ANSWER" --admin --squash
