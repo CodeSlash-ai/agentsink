@@ -1,5 +1,8 @@
 name: agentsink
 description: Trace attacker-controlled text through AI agents in your GitHub Actions workflows.
+branding:
+  icon: shield
+  color: red
 inputs:
   path:
     description: Repository path to scan

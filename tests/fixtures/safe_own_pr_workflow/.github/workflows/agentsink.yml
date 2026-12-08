@@ -17,7 +17,7 @@ jobs:
           path: head
           persist-credentials: false
       - name: Install agentsink
-        run: cargo install --locked --git https://github.com/CodeSlash-ai/agentsink --bin agentsink
+        run: cargo install --locked --git https://github.com/CodeSlash-ai/agentsink --tag v0.3.0 --bin agentsink
       - name: Scan the base branch
         run: agentsink scan base --format json --output base.json --fail-on never
       - name: Scan the pull request

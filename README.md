@@ -150,7 +150,7 @@ permissions:
   security-events: write
 steps:
   - uses: actions/checkout@v4
-  - uses: CodeSlash-ai/agentsink@main
+  - uses: CodeSlash-ai/agentsink@v0.3.0   # or the full commit SHA of that tag
     with:
       fail-on: high
   - uses: github/codeql-action/upload-sarif@v3
@@ -185,7 +185,7 @@ jobs:
           path: head
           persist-credentials: false
       - name: Install agentsink
-        run: cargo install --locked --git https://github.com/CodeSlash-ai/agentsink --bin agentsink
+        run: cargo install --locked --git https://github.com/CodeSlash-ai/agentsink --tag v0.3.0 --bin agentsink
       - name: Scan the base branch
         run: agentsink scan base --format json --output base.json --fail-on never
       - name: Scan the pull request

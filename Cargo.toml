@@ -1,12 +1,15 @@
 [package]
 name = "agentsink"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Traces attacker-controlled text through AI agents in GitHub Actions workflows to the privileged steps that trust their output."
 license = "MIT"
 repository = "https://github.com/CodeSlash-ai/agentsink"
 readme = "README.md"
+keywords = ["security", "github-actions", "ai-agents", "prompt-injection", "sarif"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = ["bench/corpus-public*", "bench/out", ".claude"]
 
 [dependencies]
 yaml-rust2 = { version = "=0.8.1", default-features = false }

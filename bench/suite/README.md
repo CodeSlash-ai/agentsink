@@ -149,7 +149,7 @@ are scored: 36 against a safe twin and 15 against a reportable one. The 25 pairs
 
 ## Reference result
 
-agentsink 0.2.0 (the version in `Cargo.toml`), built from this repository, 8 December 2026:
+agentsink 0.3.0 (the version in `Cargo.toml`), built from this repository, 8 December 2026:
 
 ```
 python3 -I bench/suite/run.py --tool agentsink
@@ -157,9 +157,9 @@ python3 -I bench/suite/run.py --tool agentsink
 
 | Cases                               | Count | Flagged | Not flagged | Errors |
 |-------------------------------------|-------|---------|-------------|--------|
-| vulnerable (flagged = caught)       | 85    | 85      | 0           | 0      |
+| vulnerable (flagged = caught)       | 88    | 88      | 0           | 0      |
 | safe (flagged = false alarm)        | 65    | 0       | 65          | 0      |
-| reportable (not counted either way) | 43    | 0       | 43          | 0      |
+| reportable (not counted either way) | 48    | 0       | 48          | 0      |
 
 | Pairs       | vulnerable + safe | vulnerable + reportable | all |
 |-------------|-------------------|-------------------------|-----|
