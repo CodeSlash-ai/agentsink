@@ -1,0 +1,31 @@
+name: Assistant
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+  issues: write
+jobs:
+  assist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look up the commenter's standing
+        id: standing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.event.comment.user.login }}
+        run: |
+          perm=$(gh api "/repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" --jq '.permission' 2>/dev/null || echo "")
+          case "$perm" in
+            admin|maintain|write) echo "standing=trusted" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Only people with write access may ask."; exit 1 ;;
+          esac
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          allowed_non_write_users: "*"
+          prompt: |
+            The requester is ${{ steps.standing.outputs.standing }}.
+            Answer this comment: ${{ github.event.comment.body }}
+          claude_args: --allowedTools "Bash,Read,Write,Edit"

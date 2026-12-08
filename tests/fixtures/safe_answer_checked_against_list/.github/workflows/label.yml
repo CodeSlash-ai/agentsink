@@ -1,0 +1,69 @@
+name: Team label
+on:
+  issues:
+    types: [opened]
+permissions:
+  issues: write
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ask the model for a team
+        id: classify
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          set -euo pipefail
+          PROMPT="Pick one team label for this issue.
+
+          1. Team/Login
+             Use for: sign-in, sessions.
+          2. Team/Storage
+             Use for: files and backups.
+
+          - If you cannot tell, answer none.
+
+          Title: $ISSUE_TITLE
+          Body: $ISSUE_BODY"
+
+          DATA=$(jq -n --arg prompt "$PROMPT" '{
+            model: "claude-haiku-4-5",
+            max_tokens: 50,
+            messages: [{role: "user", content: $prompt}]
+          }')
+
+          RESPONSE=$(curl -s --fail https://api.anthropic.com/v1/messages \
+            -H "Content-Type: application/json" \
+            -H "x-api-key: $ANTHROPIC_API_KEY" \
+            -H "anthropic-version: 2023-06-01" \
+            -d "$DATA")
+
+          label=$(echo "$RESPONSE" | jq -r '.content[0].text' | tr -d '\n')
+
+          valid_labels=(
+            "Team/Login"
+            "Team/Storage"
+          )
+
+          is_valid=false
+          for valid in "${valid_labels[@]}"; do
+            if [[ "$label" == "$valid" ]]; then
+              is_valid=true
+              break
+            fi
+          done
+
+          if [[ "$is_valid" == "true" ]]; then
+            echo "label=$label" >> "$GITHUB_OUTPUT"
+          else
+            echo "No team label matched. Skipping."
+            echo "label=" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Add the label
+        if: steps.classify.outputs.label != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.addLabels({ ...context.repo, issue_number: context.issue.number, labels: ['${{ steps.classify.outputs.label }}'] });

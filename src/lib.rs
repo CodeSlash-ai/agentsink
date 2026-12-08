@@ -8,6 +8,7 @@ pub mod expr;
 pub mod ghaw;
 pub mod model;
 pub mod omap;
+pub mod pins;
 pub mod report;
 pub mod scripts;
 pub mod shell;

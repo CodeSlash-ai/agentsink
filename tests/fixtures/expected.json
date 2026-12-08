@@ -883,5 +883,37 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "safe_answer_checked_against_list": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2s_answer_checked_loosely": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "safe_step_switched_off": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2s_step_switched_on": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "p2a_permission_lookup_only_feeds_prompt": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_permission_lookup_stops_the_job": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

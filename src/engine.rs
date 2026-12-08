@@ -58,6 +58,8 @@ pub struct JobCtx {
     pub secrets: BTreeSet<String>,
     /// Everything the job's steps say, for finding the prompt files they render or point at.
     pub text: String,
+    /// Environment variables the workflow or the job sets to a fixed value that no step changes.
+    pub consts: Vec<(String, String)>,
 }
 
 impl JobCtx {
@@ -1331,7 +1333,23 @@ impl Analyzer {
         if let Some(cs) = call_secrets {
             secrets.extend(cs.iter().cloned());
         }
-        let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone(), text: strings.join("\n") };
+        // `env: USE_AI: false` at the top, and a step with `if: env.USE_AI == 'true'`: switched off
+        let mut consts: Vec<(String, String)> = Vec::new();
+        for level in [wf.get("env"), job.get("env")] {
+            if let Some(map) = level.as_map() {
+                for (k, v) in map.iter() {
+                    consts.retain(|(n, _)| n != k);
+                    let val = v.text();
+                    if !val.contains("${{") && matches!(v, Y::Str(_) | Y::Bool(_)) {
+                        consts.push((k.to_string(), val.to_string()));
+                    }
+                }
+            }
+        }
+        if strings.iter().any(|s| s.contains("GITHUB_ENV")) {
+            consts.retain(|(n, _)| !strings.iter().any(|s| s.contains("GITHUB_ENV") && s.contains(n.as_str())));
+        }
+        let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone(), text: strings.join("\n"), consts };
         // run logs the job reads, or sends an agent to read: which workflow's? Its name is looked
         // for where a name can stand: the command, a variable, a matrix value, the prompt (not in
         // the names of steps, which can say anything)
@@ -1394,6 +1412,8 @@ impl Analyzer {
                     (s.contains("ollaborator") || s.contains("collaborators/"))
                         && rx!(r"getCollaboratorPermissionLevel|collaborators/[^\s\x22']+/permission|checkCollaborator\b").is_match(s)
                 })
+                .then(|| lookup_gates(job))
+                .unwrap_or(false)
                 .then(|| "a collaborator-permission check inside the job".to_string())
         });
         if cx.soft.is_none() {
@@ -1625,7 +1645,17 @@ impl Analyzer {
     }
 
     fn step(&self, st: &Y, cx: &Ctx, lv: &mut Level, files: &mut TMap, jc: &JobCtx, depth: usize) {
-        let guard = cx.guard.clone().or_else(|| expr::trust_gate(st.get("if").text(), &trigger_set(&cx.triggers)));
+        // a step whose `if:` requires an environment variable to have a value the workflow never gives it
+        let switched_off = || {
+            expr::requirements(st.get("if").text()).iter().find_map(|t| {
+                let m = rx!(r"^env\.(\w+)\s*(==|!=)\s*'([^']*)'$").find(t)?;
+                let (name, lit) = (m.get(1)?, m.get(3)?);
+                let (_, val) = jc.consts.iter().find(|(n, _)| n == name)?;
+                let holds = val.eq_ignore_ascii_case(lit) == (m.get(2) == Some("=="));
+                (!holds && matches!(st.get("env").get(name), Y::Null)).then(|| format!("`env.{name}` is fixed to '{val}' in this workflow, so this step never runs"))
+            })
+        };
+        let guard = cx.guard.clone().or_else(switched_off).or_else(|| expr::trust_gate(st.get("if").text(), &trigger_set(&cx.triggers)));
         // A step that checks who is asking (or that a trust condition guards) vouches for the steps
         // whose own `if:` leans on its outputs, and so on down the chain.
         let step_if = st.get("if").text();
@@ -1643,8 +1673,12 @@ impl Analyzer {
             let own_gate = expr::trust_gate(step_if, &trigger_set(&cx.triggers)).is_some() || rx!(r"head\.repo\.fork\s*==\s*false").is_match(step_if);
             // only a real question about the person counts here: a permission lookup, the author's
             // association, an approval check (a bot filter or a quota is not one)
+            // and only when the answer is compared with something: a step that copies the
+            // association into an output or the prompt, and names no role, tests nothing
+            let names_role = text.iter().any(|t| rx!(r"\b(?:OWNER|MEMBER|COLLABORATOR|CONTRIBUTOR)\b|\b(?:admin|write|maintain|triage)\b").is_match(t));
             let asks = text.iter().any(|t| {
-                rx!(r"getCollaboratorPermissionLevel|collaborators/[^\s\x22']+/permission|checkCollaborator\b|author_association|check-approval").is_match(t)
+                rx!(r"check-approval").is_match(t)
+                    || (names_role && rx!(r"getCollaboratorPermissionLevel|collaborators/[^\s\x22']+/permission|checkCollaborator\b|author_association").is_match(t))
             });
             // or the step works out whether the pull request comes from this repository
             let same_repo = text.iter().any(|t| {
@@ -2498,4 +2532,50 @@ impl<'a> shell::Host for RunHost<'a> {
         }
         scripts::follow(self, text, line, vars, files, here)
     }
+}
+
+/// Can the permission lookup in this job stop anything? A step that only fetches the answer, to
+/// print it or to hand it to the prompt, is not a check: the lookup counts when its step can fail
+/// on the answer, when a later `if:` or a job output reads what it found, or when it is an action
+/// whose inner workings are not in view.
+fn lookup_gates(job: &Y) -> bool {
+    let Some(steps) = job.get("steps").as_seq() else { return true };
+    let ifs: Vec<&str> = steps.iter().map(|st| st.get("if").text()).collect();
+    let mut exported = Vec::new();
+    job.get("outputs").strings(&mut exported);
+    let mut found = false;
+    for st in steps {
+        let mut text = Vec::new();
+        st.strings(&mut text);
+        if !text.iter().any(|s| rx!(r"getCollaboratorPermissionLevel|collaborators/[^\s\x22']+/permission|checkCollaborator\b").is_match(s)) {
+            continue;
+        }
+        found = true;
+        let stops = text.iter().any(|s| rx!(r"\bexit\s+[1-9$\x22]|core\.setFailed|process\.exit\(\s*[1-9]|\bthrow\s|sys\.exit\(|\breturn\s+1\b").is_match(s));
+        let uses = st.get("uses").text().to_lowercase();
+        let opaque = !uses.is_empty() && !uses.starts_with("actions/github-script");
+        let id = st.get("id").text().to_lowercase();
+        let read_later = !id.is_empty() && {
+            let needle = format!("steps.{id}.");
+            ifs.iter().chain(exported.iter()).any(|c| c.to_lowercase().contains(&needle))
+        };
+        let through_env = text.iter().any(|s| s.contains("GITHUB_ENV")) && ifs.iter().any(|c| c.contains("env."));
+        // or what it found picks the tools the agent gets (`--allowedTools "Read${{ steps.trust.outputs.more }}"`)
+        let picks_tools = !id.is_empty() && {
+            let needle = format!("steps.{id}.");
+            let mut all = Vec::new();
+            for other in steps {
+                other.get("with").strings(&mut all);
+            }
+            all.iter().any(|v| v.to_lowercase().contains(&needle) && rx!(r"(?i)allowed.?tools|disallowed|--tools\b|sandbox|permission-mode|extra-rules").is_match(v))
+                || steps.iter().any(|other| {
+                    other.get("with").as_map().map(|m| m.iter().any(|(k, v)| v.text().to_lowercase().contains(&needle) && rx!(r"(?i)tools|rules|sandbox|permission").is_match(k))).unwrap_or(false)
+                })
+        };
+        if stops || opaque || read_later || through_env || picks_tools {
+            return true;
+        }
+    }
+    // no step holds it (a called workflow's inputs, say): not in view, so given the benefit
+    !found
 }

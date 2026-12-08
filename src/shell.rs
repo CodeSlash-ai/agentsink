@@ -334,7 +334,7 @@ fn command_only(rhs: &str) -> bool {
 
 /// Whether a double-quoted string is open at the end of the line, given whether one was open at
 /// its start. Single quotes, escapes and comments are respected well enough for prose-like scripts.
-fn quote_open_after(line: &str, mut open: bool) -> bool {
+pub(crate) fn quote_open_after(line: &str, mut open: bool) -> bool {
     let mut single = false;
     let mut prev = ' ';
     let mut chars = line.chars().peekable();
@@ -487,6 +487,8 @@ pub fn analyze(
     // block's alternative part (after `else`, in a `case` branch, in `|| { }`), where a value
     // given to a variable is one of several it may end up with.
     let mut blocks: Vec<bool> = Vec::new();
+    // variables the script has compared with a fixed list: no one's choice of text where that held
+    let pins = crate::pins::pinned(&lines);
 
     for (idx, (offset, text)) in lines.iter().enumerate() {
         let stripped = text.trim();
@@ -526,6 +528,13 @@ pub fn analyze(
                 } else {
                     blocks.push(first == "case");
                 }
+            }
+        }
+        let mut set_aside: Vec<(String, Vec<Taint>)> = Vec::new();
+        for var in &pins[idx] {
+            if let Some(ts) = tv.get(var).cloned().filter(|ts| !ts.is_empty()) {
+                tv.insert(var.clone(), Vec::new());
+                set_aside.push((var.clone(), ts));
             }
         }
         let ln = line_of(*offset);
@@ -837,6 +846,11 @@ pub fn analyze(
             };
             if let Some((kind, detail)) = found {
                 res.sinks.push(Sink { kind, line: ln, detail: detail.into(), taints: via_var.clone(), file: None });
+            }
+        }
+        for (var, ts) in set_aside {
+            if tv.get(&var).map(|cur| cur.is_empty()).unwrap_or(false) {
+                tv.insert(var, ts);
             }
         }
     }
