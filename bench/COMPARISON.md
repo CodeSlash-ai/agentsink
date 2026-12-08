@@ -347,8 +347,8 @@ hand was no longer seen); those two are reported again. Of three new medium find
 false alarm behind a check the scanner does not parse. The remaining changes were low, informational or guarded
 and judged right, except one allow-list holding `gh api` that still gets a discount it should not.
 
-Speed on the same corpus: the slowest scan of a full pass, re-timed on its own, takes under 0.9 seconds with
-default threads.
+Speed on the same corpus: the slowest scans of a full pass, re-timed on their own, take under one second with
+default threads. The checks added in this round cost 8 to 25 percent more CPU on the heaviest repositories.
 
 The directions added after this review (section 5's last rows, plus AWI004, AWI005 and AWI111) were each read by
 a separate validator agent against real hits. All eleven said to keep them with changes, and several said the first
