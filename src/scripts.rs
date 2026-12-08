@@ -183,6 +183,40 @@ pub struct Summary {
     /// Lists discussions, issues or pull requests with their text through the GraphQL API and
     /// prints what it found: its output is what anyone wrote there.
     pub prints_stored: bool,
+    /// What the program does that a reviewer would otherwise do: approve or merge a pull
+    /// request, push commits (in that order of weight).
+    pub lands: BTreeSet<&'static str>,
+    /// Where the weightiest of those is done: file and line.
+    pub lands_at: Option<(PathBuf, usize)>,
+}
+
+const LANDS: [&str; 3] = ["approves a pull request", "merges a pull request", "pushes commits"];
+
+/// Approving or merging a pull request, or pushing commits, in program code: the line and what
+/// it does, the weightiest first. Comments and docstrings, which describe these, are skipped.
+fn landing(text: &str) -> Vec<(&'static str, usize)> {
+    if !has(text, &["APPROVE", "--approve", "merge", "Merge", "push"]) {
+        return Vec::new();
+    }
+    let picked = Picked::of(text, &["APPROVE", "--approve", "merge", "Merge", "push"]);
+    let mut out = Vec::new();
+    let checks: [(&'static str, &crate::rx::Rx); 3] = [
+        (LANDS[0], rx!(r#"["']APPROVE["']|\bevent\s*=\s*["']?APPROVE\b|["']--approve["']|\bgh\s+pr\s+review\b[^\n]*--approve"#)),
+        (
+            LANDS[1],
+            rx!(concat!(
+                r#"pulls/[^\s"'()]*/merge\b|\bpulls\.merge\(|enablePullRequestAutoMerge|\bmergePullRequest\b"#,
+                r#"|\b(?:pr|pull|pull_request|pullrequest)\.merge\(|["']gh["']\s*,\s*["']pr["']\s*,\s*["']merge["']|\bgh\s+pr\s+merge\b"#
+            )),
+        ),
+        (LANDS[2], rx!(r#"\bgit\s+push\b|["']git["'][^\n]*["']push["']|\b(?:origin|remote)\.push\("#)),
+    ];
+    for (what, pat) in checks {
+        if let Some(m) = pat.find(&picked.text) {
+            out.push((what, picked.line(m.start)));
+        }
+    }
+    out
 }
 
 fn local_imports(path: &Path, text: &str) -> Vec<PathBuf> {
@@ -427,6 +461,11 @@ fn summary_of_text(path: &Path, text: String) -> (Summary, Vec<PathBuf>) {
     if s.writes_output {
         s.output_names = answer_outputs(&text);
     }
+    let lands = landing(&text);
+    if let Some((_, line)) = lands.first() {
+        s.lands_at = Some((path.clone(), *line));
+    }
+    s.lands = lands.into_iter().map(|(w, _)| w).collect();
 
     (s, local_imports(&path, &text))
 }
@@ -477,6 +516,12 @@ fn with_imports((mut s, imports): (Summary, Vec<PathBuf>), index: &Index, seen: 
         s.reads_event |= sub.reads_event;
         s.prints_stored |= sub.prints_stored;
         s.acts |= sub.acts;
+        // the place shown is that of the weightiest thing done, here or in what is imported
+        let top = |l: &BTreeSet<&'static str>| LANDS.iter().position(|w| l.contains(w)).unwrap_or(LANDS.len());
+        if sub.lands_at.is_some() && top(&sub.lands) < top(&s.lands) {
+            s.lands_at = sub.lands_at.clone();
+        }
+        s.lands.extend(sub.lands.iter().copied());
         s.framework |= sub.framework && sub.agent.is_some();
         if s.exec_sink.is_none() {
             s.exec_sink = sub.exec_sink;
@@ -1418,6 +1463,9 @@ fn program(
     out: &mut Nested,
 ) {
     let s = summary_for(path, &host.an.index, sub);
+    if s.agent.is_none() && !s.lands.is_empty() {
+        acted_on(host, &s, rel, line, vars, passed, stdin, caller, out);
+    }
     if s.agent.is_none() {
         if s.prints_stored {
             let an = host.an;
@@ -1433,6 +1481,49 @@ fn program(
     }
     host.an.note_script(rel);
     program_from(host, &s, rel, line, vars, passed, stdin, caller, out, 0);
+}
+
+/// A program that starts no agent but is handed an agent's answer and approves, merges or pushes:
+/// the answer decides what it does. With a credential of the step's own (a personal or app
+/// token, not the job's GITHUB_TOKEN) that the program reads, it acts as a maintainer.
+#[allow(clippy::too_many_arguments)]
+fn acted_on(host: &mut RunHost, s: &Summary, rel: &str, line: usize, vars: &TMap, passed: &[Vec<Taint>], stdin: &[Taint], caller: &str, out: &mut Nested) {
+    let Some((file, at)) = &s.lands_at else { return };
+    let mut fed: Vec<Vec<Taint>> = Vec::new();
+    for name in &s.env_read {
+        if let Some(ts) = vars.get(name) {
+            fed.push(ts.iter().filter(|t| t.via_agent).map(|t| t.then(format!("read by {rel} from environment variable {name}"), caller, line)).collect());
+        }
+    }
+    if s.args {
+        fed.extend(passed.iter().map(|g| g.iter().filter(|t| t.via_agent).cloned().collect()));
+    }
+    if s.stdin {
+        fed.push(stdin.iter().filter(|t| t.via_agent).map(|t| t.then(format!("piped into {rel}"), caller, line)).collect());
+    }
+    let taints = merge(fed.iter().map(|g| &g[..]));
+    if taints.is_empty() {
+        return;
+    }
+    let what: Vec<&str> = LANDS.iter().copied().filter(|w| s.lands.contains(w)).collect();
+    let said = match what.split_last() {
+        Some((last, [])) => last.to_string(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => return,
+    };
+    let cred = host.creds.iter().find(|c| s.env_read.contains(*c));
+    let where_ = host.an.rel(file);
+    let shown = if where_ == rel { rel.to_string() } else { format!("{where_} (run by {rel})") };
+    let detail = match cred {
+        Some(c) => format!("what decides how {shown} acts, and it {said} with the credential in {c}"),
+        None => format!("what decides how {shown} acts, and it {said}"),
+    };
+    let kind = match (cred.is_some(), what[0] == LANDS[2]) {
+        (true, _) => "maintainer-write",
+        (false, true) => "git-write",
+        (false, false) => "github-write",
+    };
+    out.sinks.push(Sink { kind, line: *at, detail, taints, file: Some(where_) });
 }
 
 /// `base`: line of the workflow where inline code starts (0 for a file, whose own lines are used).

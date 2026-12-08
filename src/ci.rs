@@ -260,7 +260,7 @@ pub fn run_script(
     let (lv, guard) = (Level::default(), None);
     an.script_work.set(0);
     let res = {
-        let inner = RunHost { an, cx: &cx, lv: &lv, guard: &guard, depth: 0, stack: Vec::new(), workdir: String::new(), script_dir: None, in_script: None };
+        let inner = RunHost { an, cx: &cx, lv: &lv, guard: &guard, depth: 0, stack: Vec::new(), workdir: String::new(), script_dir: None, in_script: None, creds: Vec::new() };
         let mut host = CiHost { inner, follow: an.follow_scripts, pasted, writes };
         shell::analyze(&script.text, &|off| script.coded(off), env, &mut host, HERE, files)
     };

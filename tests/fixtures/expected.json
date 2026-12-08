@@ -1109,5 +1109,18 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "write_verdict_script_merges_with_pat": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "write_verdict_script_only_comments": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

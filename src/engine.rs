@@ -1230,6 +1230,8 @@ impl Analyzer {
                 "network" => "medium",
                 // an approval or merge is the review the repository relies on
                 "pr-approval" => "high",
+                // approved, merged or pushed with a maintainer's or an app's own credential
+                "maintainer-write" => "high",
                 _ if jc.privileged() => "medium",
                 _ => "low",
             };
@@ -2126,7 +2128,8 @@ impl Analyzer {
             }
         }
         let res = {
-            let mut host = RunHost { an: self, cx, lv, guard, depth, stack: Vec::new(), workdir, script_dir: None, in_script: None };
+            let creds = step_creds(st);
+            let mut host = RunHost { an: self, cx, lv, guard, depth, stack: Vec::new(), workdir, script_dir: None, in_script: None, creds };
             shell::analyze(&run.s, &|off| run.line_of(off), env, &mut host, &cx.file, files)
         };
         files.extend_from(&res.files);
@@ -2392,7 +2395,7 @@ impl Analyzer {
         // a script that calls a model or starts an agent itself
         if self.follow_scripts {
             let nested = {
-                let mut host = RunHost { an: self, cx, lv, guard, depth: 0, stack: Vec::new(), workdir: String::new(), script_dir: None, in_script: None };
+                let mut host = RunHost { an: self, cx, lv, guard, depth: 0, stack: Vec::new(), workdir: String::new(), script_dir: None, in_script: None, creds: Vec::new() };
                 scripts::inline(&mut host, s, "js", "the script of actions/github-script", script.line().saturating_sub(1), env, &[])
             };
             if let Some(nested) = nested {
@@ -2626,6 +2629,9 @@ pub struct RunHost<'a> {
     pub script_dir: Option<PathBuf>,
     /// Display path of the script being read, when inside one.
     pub in_script: Option<String>,
+    /// Environment variables of the step that hold a credential other than the job's
+    /// GITHUB_TOKEN or a model key: a personal access token, an app's token or key.
+    pub creds: Vec<String>,
 }
 
 impl<'a> shell::Host for RunHost<'a> {
@@ -2655,6 +2661,21 @@ impl<'a> shell::Host for RunHost<'a> {
         }
         scripts::follow(self, text, line, vars, files, here)
     }
+}
+
+/// Variables of a step's `env:` that carry a credential of the repository's own: a secret that is
+/// neither GITHUB_TOKEN nor a model key, or a token a step minted (an app token).
+fn step_creds(st: &Y) -> Vec<String> {
+    let Some(env) = st.get("env").as_map() else { return Vec::new() };
+    let model = rx!(r"(?i)ANTHROPIC|CLAUDE|OPENAI|CODEX|OPENCODE|GEMINI|GOOGLE_API|VERTEX|MISTRAL|OPENROUTER|FIREWORKS|GROQ|TOGETHER|DEEPSEEK|XAI_|GROK|COHERE|PERPLEXITY|CEREBRAS|DASHSCOPE|QWEN|MOONSHOT|ZHIPU|BIGMODEL|LLM|MODEL");
+    env.iter()
+        .filter(|(_, v)| {
+            let v = v.text();
+            rx!(r"secrets\.(\w+)").find_all(v).iter().any(|m| m.get(1).map(|n| n != "GITHUB_TOKEN" && !model.is_match(n)).unwrap_or(false))
+                || rx!(r"steps\.[\w-]+\.outputs\.(?:token|app[_-]?token)\b").is_match(v)
+        })
+        .map(|(k, _)| k.clone())
+        .collect()
 }
 
 /// Can the permission lookup in this job stop anything? A step that only fetches the answer, to
