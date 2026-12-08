@@ -183,11 +183,36 @@ pub struct Summary {
     /// Lists discussions, issues or pull requests with their text through the GraphQL API and
     /// prints what it found: its output is what anyone wrote there.
     pub prints_stored: bool,
-    /// What the program does that a reviewer would otherwise do: approve or merge a pull
-    /// request, push commits (in that order of weight).
-    pub lands: BTreeSet<&'static str>,
-    /// Where the weightiest of those is done: file and line.
-    pub lands_at: Option<(PathBuf, usize)>,
+}
+
+static LANDS_IN: Shared<PathBuf, (BTreeSet<&'static str>, Option<(PathBuf, usize)>)> = Shared::new();
+
+/// What a program and the local modules it imports approve, merge or push (see `landing`), and
+/// where the weightiest of those is done.
+fn lands_in(path: &Path, index: &Index) -> (BTreeSet<&'static str>, Option<(PathBuf, usize)>) {
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    LANDS_IN.get_or(&key, || {
+        let mut found: BTreeSet<&'static str> = BTreeSet::new();
+        let mut place: Option<(PathBuf, usize, usize)> = None;
+        let mut seen: Vec<PathBuf> = Vec::new();
+        let mut todo = vec![key.clone()];
+        while let Some(p) = todo.pop() {
+            if seen.contains(&p) || seen.len() >= MAX_IMPORTS || !index.inside(&p) {
+                continue;
+            }
+            seen.push(p.clone());
+            let Some(text) = read(&p) else { continue };
+            for (what, line) in landing(&text) {
+                let rank = LANDS.iter().position(|w| *w == what).unwrap_or(LANDS.len());
+                if place.as_ref().map(|(_, _, r)| rank < *r).unwrap_or(true) {
+                    place = Some((p.clone(), line, rank));
+                }
+                found.insert(what);
+            }
+            todo.extend(local_imports(&p, &text).into_iter().filter_map(|i| std::fs::canonicalize(i).ok()));
+        }
+        (found, place.map(|(p, l, _)| (p, l)))
+    })
 }
 
 const LANDS: [&str; 3] = ["approves a pull request", "merges a pull request", "pushes commits"];
@@ -461,11 +486,6 @@ fn summary_of_text(path: &Path, text: String) -> (Summary, Vec<PathBuf>) {
     if s.writes_output {
         s.output_names = answer_outputs(&text);
     }
-    let lands = landing(&text);
-    if let Some((_, line)) = lands.first() {
-        s.lands_at = Some((path.clone(), *line));
-    }
-    s.lands = lands.into_iter().map(|(w, _)| w).collect();
 
     (s, local_imports(&path, &text))
 }
@@ -516,12 +536,6 @@ fn with_imports((mut s, imports): (Summary, Vec<PathBuf>), index: &Index, seen: 
         s.reads_event |= sub.reads_event;
         s.prints_stored |= sub.prints_stored;
         s.acts |= sub.acts;
-        // the place shown is that of the weightiest thing done, here or in what is imported
-        let top = |l: &BTreeSet<&'static str>| LANDS.iter().position(|w| l.contains(w)).unwrap_or(LANDS.len());
-        if sub.lands_at.is_some() && top(&sub.lands) < top(&s.lands) {
-            s.lands_at = sub.lands_at.clone();
-        }
-        s.lands.extend(sub.lands.iter().copied());
         s.framework |= sub.framework && sub.agent.is_some();
         if s.exec_sink.is_none() {
             s.exec_sink = sub.exec_sink;
@@ -1463,8 +1477,8 @@ fn program(
     out: &mut Nested,
 ) {
     let s = summary_for(path, &host.an.index, sub);
-    if s.agent.is_none() && !s.lands.is_empty() {
-        acted_on(host, &s, rel, line, vars, passed, stdin, caller, out);
+    if s.agent.is_none() {
+        acted_on(host, path, &s, rel, line, vars, passed, stdin, caller, out);
     }
     if s.agent.is_none() {
         if s.prints_stored {
@@ -1487,8 +1501,7 @@ fn program(
 /// the answer decides what it does. With a credential of the step's own (a personal or app
 /// token, not the job's GITHUB_TOKEN) that the program reads, it acts as a maintainer.
 #[allow(clippy::too_many_arguments)]
-fn acted_on(host: &mut RunHost, s: &Summary, rel: &str, line: usize, vars: &TMap, passed: &[Vec<Taint>], stdin: &[Taint], caller: &str, out: &mut Nested) {
-    let Some((file, at)) = &s.lands_at else { return };
+fn acted_on(host: &mut RunHost, path: &Path, s: &Summary, rel: &str, line: usize, vars: &TMap, passed: &[Vec<Taint>], stdin: &[Taint], caller: &str, out: &mut Nested) {
     let mut fed: Vec<Vec<Taint>> = Vec::new();
     for name in &s.env_read {
         if let Some(ts) = vars.get(name) {
@@ -1505,7 +1518,10 @@ fn acted_on(host: &mut RunHost, s: &Summary, rel: &str, line: usize, vars: &TMap
     if taints.is_empty() {
         return;
     }
-    let what: Vec<&str> = LANDS.iter().copied().filter(|w| s.lands.contains(w)).collect();
+    // only now, for the few programs an agent's answer reaches, is the code read for what it does
+    let (lands, place) = lands_in(path, &host.an.index);
+    let Some((file, at)) = &place else { return };
+    let what: Vec<&str> = LANDS.iter().copied().filter(|w| lands.contains(w)).collect();
     let said = match what.split_last() {
         Some((last, [])) => last.to_string(),
         Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
