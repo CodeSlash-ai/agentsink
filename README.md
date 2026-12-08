@@ -45,12 +45,53 @@ Options:
 | `--output FILE` | Write the report to a file. |
 | `--fail-on LEVEL` | Exit 1 when a finding is at least this severe. Default `high`; `never` always exits 0. |
 | `--min-severity LEVEL` | Hide findings below this level. Default `low`. |
+| `--baseline FILE` | A report written earlier with `--format json`. Findings that are in it are not shown and do not count towards the exit code. See [On pull requests](#on-pull-requests). |
+| `--suggest` | With the text and JSON formats: under a finding whose remedy can be written down for certain, the lines to change. See [Suggested changes](#suggested-changes). |
 | `--show-guarded` | Also show paths that a trust check already blocks. |
 | `--no-follow-scripts` | Read only the YAML, not the script files that steps call. |
 | `--threads N` | Threads to analyse workflow files on. Default: one per CPU available to the process, at most 16. `AGENTSINK_THREADS` sets the same. |
 | `--script-budget KB` | Most shell script followed for one workflow file, counting a script each time it is called. Default: 4096. `0` removes the limit. When a workflow reaches it, agentsink says so in the report and, from there on, reads only the scripts the workflow calls directly, not the scripts those call. `AGENTSINK_SCRIPT_BUDGET` sets the same. |
 
 Exit codes: 0 nothing at the fail level, 1 a finding at the fail level, 2 the scan itself failed.
+
+## Suggested changes
+
+Every finding has a `fix:` line. With `--suggest`, four common remedies also come as the lines to
+change: a file and line, then the lines to take out there (`-`) and the lines to put in (`+`).
+
+```
+  suggest: let only owners, members and collaborators of the repository start the job `triage`
+    .github/workflows/triage.yml:8
+      +     if: contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)
+```
+
+- AWI001 on a job that nothing guards: an `if:` on `author_association`, written for the events the
+  workflow runs on (triggers an outsider cannot fire keep running) and joined to an `if:` the job
+  already has with `&&`. On a comment or review, when the agent also reads the issue or pull
+  request under it, the condition asks for both the commenter and that item's author.
+- AWI002 where the text is pasted by `${{ }}` into a `run:` script or into `actions/github-script`:
+  the expression moves to `env:` and the script reads `"$NAME"` or `process.env.NAME`.
+- AWI107: `persist-credentials: false` on the checkout.
+- AWI103: the `uses:` line with the place for a commit SHA left open. agentsink does not use the
+  network, so it does not look the SHA up.
+
+A suggestion is only made when it can be written by rule and is known to be right; any other
+finding keeps its `fix:` line alone. The `if:` is passed through the same code that decides whether
+a job is guarded, so agentsink does not suggest a check it would not accept itself. An expression is
+moved only where the quoting around it is understood: not inside a here-document, backquotes or a
+folded block (`run: >`), not on a command that reads its arguments as a program (`eval`, `bash -c`,
+`jq`, arithmetic, a pipe into a shell), not where it is the command itself, not in a PowerShell
+step, and not where the text was pasted as JavaScript code rather than into a string. A script that
+writes `$GITHUB_ENV`, or JavaScript that starts programs or evaluates text, gets no suggestion: the
+variable could go the same way. The `if:` is only suggested for text that the author of the event
+wrote, not for text a job collects on a timer, logs of other runs or artifacts.
+Moving text to `env:` stops it being run as part of the script; it is still text an outsider
+shaped, so the rest of the `fix:` line applies.
+
+In JSON (`--format json --suggest`) the finding carries a `suggestion` object: `kind`, `summary`,
+`file`, and `edits`, each with a `line`, the lines to `remove` from there and the lines to `insert`
+in their place (with nothing to remove, before that line). For AWI103 `edits` is empty and
+`example` holds the line to complete by hand.
 
 ## Run it in Docker, without installing anything
 
@@ -115,6 +156,71 @@ steps:
     with:
       sarif_file: agentsink.sarif
 ```
+
+## On pull requests
+
+A repository that already has findings would fail every pull request. With `--baseline`, a scan
+fails only on what the pull request adds: scan the base branch to a JSON report, then scan the pull
+request against it.
+
+```yaml
+name: agentsink
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: head
+          persist-credentials: false
+      - name: Install agentsink
+        run: cargo install --locked --git https://github.com/CodeSlash-ai/agentsink --bin agentsink
+      - name: Scan the base branch
+        run: agentsink scan base --format json --output base.json --fail-on never
+      - name: Scan the pull request
+        run: agentsink scan head --baseline base.json --format github
+```
+
+Both scans read the whole repository, never only the changed files: an edit to a script changes
+paths through workflows that did not change. With a baseline the scan still runs in full; findings
+that are in the baseline are left out of the report and of the exit code, and one line says how many.
+
+A finding is the same finding when its rule, file, source and what the text reaches are the same.
+Line numbers are not part of that, so a line added above does not make everything new. A finding
+that is more severe than it was in the baseline counts as new, and so does a second copy of a known
+one and one whose trust check is gone. In a JSON report this identity is the `fingerprint` of each
+finding; in SARIF it is the `partialFingerprints` entry. Write the baseline with the same
+`--min-severity` and `--show-guarded` as the scan that reads it. A baseline that cannot be read, or
+that an older version wrote without fingerprints, ends the scan with exit code 2.
+
+The workflow runs on `pull_request`, where a pull request from a fork gets a read-only token and no
+secrets. That is why the results are annotations (`--format github`) and not a comment: the job
+cannot write one, and it should not be given a token that can.
+
+To send the new findings to code scanning as well, give the job `security-events: write` next to
+`contents: read` and replace the last step with:
+
+```yaml
+      - name: Scan the pull request
+        run: |
+          agentsink scan head --baseline base.json --format sarif --output agentsink.sarif --fail-on never
+          agentsink scan head --baseline base.json --format github
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: agentsink.sarif
+```
+
+The action above takes the same file as its `baseline` input.
 
 ## Rules
 
@@ -306,7 +412,8 @@ python3 -I bench/suite/gen_cases.py     # after adding a fixture: rebuild bench/
 
 The source is in `src/`: `yaml.rs` (loading with line numbers), `expr.rs` (`${{ }}` and `if:`),
 `specs.rs` (known agents), `shell.rs` (script reading), `scripts.rs` (called scripts), `engine.rs`
-(the walk over workflows, jobs and steps), `report.rs` (output formats).
+(the walk over workflows, jobs and steps), `report.rs` (output formats), `baseline.rs` (`--baseline`),
+`suggest.rs` (`--suggest`).
 
 Each directory under `tests/fixtures/` is a small repository; `expected.json` says which rules must
 fire and whether the scan must fail.

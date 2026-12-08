@@ -10,6 +10,11 @@ inputs:
   sarif-file:
     description: Where to write the SARIF report
     default: agentsink.sarif
+  baseline:
+    description: >-
+      JSON report of the base branch (agentsink scan --format json). Findings that are in it are
+      left out of the SARIF report and the annotations and do not fail the job.
+    default: ""
 outputs:
   sarif-file:
     description: Path of the SARIF report
@@ -28,6 +33,9 @@ runs:
         SCAN_PATH: ${{ inputs.path }}
         FAIL_ON: ${{ inputs.fail-on }}
         SARIF_FILE: ${{ inputs.sarif-file }}
+        BASELINE: ${{ inputs.baseline }}
       run: |
-        agentsink scan "$SCAN_PATH" --format sarif --output "$SARIF_FILE" --fail-on never
-        agentsink scan "$SCAN_PATH" --format github --fail-on "$FAIL_ON"
+        known=()
+        if [ -n "$BASELINE" ]; then known=(--baseline "$BASELINE"); fi
+        agentsink scan "$SCAN_PATH" --format sarif --output "$SARIF_FILE" --fail-on never "${known[@]}"
+        agentsink scan "$SCAN_PATH" --format github --fail-on "$FAIL_ON" "${known[@]}"

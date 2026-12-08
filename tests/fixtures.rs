@@ -26,6 +26,44 @@ fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
+/// Like `cli`, with what went to standard error as well.
+fn cli_all(args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_agentsink")).args(args).output().unwrap();
+    (out.status.code().unwrap(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+}
+
+/// An empty folder of this test's own under the temporary directory.
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("agentsink-test-{}-{tag}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// Scan a fixture to a JSON report in `dir`, the way a pull request workflow scans its base branch.
+fn baseline_of(tree: &Path, dir: &Path) -> PathBuf {
+    let file = dir.join("base.json");
+    assert_eq!(cli(&["scan", s(tree), "--format", "json", "--output", s(&file), "--fail-on", "never"]).0, 0);
+    file
+}
+
+fn json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap()
+}
+
 #[test]
 fn every_fixture_is_listed() {
     let mut dirs: Vec<String> = std::fs::read_dir(fix(""))
@@ -151,4 +189,275 @@ fn cli_formats_and_exit_codes() {
     let (_, text) = cli(&["scan", s(&fix("p2a_gemini_issue")), "--format", "github"]);
     assert!(text.starts_with("::error file=.github/workflows/main.yml,line=13,"), "{text}");
     assert_eq!(cli(&["--version"]).1.trim(), agentsink::VERSION);
+}
+
+#[test]
+fn baseline_of_the_same_tree_leaves_nothing() {
+    let dir = temp_dir("baseline-same");
+    let case = fix("p2s_cross_job");
+    assert_eq!(cli(&["scan", s(&case)]).0, 1);
+    let base = baseline_of(&case, &dir);
+    let before = json(&std::fs::read_to_string(&base).unwrap());
+    let known = before["findings"].as_array().unwrap().len();
+    assert!(known > 0);
+    assert!(before["findings"].as_array().unwrap().iter().all(|f| f["fingerprint"].as_str().unwrap().len() == 16));
+
+    let (code, out) = cli(&["scan", s(&case), "--baseline", s(&base), "--format", "json"]);
+    let doc = json(&out);
+    assert_eq!(code, 0);
+    assert!(doc["findings"].as_array().unwrap().is_empty());
+    assert_eq!(doc["stats"]["baseline_known"], known);
+
+    let (code, text) = cli(&["scan", s(&case), "--baseline", s(&base)]);
+    assert_eq!(code, 0);
+    assert!(text.starts_with("0 finding(s) in "), "{text}");
+    assert!(text.contains(&format!("{known} finding(s) already in the baseline")), "{text}");
+
+    // the other two formats stay parseable and say it on standard error
+    let (code, out, err) = cli_all(&["scan", s(&case), "--baseline", s(&base), "--format", "github"]);
+    assert_eq!((code, out.trim()), (0, ""));
+    assert!(err.contains("already in the baseline"), "{err}");
+    let (code, out, err) = cli_all(&["scan", s(&case), "--baseline", s(&base), "--format", "sarif"]);
+    assert_eq!(code, 0);
+    assert!(json(&out)["runs"][0]["results"].as_array().unwrap().is_empty());
+    assert!(err.contains("already in the baseline"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn baseline_of_a_safe_tree_leaves_new_findings() {
+    let dir = temp_dir("baseline-safe");
+    let base = baseline_of(&fix("safe_own_pr_workflow"), &dir);
+    let (code, out) = cli(&["scan", s(&fix("p2s_cross_job")), "--baseline", s(&base), "--format", "json"]);
+    let doc = json(&out);
+    assert_eq!(code, 1);
+    assert_eq!(doc["findings"][0]["rule"], "AWI002");
+    assert_eq!(doc["stats"]["baseline_known"], 0);
+    // SARIF carries the same identity as the JSON report
+    let (_, sarif) = cli(&["scan", s(&fix("p2s_cross_job")), "--format", "sarif"]);
+    assert_eq!(json(&sarif)["runs"][0]["results"][0]["partialFingerprints"]["agentsink/v2"], doc["findings"][0]["fingerprint"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn baseline_holds_when_lines_move() {
+    let dir = temp_dir("baseline-lines");
+    let base = baseline_of(&fix("p2s_cross_job"), &dir);
+    let copy = dir.join("repo");
+    copy_tree(&fix("p2s_cross_job"), &copy);
+    let workflows = copy.join(".github").join("workflows");
+    let mut moved = 0;
+    for entry in std::fs::read_dir(&workflows).unwrap() {
+        let file = entry.unwrap().path();
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("\n\n\n{text}")).unwrap();
+        moved += 1;
+    }
+    assert!(moved > 0);
+    // without the baseline the copy fails, and its findings sit three lines lower
+    let (code, out) = cli(&["scan", s(&copy), "--format", "json"]);
+    assert_eq!(code, 1);
+    let was = json(&std::fs::read_to_string(&base).unwrap());
+    assert_eq!(json(&out)["findings"][0]["line"].as_u64().unwrap(), was["findings"][0]["line"].as_u64().unwrap() + 3);
+    let (code, out) = cli(&["scan", s(&copy), "--baseline", s(&base), "--format", "json"]);
+    assert_eq!(code, 0);
+    assert!(json(&out)["findings"].as_array().unwrap().is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn baseline_that_cannot_be_used_stops_the_scan() {
+    let dir = temp_dir("baseline-bad");
+    let case = fix("p2s_cross_job");
+    assert_eq!(cli(&["scan", s(&case), "--baseline", s(&dir.join("missing.json"))]).0, 2);
+    let bad = dir.join("bad.json");
+    std::fs::write(&bad, "not a report").unwrap();
+    assert_eq!(cli(&["scan", s(&case), "--baseline", s(&bad)]).0, 2);
+    // a report from before fingerprints were written
+    std::fs::write(&bad, r#"{"findings": [{"rule": "AWI002", "severity": "critical"}]}"#).unwrap();
+    assert_eq!(cli(&["scan", s(&case), "--baseline", s(&bad)]).0, 2);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn readme_shows_the_pull_request_workflow_that_is_tested() {
+    let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap();
+    let workflow = std::fs::read_to_string(fix("safe_own_pr_workflow").join(".github/workflows/agentsink.yml")).unwrap();
+    assert!(readme.contains(&workflow));
+    assert!(!readme.contains("pull_request_target:"));
+    // nothing at all, the notes included
+    let (code, out) = cli(&["scan", s(&fix("safe_own_pr_workflow")), "--min-severity", "info", "--show-guarded", "--format", "json"]);
+    assert_eq!(code, 0);
+    assert!(json(&out)["findings"].as_array().unwrap().is_empty());
+}
+
+/// A JSON report with everything in it: notes, guarded paths and, when asked, suggestions.
+fn report_of(tree: &Path, suggest: bool) -> serde_json::Value {
+    let mut args = vec!["scan", s(tree), "--format", "json", "--min-severity", "info", "--show-guarded"];
+    if suggest {
+        args.push("--suggest");
+    }
+    json(&cli(&args).1)
+}
+
+fn live<'a>(report: &'a serde_json::Value, rule: &str) -> Vec<&'a serde_json::Value> {
+    report["findings"].as_array().unwrap().iter().filter(|f| f["rule"] == rule && f["suppressed"].is_null()).collect()
+}
+
+/// Make the edits of a suggestion in a copy of a fixture, from nothing but the JSON a user gets.
+fn apply_suggestion(tree: &Path, suggestion: &serde_json::Value) {
+    let file = tree.join(suggestion["file"].as_str().unwrap());
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut lines: Vec<String> = text.split('\n').map(|l| l.to_string()).collect();
+    let mut edits: Vec<&serde_json::Value> = suggestion["edits"].as_array().unwrap().iter().collect();
+    assert!(!edits.is_empty());
+    edits.sort_by_key(|e| std::cmp::Reverse(e["line"].as_u64().unwrap()));
+    for e in edits {
+        let at = e["line"].as_u64().unwrap() as usize - 1;
+        let text_of = |key: &str| e[key].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let (remove, insert) = (text_of("remove"), text_of("insert"));
+        assert_eq!(lines[at..at + remove.len()], remove[..], "{}", file.display());
+        lines.splice(at..at + remove.len(), insert);
+    }
+    std::fs::write(&file, lines.join("\n")).unwrap();
+}
+
+/// After the edits: is a finding of the same rule still open where this one was? The edits move
+/// lines, so the place is a small range.
+fn still_open(after: &serde_json::Value, finding: &serde_json::Value) -> bool {
+    let line = finding["line"].as_i64().unwrap();
+    let moved = |through: bool| -> i64 {
+        finding["suggestion"]["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["line"].as_i64().unwrap() < line || (through && e["line"].as_i64().unwrap() == line))
+            .map(|e| e["insert"].as_array().unwrap().len() as i64 - e["remove"].as_array().unwrap().len() as i64)
+            .sum()
+    };
+    let (a, b) = (line + moved(false), line + moved(true));
+    live(after, finding["rule"].as_str().unwrap())
+        .iter()
+        .any(|g| g["file"] == finding["file"] && (a.min(b)..=a.max(b)).contains(&g["line"].as_i64().unwrap()))
+}
+
+#[test]
+fn suggested_trust_check_is_one_the_scan_accepts() {
+    let dir = temp_dir("suggest-gate");
+    copy_tree(&fix("p2a_claude_open"), &dir);
+    assert_eq!(cli(&["scan", s(&dir)]).0, 1);
+    let before = report_of(&dir, true);
+    let finding = live(&before, "AWI001")[0];
+    assert_eq!(finding["severity"], "high");
+    let suggestion = &finding["suggestion"];
+    assert_eq!(suggestion["kind"], "trust-gate");
+    // the workflow runs on comments and on new issues: one branch for each
+    let line = suggestion["edits"][0]["insert"][0].as_str().unwrap();
+    assert!(line.starts_with("    if: (github.event_name == 'issue_comment' && contains(fromJSON("), "{line}");
+    assert!(line.contains("github.event.comment.author_association") && line.contains("github.event.issue.author_association"), "{line}");
+    apply_suggestion(&dir, suggestion);
+
+    assert_eq!(cli(&["scan", s(&dir)]).0, 0);
+    let after = report_of(&dir, false);
+    assert_eq!(after["stats"]["agent_steps"], before["stats"]["agent_steps"]);
+    assert!(live(&after, "AWI001").is_empty());
+    // the path is still seen, and it is the new condition that blocks it
+    let guarded: Vec<&serde_json::Value> = after["findings"].as_array().unwrap().iter().filter(|f| f["rule"] == "AWI001").collect();
+    assert_eq!(guarded.len(), 1);
+    assert!(guarded[0]["suppressed"].as_str().unwrap().contains("only lets trusted users through"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn suggested_env_move_ends_the_paste() {
+    // into the JavaScript of actions/github-script
+    let dir = temp_dir("suggest-env-js");
+    copy_tree(&fix("field_http_model_answer_to_js"), &dir);
+    assert_eq!(cli(&["scan", s(&dir)]).0, 1);
+    let before = report_of(&dir, true);
+    let finding = live(&before, "AWI002")[0];
+    assert_eq!(finding["severity"], "critical");
+    assert_eq!(finding["suggestion"]["kind"], "env-indirection");
+    apply_suggestion(&dir, &finding["suggestion"]);
+    let fixed = std::fs::read_to_string(dir.join(".github/workflows/reply.yml")).unwrap();
+    assert!(fixed.contains("        env:\n          TEXT: ${{ steps.ask.outputs.text }}\n        uses: actions/github-script@v7\n"), "{fixed}");
+    assert!(fixed.contains("            const body = process.env.TEXT || '';\n"), "{fixed}");
+    assert_eq!(cli(&["scan", s(&dir)]).0, 0);
+    let after = report_of(&dir, false);
+    assert_eq!(after["stats"]["agent_steps"], before["stats"]["agent_steps"]);
+    assert!(live(&after, "AWI002").is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+
+    // into a `run:` script
+    let dir = temp_dir("suggest-env-shell");
+    copy_tree(&fix("p2s_inference_shell"), &dir);
+    assert_eq!(cli(&["scan", s(&dir)]).0, 1);
+    let before = report_of(&dir, true);
+    let finding = live(&before, "AWI002")[0];
+    assert_eq!(finding["suggestion"]["kind"], "env-indirection");
+    apply_suggestion(&dir, &finding["suggestion"]);
+    let fixed = std::fs::read_to_string(dir.join(".github/workflows/main.yml")).unwrap();
+    assert!(fixed.contains("          gh issue comment $ISSUE_NUMBER --body \"$RESPONSE\"\n"), "{fixed}");
+    assert!(fixed.contains("        env:\n          RESPONSE: ${{ steps.inference.outputs.response }}\n          GH_TOKEN: "), "{fixed}");
+    assert_eq!(cli(&["scan", s(&dir)]).0, 0);
+    let after = report_of(&dir, false);
+    assert_eq!(after["stats"]["agent_steps"], before["stats"]["agent_steps"]);
+    assert!(live(&after, "AWI002").is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Every suggestion the scan makes for any fixture, applied to a copy and scanned again: the file
+/// still loads, and the finding it was made for is no longer open. So the scan never suggests a
+/// check it does not itself accept.
+#[test]
+fn every_suggestion_holds_when_applied() {
+    let dir = temp_dir("suggest-all");
+    let mut applied = std::collections::BTreeMap::new();
+    for case in expected().as_object().unwrap().keys() {
+        let before = report_of(&fix(case), true);
+        for (i, finding) in before["findings"].as_array().unwrap().iter().enumerate() {
+            let suggestion = &finding["suggestion"];
+            if suggestion.is_null() {
+                continue;
+            }
+            assert!(finding["suppressed"].is_null(), "{case}");
+            let kind = suggestion["kind"].as_str().unwrap().to_string();
+            if kind == "pin-action" {
+                // nothing to apply: the commit is for the reader to look up
+                assert!(suggestion["edits"].as_array().unwrap().is_empty() && suggestion["example"][0].as_str().unwrap().contains("@<full commit SHA> # "));
+                *applied.entry(kind).or_insert(0) += 1;
+                continue;
+            }
+            let copy = dir.join(format!("{case}-{i}"));
+            copy_tree(&fix(case), &copy);
+            apply_suggestion(&copy, suggestion);
+            let after = report_of(&copy, false);
+            assert_eq!(after["stats"]["agent_steps"], before["stats"]["agent_steps"], "{case} {kind}");
+            assert_eq!(after["stats"]["files"], before["stats"]["files"], "{case} {kind}");
+            assert!(!still_open(&after, finding), "{case} {kind}: {}", suggestion["edits"]);
+            std::fs::remove_dir_all(&copy).ok();
+            *applied.entry(kind).or_insert(0) += 1;
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    for kind in ["trust-gate", "env-indirection", "persist-credentials", "pin-action"] {
+        assert!(applied.get(kind).copied().unwrap_or(0) >= 5, "{kind}: {applied:?}");
+    }
+}
+
+#[test]
+fn suggestions_are_printed_only_when_asked_for() {
+    let case = fix("p2a_claude_open");
+    let (code, text) = cli(&["scan", s(&case), "--min-severity", "info", "--suggest"]);
+    assert_eq!(code, 1);
+    assert!(text.contains("\n  suggest: let only owners, members and collaborators of the repository start the job `claude`\n    .github/workflows/main.yml:9\n      +     if: (github.event_name == "), "{text}");
+    assert!(text.contains("      +       - uses: anthropics/claude-code-action@<full commit SHA> # v1\n"), "{text}");
+    assert!(text.contains("      +         with:\n      +           persist-credentials: false\n"), "{text}");
+    // without the option, and in the formats that have no place for it, nothing changes
+    let (_, plain) = cli(&["scan", s(&case), "--min-severity", "info"]);
+    assert!(!plain.contains("suggest:"));
+    assert!(report_of(&case, false)["findings"].as_array().unwrap().iter().all(|f| f.get("suggestion").is_none()));
+    let (code, sarif) = cli(&["scan", s(&case), "--format", "sarif", "--suggest"]);
+    assert_eq!(code, 1);
+    assert_eq!(sarif, cli(&["scan", s(&case), "--format", "sarif"]).1);
 }

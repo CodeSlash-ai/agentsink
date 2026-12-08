@@ -68,6 +68,34 @@ pub fn merge2(a: &[Taint], b: &[Taint]) -> Vec<Taint> {
     merge([a, b])
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a, 64 bits, continued from `hash`.
+fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// The text with the numbers that are line numbers taken out: `file.yml:12` and `line 12`.
+fn without_line_numbers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        let after_word = c == ' ' && (out.ends_with("line ") || out.ends_with("lines "));
+        if (c == ':' || after_word) && chars.peek().map_or(false, |d| d.is_ascii_digit()) {
+            while chars.peek().map_or(false, |d| d.is_ascii_digit()) {
+                chars.next();
+            }
+            out.push('N');
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct Finding {
     pub rule: &'static str,
@@ -88,8 +116,21 @@ pub struct Finding {
 }
 
 impl Finding {
-    pub fn fingerprint(&self) -> String {
+    /// What makes two findings of one scan the same finding: the line is part of it.
+    pub fn dedup_key(&self) -> String {
         format!("{}:{}:{}:{}", self.rule, self.file, self.line, self.source)
+    }
+    /// Identity of a finding across two scans of a repository (`--baseline`). It leaves out line
+    /// numbers, so a line added above does not make the finding a new one, and it leaves out the
+    /// severity, which is compared separately. Two findings can share it (the same paste in two
+    /// steps of one file), so a baseline is matched by count.
+    pub fn fingerprint(&self) -> String {
+        let mut hash = FNV_OFFSET;
+        for part in [self.rule, self.file.as_str(), self.source.as_str(), without_line_numbers(&self.message).as_str()] {
+            hash = fnv1a(hash, part.as_bytes());
+            hash = fnv1a(hash, &[0]);
+        }
+        format!("{hash:016x}")
     }
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
@@ -105,6 +146,42 @@ impl Finding {
             "fix": self.fix,
             "notes": self.notes,
             "suppressed": self.suppressed,
+            "fingerprint": self.fingerprint(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finding(line: usize, message: &str) -> Finding {
+        Finding {
+            rule: "AWI002",
+            severity: "high",
+            title: String::new(),
+            file: ".github/workflows/a.yml".to_string(),
+            line,
+            message: message.to_string(),
+            path: Vec::new(),
+            fix: String::new(),
+            source: "github.event.issue.body".to_string(),
+            notes: Vec::new(),
+            suppressed: None,
+            confidence: "high",
+            order: 0,
+        }
+    }
+
+    #[test]
+    fn fingerprint_ignores_lines_and_keeps_the_rest() {
+        let a = finding(7, "run by `x` in scripts/a.sh:12, line 3");
+        let b = finding(9, "run by `x` in scripts/a.sh:40, line 31");
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        assert_eq!(a.fingerprint().len(), 16);
+        assert_ne!(a.fingerprint(), finding(7, "run by `y` in scripts/a.sh:12, line 3").fingerprint());
+        // a version in an action reference is not a line number
+        assert_ne!(finding(1, "`a/b@v1` is pinned to a tag").fingerprint(), finding(1, "`a/b@v2` is pinned to a tag").fingerprint());
+        assert_eq!(fnv1a(FNV_OFFSET, b"a"), 0xaf63_dc4c_8601_ec8c);
     }
 }

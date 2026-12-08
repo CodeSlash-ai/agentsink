@@ -1,6 +1,7 @@
 //! Output formats: text, JSON, SARIF and GitHub annotations.
 
 use crate::model::{sev_rank, Finding};
+use crate::suggest::Suggestion;
 use serde_json::{json, Value};
 
 pub const RULES: [(&str, &str, &str); 3] = [
@@ -26,11 +27,17 @@ pub struct Stats {
     pub agent_steps: usize,
     pub guarded_hidden: usize,
     pub unresolved: Vec<String>,
+    /// With `--baseline`: how many findings were already in the baseline and are left out.
+    pub baseline_known: Option<usize>,
 }
 
 impl Stats {
     fn to_json(&self) -> Value {
-        json!({"files": self.files, "agent_steps": self.agent_steps, "guarded_hidden": self.guarded_hidden, "unresolved": self.unresolved})
+        let mut v = json!({"files": self.files, "agent_steps": self.agent_steps, "guarded_hidden": self.guarded_hidden, "unresolved": self.unresolved});
+        if let Some(n) = self.baseline_known {
+            v["baseline_known"] = json!(n);
+        }
+        v
     }
 }
 
@@ -61,8 +68,29 @@ pub fn visible(findings: &[Finding], min_severity: &str, show_guarded: bool) -> 
 }
 
 pub fn as_text(findings: &[Finding], stats: &Stats) -> String {
+    as_text_with(findings, stats, &[])
+}
+
+/// The lines of a suggestion under its finding: what to do, then each change as lines taken out
+/// (`-`) and put in (`+`) at a place in the file.
+fn suggestion_lines(s: &Suggestion, out: &mut Vec<String>) {
+    out.push(format!("  suggest: {}", s.summary));
+    for e in &s.edits {
+        out.push(format!("    {}:{}", s.file, e.line));
+        e.remove.iter().for_each(|l| out.push(format!("      - {l}")));
+        e.insert.iter().for_each(|l| out.push(format!("      + {l}")));
+    }
+    if !s.example.is_empty() {
+        out.push(format!("    {}:{}", s.file, s.line));
+        s.example.iter().for_each(|l| out.push(format!("      + {l}")));
+    }
+}
+
+/// The text report, with the suggestion for each finding that has one (`--suggest`), in the
+/// order of the findings.
+pub fn as_text_with(findings: &[Finding], stats: &Stats, suggestions: &[Option<Suggestion>]) -> String {
     let mut out: Vec<String> = Vec::new();
-    for f in findings {
+    for (i, f) in findings.iter().enumerate() {
         let tag = format!("{}{}", f.severity.to_uppercase(), if f.suppressed.is_some() { " (guarded)" } else { "" });
         out.push(format!("{tag}  {}  {}", f.rule, f.title));
         let conf = if f.confidence == "high" { String::new() } else { format!("  [confidence: {}]", f.confidence) };
@@ -77,6 +105,9 @@ pub fn as_text(findings: &[Finding], stats: &Stats) -> String {
             out.push(format!("  guarded: {s}"));
         }
         out.push(format!("  fix: {}", f.fix));
+        if let Some(Some(s)) = suggestions.get(i) {
+            suggestion_lines(s, &mut out);
+        }
         out.push(String::new());
     }
     let hidden = if stats.guarded_hidden > 0 {
@@ -90,6 +121,9 @@ pub fn as_text(findings: &[Finding], stats: &Stats) -> String {
         stats.files,
         stats.agent_steps
     ));
+    if let Some(n) = stats.baseline_known {
+        out.push(baseline_line(n));
+    }
     for u in &stats.unresolved {
         if u.starts_with("shell scripts ") {
             out.push(format!("not followed: {u}"));
@@ -100,11 +134,32 @@ pub fn as_text(findings: &[Finding], stats: &Stats) -> String {
     out.join("\n")
 }
 
+/// The one line that says what `--baseline` left out.
+pub fn baseline_line(known: usize) -> String {
+    format!("{known} finding(s) already in the baseline, not shown")
+}
+
 pub fn as_json(findings: &[Finding], stats: &Stats) -> String {
+    as_json_with(findings, stats, &[])
+}
+
+/// The JSON report; a finding with a suggestion (`--suggest`) carries it as `suggestion`.
+pub fn as_json_with(findings: &[Finding], stats: &Stats, suggestions: &[Option<Suggestion>]) -> String {
+    let list: Vec<Value> = findings
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let mut v = f.to_json();
+            if let Some(Some(s)) = suggestions.get(i) {
+                v["suggestion"] = s.to_json();
+            }
+            v
+        })
+        .collect();
     let v = json!({
         "version": crate::VERSION,
         "stats": stats.to_json(),
-        "findings": findings.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
+        "findings": list,
     });
     serde_json::to_string_pretty(&v).unwrap()
 }
@@ -152,7 +207,7 @@ pub fn as_sarif(findings: &[Finding]) -> String {
                 "message": {"text": format!("{} Fix: {}{notes}", f.message, f.fix)},
                 "locations": [loc(&f.file, f.line, None)],
                 "codeFlows": [{"threadFlows": [{"locations": f.path.iter().map(|h| json!({"location": loc(&h.file, h.line, Some(&h.text))})).collect::<Vec<_>>()}]}],
-                "partialFingerprints": {"agentsink/v1": f.fingerprint()},
+                "partialFingerprints": {"agentsink/v2": f.fingerprint()},
                 "properties": {"severity": f.severity, "confidence": f.confidence, "security-severity": score(f.severity)},
             });
             if let Some(s) = &f.suppressed {

@@ -1,6 +1,7 @@
 //! agentsink: traces attacker-controlled text through AI agents in GitHub Actions workflows.
 
 pub mod rx;
+pub mod baseline;
 pub mod cache;
 pub mod config;
 pub mod engine;
@@ -14,6 +15,7 @@ pub mod scripts;
 pub mod shell;
 pub mod specs;
 pub mod subcmd;
+pub mod suggest;
 pub mod yaml;
 
 use std::path::{Path, PathBuf};
