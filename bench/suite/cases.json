@@ -7,6 +7,67 @@
   },
   "cases": [
     {
+      "name": "az_env_commit_message_to_agent",
+      "path": "tests/fixtures/az_env_commit_message_to_agent",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "Azure: a commit message reaches an agent command through env",
+      "pair": null
+    },
+    {
+      "name": "az_macro_answer_pasted",
+      "path": "tests/fixtures/az_macro_answer_pasted",
+      "label": "reportable",
+      "rules": [
+        "AWI002"
+      ],
+      "what": "Azure: a model answer kept in a pipeline variable is pasted into a later script by macro syntax",
+      "pair": "safe_az_answer_through_env"
+    },
+    {
+      "name": "az_macro_commit_message_to_agent",
+      "path": "tests/fixtures/az_macro_commit_message_to_agent",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "Azure: a commit message is pasted into an agent command by macro syntax",
+      "pair": "safe_az_fixed_prompt_agent"
+    },
+    {
+      "name": "az_pr_branch_to_claude_token",
+      "path": "tests/fixtures/az_pr_branch_to_claude_token",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "Azure: a pull request branch name reaches an agent in a step that holds the pipeline access token",
+      "pair": "safe_az_pr_not_from_fork"
+    },
+    {
+      "name": "az_pwsh_branch_to_claude",
+      "path": "tests/fixtures/az_pwsh_branch_to_claude",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "Azure: a pull request branch name is named in a PowerShell step that starts an agent",
+      "pair": "safe_az_pr_none"
+    },
+    {
+      "name": "az_template_branch_to_gemini",
+      "path": "tests/fixtures/az_template_branch_to_gemini",
+      "label": "reportable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "Azure: a pull request branch name reaches an agent through a step template",
+      "pair": "safe_az_pr_branch_not_on_pull_requests"
+    },
+    {
       "name": "cfg_push_and_mcp",
       "path": "tests/fixtures/cfg_push_and_mcp",
       "label": "safe",
@@ -92,6 +153,58 @@
       ],
       "what": "Anyone who opens an issue has it read by a crew of agents in a called Python program, with tools that commit files and open pull requests.",
       "pair": "safe_script_crew_readonly"
+    },
+    {
+      "name": "gl_commit_message_aider_script",
+      "path": "tests/fixtures/gl_commit_message_aider_script",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "GitLab: a commit message reaches an agent started from a script file the job calls",
+      "pair": "safe_gl_fixed_prompt_agent"
+    },
+    {
+      "name": "gl_commit_message_model_eval",
+      "path": "tests/fixtures/gl_commit_message_model_eval",
+      "label": "reportable",
+      "rules": [
+        "AWI002"
+      ],
+      "what": "GitLab: a commit message goes to a model call and the answer is run with eval",
+      "pair": "safe_gl_commit_message_model_printed"
+    },
+    {
+      "name": "gl_mr_branch_gemini_include",
+      "path": "tests/fixtures/gl_mr_branch_gemini_include",
+      "label": "reportable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "GitLab: a source branch name reaches an agent in a job defined in an included file",
+      "pair": "safe_gl_mr_manual_job"
+    },
+    {
+      "name": "gl_mr_description_codex_job_token",
+      "path": "tests/fixtures/gl_mr_description_codex_job_token",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "GitLab: a merge request description reaches an agent in a job that holds the job token and runs on merge requests",
+      "pair": "safe_gl_mr_same_project_only"
+    },
+    {
+      "name": "gl_mr_title_to_claude",
+      "path": "tests/fixtures/gl_mr_title_to_claude",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "GitLab: a merge request title is given to an agent command as its prompt",
+      "pair": "safe_gl_mr_title_default_branch_only"
     },
     {
       "name": "p2a_agent_counters",
@@ -1210,6 +1323,46 @@
       "pair": "p2a_artifact_from_fork_run"
     },
     {
+      "name": "safe_az_answer_through_env",
+      "path": "tests/fixtures/safe_az_answer_through_env",
+      "label": "safe",
+      "rules": [],
+      "what": "Azure: the model answer reaches the later script through env and is used quoted",
+      "pair": "az_macro_answer_pasted"
+    },
+    {
+      "name": "safe_az_fixed_prompt_agent",
+      "path": "tests/fixtures/safe_az_fixed_prompt_agent",
+      "label": "safe",
+      "rules": [],
+      "what": "Azure: the agent gets a fixed prompt and no outside text",
+      "pair": "az_macro_commit_message_to_agent"
+    },
+    {
+      "name": "safe_az_pr_branch_not_on_pull_requests",
+      "path": "tests/fixtures/safe_az_pr_branch_not_on_pull_requests",
+      "label": "safe",
+      "rules": [],
+      "what": "Azure: the same steps in a pipeline that never runs for pull requests",
+      "pair": "az_template_branch_to_gemini"
+    },
+    {
+      "name": "safe_az_pr_none",
+      "path": "tests/fixtures/safe_az_pr_none",
+      "label": "safe",
+      "rules": [],
+      "what": "Azure: pull request builds are switched off with pr: none",
+      "pair": "az_pwsh_branch_to_claude"
+    },
+    {
+      "name": "safe_az_pr_not_from_fork",
+      "path": "tests/fixtures/safe_az_pr_not_from_fork",
+      "label": "safe",
+      "rules": [],
+      "what": "Azure: the step is skipped for pull requests from forks",
+      "pair": "az_pr_branch_to_claude_token"
+    },
+    {
       "name": "safe_called_gated",
       "path": "tests/fixtures/safe_called_gated",
       "label": "safe",
@@ -1340,6 +1493,46 @@
       "pair": "p2a_ghaw_open_to_all"
     },
     {
+      "name": "safe_gl_commit_message_model_printed",
+      "path": "tests/fixtures/safe_gl_commit_message_model_printed",
+      "label": "safe",
+      "rules": [],
+      "what": "GitLab: the model answer is only printed",
+      "pair": "gl_commit_message_model_eval"
+    },
+    {
+      "name": "safe_gl_fixed_prompt_agent",
+      "path": "tests/fixtures/safe_gl_fixed_prompt_agent",
+      "label": "safe",
+      "rules": [],
+      "what": "GitLab: the agent gets a fixed prompt and no outside text",
+      "pair": "gl_commit_message_aider_script"
+    },
+    {
+      "name": "safe_gl_mr_manual_job",
+      "path": "tests/fixtures/safe_gl_mr_manual_job",
+      "label": "safe",
+      "rules": [],
+      "what": "GitLab: the job waits for someone to start it by hand",
+      "pair": "gl_mr_branch_gemini_include"
+    },
+    {
+      "name": "safe_gl_mr_same_project_only",
+      "path": "tests/fixtures/safe_gl_mr_same_project_only",
+      "label": "safe",
+      "rules": [],
+      "what": "GitLab: the job only runs for merge requests from the same project",
+      "pair": "gl_mr_description_codex_job_token"
+    },
+    {
+      "name": "safe_gl_mr_title_default_branch_only",
+      "path": "tests/fixtures/safe_gl_mr_title_default_branch_only",
+      "label": "safe",
+      "rules": [],
+      "what": "GitLab: the same job, but its rules keep it off merge request pipelines",
+      "pair": "gl_mr_title_to_claude"
+    },
+    {
       "name": "safe_group_redirect_without_text",
       "path": "tests/fixtures/safe_group_redirect_without_text",
       "label": "safe",
@@ -1432,6 +1625,14 @@
       "rules": [],
       "what": "The same timer job and binary, but the prompt is built from the repository's own changelog.",
       "pair": "p2a_own_agent_reads_discussions"
+    },
+    {
+      "name": "safe_own_pr_workflow",
+      "path": "tests/fixtures/safe_own_pr_workflow",
+      "label": "safe",
+      "rules": [],
+      "what": "The pull request workflow from this project's README: scans base and head and compares",
+      "pair": null
     },
     {
       "name": "safe_permission_lookup_stops_the_job",

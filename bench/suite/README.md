@@ -143,7 +143,7 @@ It runs `target/release/agentsink scan {path} --fail-on high` and counts exit 1 
 
 A pair with an error on either side is counted as "error". Pairs with no vulnerable member (for
 example a `reportable` case and its `safe` twin) keep their `pair` field for readers and are not
-scored, since the suite only records "fails at high or not". `cases.json` has 60 pairs, of which 51
+scored, since the suite only records "fails at high or not". `cases.json` has 70 pairs, of which 53
 are scored: 36 against a safe twin and 15 against a reportable one. The 25 pairs of
 `COMPARISON.md` section 5 are among them, unchanged.
 
@@ -157,17 +157,17 @@ python3 -I bench/suite/run.py --tool agentsink
 
 | Cases                               | Count | Flagged | Not flagged | Errors |
 |-------------------------------------|-------|---------|-------------|--------|
-| vulnerable (flagged = caught)       | 83    | 83      | 0           | 0      |
-| safe (flagged = false alarm)        | 54    | 0       | 54          | 0      |
-| reportable (not counted either way) | 34    | 0       | 34          | 0      |
+| vulnerable (flagged = caught)       | 85    | 85      | 0           | 0      |
+| safe (flagged = false alarm)        | 65    | 0       | 65          | 0      |
+| reportable (not counted either way) | 43    | 0       | 43          | 0      |
 
 | Pairs       | vulnerable + safe | vulnerable + reportable | all |
 |-------------|-------------------|-------------------------|-----|
-| tells apart | 36                | 15                      | 51  |
+| tells apart | 38                | 15                      | 53  |
 | flags both  | 0                 | 0                       | 0   |
 | misses both | 0                 | 0                       | 0   |
 | backwards   | 0                 | 0                       | 0   |
-| pairs       | 36                | 15                      | 51  |
+| pairs       | 38                | 15                      | 53  |
 
 Per case: [`results/agentsink.json`](results/agentsink.json). As said above, this result is what
 the test suite already requires (`cargo test --test fixtures` fails otherwise). It is here as the

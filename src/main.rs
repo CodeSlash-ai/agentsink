@@ -8,6 +8,7 @@ usage: agentsink scan [PATH] [options]
        agentsink --version
 
 PATH is a repository or one workflow file (default: the current folder).
+A repository's .gitlab-ci.yml and azure-pipelines.yml are read too (experimental).
 
 options:
   --root DIR                  repository root, when it cannot be found from the path

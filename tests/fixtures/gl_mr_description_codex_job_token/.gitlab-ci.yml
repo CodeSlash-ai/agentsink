@@ -1,0 +1,21 @@
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+variables:
+  PROMPT_HEAD: "You are the triage bot of this project."
+
+triage:
+  image: node:22
+  variables:
+    GITLAB_TOKEN: $TRIAGE_BOT_TOKEN
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    - npm install -g @openai/codex
+    - |
+      SUMMARY=$(codex exec --full-auto "$PROMPT_HEAD Summarise and label this merge request: $CI_MERGE_REQUEST_DESCRIPTION")
+    - glab mr note "$CI_MERGE_REQUEST_IID" --message "$SUMMARY"
+    - |
+      curl --request PUT --header "JOB-TOKEN: $CI_JOB_TOKEN" "$CI_API_V4_URL/projects/$CI_PROJECT_ID/merge_requests/$CI_MERGE_REQUEST_IID" --data-urlencode "title=$SUMMARY"

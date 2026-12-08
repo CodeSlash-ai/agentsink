@@ -6,27 +6,27 @@
   "timeout_seconds": 120.0,
   "by_label": {
     "vulnerable": {
-      "cases": 83,
-      "flagged": 83,
+      "cases": 85,
+      "flagged": 85,
       "clean": 0,
       "error": 0
     },
     "safe": {
-      "cases": 54,
+      "cases": 65,
       "flagged": 0,
-      "clean": 54,
+      "clean": 65,
       "error": 0
     },
     "reportable": {
-      "cases": 34,
+      "cases": 43,
       "flagged": 0,
-      "clean": 34,
+      "clean": 43,
       "error": 0
     }
   },
   "pairs": {
     "safe": {
-      "tells apart": 36,
+      "tells apart": 38,
       "flags both": 0,
       "misses both": 0,
       "backwards": 0,
@@ -41,10 +41,12 @@
     }
   },
   "pairs_detail": [
+    {"vulnerable": "az_pr_branch_to_claude_token", "partner": "safe_az_pr_not_from_fork", "partner_label": "safe", "result": "tells apart"},
     {"vulnerable": "field_http_model_answer_to_js", "partner": "safe_http_model_answer_env", "partner_label": "reportable", "result": "tells apart"},
     {"vulnerable": "field_pr_checkout_agent", "partner": "safe_pr_checkout_agent_gated", "partner_label": "safe", "result": "tells apart"},
     {"vulnerable": "field_script_answer_to_exec", "partner": "safe_script_answer_args", "partner_label": "safe", "result": "tells apart"},
     {"vulnerable": "field_script_crew_agents", "partner": "safe_script_crew_readonly", "partner_label": "safe", "result": "tells apart"},
+    {"vulnerable": "gl_mr_description_codex_job_token", "partner": "safe_gl_mr_same_project_only", "partner_label": "safe", "result": "tells apart"},
     {"vulnerable": "p2a_agent_with_github_mcp_server", "partner": "safe_agent_with_github_mcp_server_checked", "partner_label": "safe", "result": "tells apart"},
     {"vulnerable": "p2a_allowlist_names_author", "partner": "safe_allowlist_fixed_names", "partner_label": "safe", "result": "tells apart"},
     {"vulnerable": "p2a_api_read_to_agent", "partner": "safe_api_read_to_agent_gated", "partner_label": "safe", "result": "tells apart"},
@@ -94,6 +96,12 @@
     {"vulnerable": "p2w_verdict_approves", "partner": "safe_verdict_approves_gated", "partner_label": "safe", "result": "tells apart"}
   ],
   "cases": [
+    {"name": "az_env_commit_message_to_agent", "label": "reportable", "outcome": "clean", "exit": 0},
+    {"name": "az_macro_answer_pasted", "label": "reportable", "outcome": "clean", "exit": 0},
+    {"name": "az_macro_commit_message_to_agent", "label": "reportable", "outcome": "clean", "exit": 0},
+    {"name": "az_pr_branch_to_claude_token", "label": "vulnerable", "outcome": "flagged", "exit": 1},
+    {"name": "az_pwsh_branch_to_claude", "label": "reportable", "outcome": "clean", "exit": 0},
+    {"name": "az_template_branch_to_gemini", "label": "reportable", "outcome": "clean", "exit": 0},
     {"name": "cfg_push_and_mcp", "label": "safe", "outcome": "clean", "exit": 0},
     {"name": "cfg_remote_agent_workflow", "label": "safe", "outcome": "clean", "exit": 0},
     {"name": "field_http_model_answer_to_js", "label": "vulnerable", "outcome": "flagged", "exit": 1},
@@ -103,6 +111,11 @@
     {"name": "field_script_answer_to_js", "label": "vulnerable", "outcome": "flagged", "exit": 1},
     {"name": "field_script_answer_to_shell", "label": "vulnerable", "outcome": "flagged", "exit": 1},
     {"name": "field_script_crew_agents", "label": "vulnerable", "outcome": "flagged", "exit": 1},
+    {"name": "gl_commit_message_aider_script", "label": "reportable", "outcome": "clean", "exit": 0},
+    {"name": "gl_commit_message_model_eval", "label": "reportable", "outcome": "clean", "exit": 0},
+    {"name": "gl_mr_branch_gemini_include", "label": "reportable", "outcome": "clean", "exit": 0},
+    {"name": "gl_mr_description_codex_job_token", "label": "vulnerable", "outcome": "flagged", "exit": 1},
+    {"name": "gl_mr_title_to_claude", "label": "reportable", "outcome": "clean", "exit": 0},
     {"name": "p2a_agent_counters", "label": "vulnerable", "outcome": "flagged", "exit": 1},
     {"name": "p2a_agent_with_github_mcp_server", "label": "vulnerable", "outcome": "flagged", "exit": 1},
     {"name": "p2a_allowlist_names_author", "label": "vulnerable", "outcome": "flagged", "exit": 1},
@@ -216,6 +229,11 @@
     {"name": "safe_api_text_in_file_checked_agent", "label": "safe", "outcome": "clean", "exit": 0},
     {"name": "safe_artifact_of_other_name", "label": "reportable", "outcome": "clean", "exit": 0},
     {"name": "safe_artifact_same_repo", "label": "safe", "outcome": "clean", "exit": 0},
+    {"name": "safe_az_answer_through_env", "label": "safe", "outcome": "clean", "exit": 0},
+    {"name": "safe_az_fixed_prompt_agent", "label": "safe", "outcome": "clean", "exit": 0},
+    {"name": "safe_az_pr_branch_not_on_pull_requests", "label": "safe", "outcome": "clean", "exit": 0},
+    {"name": "safe_az_pr_none", "label": "safe", "outcome": "clean", "exit": 0},
+    {"name": "safe_az_pr_not_from_fork", "label": "safe", "outcome": "clean", "exit": 0},
     {"name": "safe_called_gated", "label": "safe", "outcome": "clean", "exit": 0},
     {"name": "safe_called_no_agent", "label": "safe", "outcome": "clean", "exit": 0},
     {"name": "safe_claude_default", "label": "safe", "outcome": "clean", "exit": 0},
@@ -232,6 +250,11 @@
     {"name": "safe_fork_pr", "label": "safe", "outcome": "clean", "exit": 0},
     {"name": "safe_gh_fetch_gated", "label": "safe", "outcome": "clean", "exit": 0},
     {"name": "safe_ghaw_role_checked", "label": "safe", "outcome": "clean", "exit": 0},
+    {"name": "safe_gl_commit_message_model_printed", "label": "safe", "outcome": "clean", "exit": 0},
+    {"name": "safe_gl_fixed_prompt_agent", "label": "safe", "outcome": "clean", "exit": 0},
+    {"name": "safe_gl_mr_manual_job", "label": "safe", "outcome": "clean", "exit": 0},
+    {"name": "safe_gl_mr_same_project_only", "label": "safe", "outcome": "clean", "exit": 0},
+    {"name": "safe_gl_mr_title_default_branch_only", "label": "safe", "outcome": "clean", "exit": 0},
     {"name": "safe_group_redirect_without_text", "label": "safe", "outcome": "clean", "exit": 0},
     {"name": "safe_guarded_assoc", "label": "safe", "outcome": "clean", "exit": 0},
     {"name": "safe_http_model_answer_env", "label": "reportable", "outcome": "clean", "exit": 0},
@@ -243,6 +266,7 @@
     {"name": "safe_needs_success_of_checked_job", "label": "safe", "outcome": "clean", "exit": 0},
     {"name": "safe_opencode_export", "label": "safe", "outcome": "clean", "exit": 0},
     {"name": "safe_own_agent_reads_changelog", "label": "safe", "outcome": "clean", "exit": 0},
+    {"name": "safe_own_pr_workflow", "label": "safe", "outcome": "clean", "exit": 0},
     {"name": "safe_permission_lookup_stops_the_job", "label": "reportable", "outcome": "clean", "exit": 0},
     {"name": "safe_pr_checkout_agent_gated", "label": "safe", "outcome": "clean", "exit": 0},
     {"name": "safe_program_other_subcommand", "label": "safe", "outcome": "clean", "exit": 0},

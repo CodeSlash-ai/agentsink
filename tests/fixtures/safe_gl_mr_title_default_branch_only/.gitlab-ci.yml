@@ -1,0 +1,16 @@
+stages: [review]
+
+# The merge request variables are only set in merge request pipelines, and this job is not in them.
+ai-changelog:
+  stage: review
+  image: node:22
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  before_script:
+    - npm install -g @anthropic-ai/claude-code
+  script:
+    - |
+      claude -p "Write a changelog entry.
+      Title: $CI_MERGE_REQUEST_TITLE
+      Description: $CI_MERGE_REQUEST_DESCRIPTION" --allowedTools "Bash,Edit" > entry.md
+    - cat entry.md

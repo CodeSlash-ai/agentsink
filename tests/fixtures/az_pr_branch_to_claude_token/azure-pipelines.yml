@@ -1,0 +1,17 @@
+trigger:
+  - main
+pr:
+  - main
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - script: npm install -g @anthropic-ai/claude-code
+    displayName: Install agent
+  - bash: |
+      claude -p "Review the pull request from branch $(System.PullRequest.SourceBranch) and post your findings." --allowedTools "Bash,Edit"
+    displayName: AI review
+    env:
+      ANTHROPIC_API_KEY: $(AnthropicApiKey)
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)

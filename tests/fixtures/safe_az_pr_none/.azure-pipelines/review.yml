@@ -1,0 +1,16 @@
+trigger:
+  - main
+# Pull requests do not start this pipeline.
+pr: none
+
+pool:
+  vmImage: windows-latest
+
+steps:
+  - pwsh: npm install -g @anthropic-ai/claude-code
+  - pwsh: |
+      $branch = "$(System.PullRequest.SourceBranch)"
+      claude -p "Review the changes on $branch" --dangerously-skip-permissions | Out-File review.md
+    displayName: AI review
+    env:
+      ANTHROPIC_API_KEY: $(AnthropicApiKey)

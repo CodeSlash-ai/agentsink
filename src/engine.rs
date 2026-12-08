@@ -538,7 +538,7 @@ impl Analyzer {
     }
 
     /// What the repository's own agent settings files say (Claude Code's `.claude/settings*.json`).
-    fn agent_settings(&self) -> String {
+    pub fn agent_settings(&self) -> String {
         let mut out = String::new();
         for name in [".claude/settings.json", ".claude/settings.local.json"] {
             if let Ok(t) = std::fs::read_to_string(self.root.join(name)) {

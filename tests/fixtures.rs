@@ -161,6 +161,53 @@ fn repo_can_follow_references_to_itself() {
 }
 
 #[test]
+fn other_ci_systems_are_marked_and_capped() {
+    for (case, tag, setting) in [
+        ("gl_commit_message_model_eval", "experimental: GitLab CI support", "ci_allow_fork_pipelines_to_run_in_parent_project"),
+        ("az_macro_answer_pasted", "experimental: Azure Pipelines support", "Make secrets available to builds of forks"),
+    ] {
+        let (_, findings) = scan(&fix(case), &Options::default());
+        assert!(!findings.is_empty(), "{case}");
+        for f in &findings {
+            // executed model output, but nothing in the file shows a credential: medium at most
+            assert_eq!((f.rule, f.severity), ("AWI002", "medium"), "{case}");
+            assert!(f.notes.iter().any(|n| n == tag), "{case}");
+            assert!(f.notes.iter().any(|n| n.contains(setting)), "{case}");
+        }
+    }
+    // a credential in a job that the file itself runs for requests, with no rule in the way
+    for case in ["gl_mr_description_codex_job_token", "az_pr_branch_to_claude_token"] {
+        let (_, findings) = scan(&fix(case), &Options::default());
+        assert_eq!((findings[0].rule, findings[0].severity), ("AWI001", "high"), "{case}");
+    }
+    // a rule that keeps outsiders' requests out leaves a guarded path, not nothing
+    for case in ["safe_gl_mr_same_project_only", "safe_gl_mr_manual_job", "safe_az_pr_not_from_fork", "safe_az_pr_none"] {
+        let (_, findings) = scan(&fix(case), &Options::default());
+        assert!(!findings.is_empty() && findings.iter().all(|f| f.suppressed.is_some()), "{case}");
+    }
+}
+
+#[test]
+fn other_ci_paths_cross_files() {
+    // a variable set in an included file, read in the job that extends it
+    let (an, findings) = scan(&fix("gl_mr_branch_gemini_include"), &Options::default());
+    assert_eq!(findings[0].path[0].file, "ci/ai.yml");
+    assert_eq!(findings[0].file, ".gitlab-ci.yml");
+    assert_eq!(an.files_scanned.borrow().len(), 2);
+    // a script the job calls
+    let (_, findings) = scan(&fix("gl_commit_message_aider_script"), &Options::default());
+    assert_eq!((findings[0].file.as_str(), findings[0].path[0].file.as_str()), ("ci/autofix.sh", ".gitlab-ci.yml"));
+    // a step template given the branch name as a parameter
+    let (_, findings) = scan(&fix("az_template_branch_to_gemini"), &Options::default());
+    assert!(findings.iter().all(|f| f.file == "templates/describe.yml"));
+    // one pipeline file given by itself
+    let file = fix("gl_mr_description_codex_job_token").join(".gitlab-ci.yml");
+    assert_eq!(cli(&["scan", s(&file)]).0, 1);
+    let file = fix("az_pwsh_branch_to_claude").join(".azure-pipelines").join("review.yml");
+    assert_eq!(cli(&["scan", s(&file), "--fail-on", "medium"]).0, 1);
+}
+
+#[test]
 fn sarif_has_code_flow_and_rules() {
     let (_, findings) = scan(&fix("p2s_cross_job"), &Options::default());
     let doc: serde_json::Value = serde_json::from_str(&report::as_sarif(&findings)).unwrap();

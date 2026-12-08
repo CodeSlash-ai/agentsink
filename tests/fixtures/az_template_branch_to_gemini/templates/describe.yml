@@ -1,0 +1,16 @@
+parameters:
+  - name: branch
+    type: string
+  - name: model
+    type: string
+    default: gemini-2.5-flash
+
+steps:
+  - bash: npm install -g @google/gemini-cli
+  - bash: |
+      gemini --yolo -m ${{ parameters.model }} -p "Describe what the branch ${{ parameters.branch }} changes" > description.txt
+      az repos pr update --id "$SYSTEM_PULLREQUEST_PULLREQUESTID" --description "$(cat description.txt)"
+    displayName: Describe the pull request
+    env:
+      GEMINI_API_KEY: $(GeminiKey)
+      AZURE_DEVOPS_EXT_PAT: $(System.AccessToken)
