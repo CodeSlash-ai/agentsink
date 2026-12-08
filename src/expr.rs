@@ -427,16 +427,19 @@ pub fn approval_environment(value: &str, outsiders_only: bool) -> Option<String>
         return None;
     }
     let plain = |n: &str| rx!(r"^[\w .-]+$").is_match(n) && !is_external(n);
+    let named = |n: &str| {
+        rx!(r"(?i)(?:^|[\s_.-])(?:approval|approvals|approve|manual[\s_.-]approval|external[\s_.-]contributors?|external[\s_.-]prs?|untrusted|fork[\s_.-]prs?)(?:$|[\s_.-])").is_match(n)
+            && !rx!(r"(?i)(?:^|[\s_.-])(?:no|non|not|auto|skip|un|without)[\s_.-]?approv").is_match(n)
+    };
     if value.contains("${{") {
         // given to outsiders only: the name follows a test that the head repository is another one
         let m = rx!(r"(?:!=\s*github\.repository|head\.repo\.fork(?:\s*==\s*true)?)\s*\)*\s*&&\s*'([^']+)'").find(value)?;
-        return m.get(1).filter(|n| plain(n)).map(|n| n.to_string());
+        return m.get(1).filter(|n| plain(n) && named(n)).map(|n| n.to_string());
     }
     if !plain(value) {
         return None;
     }
-    let named = rx!(r"(?i)(?:^|[\s_.-])(?:approval|approvals|approve|manual[\s_.-]approval|external[\s_.-]contributors?|external[\s_.-]prs?|untrusted|fork[\s_.-]prs?)(?:$|[\s_.-])").is_match(value)
-        && !rx!(r"(?i)(?:^|[\s_.-])(?:no|non|not|auto|skip|un|without)[\s_.-]?approv").is_match(value);
+    let named = named(value);
     (named || outsiders_only).then(|| value.to_string())
 }
 
