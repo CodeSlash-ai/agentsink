@@ -1361,7 +1361,7 @@ impl Analyzer {
             let mut said = Vec::new();
             step.strings(&mut said);
             (!uses.is_empty() && !known.iter().any(|k| uses.starts_with(k)))
-                || said.iter().any(|t| t.contains("GITHUB_ENV") || t.contains("exportVariable"))
+                || said.iter().any(|t| t.contains("GITHUB_ENV") || t.contains("exportVariable") || t.to_lowercase().contains("github.env") || t.contains("GITHUB_\"\"ENV"))
                 || (uses.starts_with("actions/github-script@") && said.iter().any(|t| t.contains("require(") || t.contains("import(")))
                 || !plain_commands(step.get("run").text())
         });
@@ -2738,8 +2738,12 @@ fn plain_commands(run: &str) -> bool {
     const KNOWN: &[&str] = &[
         "echo", "printf", "git", "gh", "jq", "curl", "cat", "mkdir", "test", "true", "false", "exit", "set", "cd", "ls", "grep", "sed", "awk", "tr", "cut", "head", "tail", "sort", "uniq",
         "wc", "date", "sleep", "rm", "cp", "mv", "touch", "tee", "read", "export", "local", "return", "continue", "break", ":", "if", "then", "else", "elif", "fi", "for", "do", "done",
-        "while", "until", "case", "esac", "in", "{", "}", "[[", "[", "!", "basename", "dirname", "xargs", "base64", "sha256sum", "diff", "find", "pwd", "env", "unset", "shift", "wait",
+        "while", "until", "case", "esac", "in", "{", "}", "[[", "[", "!", "basename", "dirname", "base64", "sha256sum", "diff", "pwd", "unset", "shift", "wait",
     ];
+    // an alias can make `git` run anything, and `awk` can start a program
+    if run.contains("alias.") || run.contains("system(") || run.contains("core.hooksPath") {
+        return false;
+    }
     let bare = rx!(r#""(?:[^"\\]|\\.)*"|'[^']*'"#).replace_all(run, |_| "\"\"".to_string());
     bare.split(|c| matches!(c, '\n' | ';' | '|' | '&' | '(' | '`')).all(|seg| {
         let mut words = seg.split_whitespace().skip_while(|w| rx!(r"^[A-Za-z_]\w*\+?=").is_match(w));

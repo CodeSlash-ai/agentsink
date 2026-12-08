@@ -379,6 +379,28 @@ fn runs_tainted(text: &str, tv: &TMap, files: &TMap) -> bool {
     var_names(rest).iter().any(|n| tv.contains(n)) || (shell_form && files.iter().any(|(f, _)| mentions_file(rest, f)))
 }
 
+/// A tainted value handed to a command that runs what it is given: the program `timeout` or
+/// `nohup` starts, the command line of `watch`, `ssh` or `su -c`, a variable setting for `env`,
+/// the statement of a database client.
+fn handed_to_runner(text: &str, tv: &TMap) -> bool {
+    let live = |n: &str| tv.get(n).map(|t| !t.is_empty()).unwrap_or(false);
+    if !["watch", "timeout", "nohup", "nice", "setsid", "stdbuf", "exec", "command", "time", "env", "ssh", "su", "psql", "mysql", "sqlite3"].iter().any(|w| text.contains(w)) {
+        return false;
+    }
+    let first = rx!(concat!(
+        r#"(?:^|[;&|]\s*|\$\(\s*|\bthen\s+|\bdo\s+)(?:sudo\s+)?(?:watch|timeout|nohup|nice|setsid|stdbuf|exec|command|time|env)\s+"#,
+        r#"(?:-\S+\s+|\d+[smhd]?\s+|[A-Za-z_]\w*=\S*\s+)*"?\$\{?([A-Za-z_]\w*)\}?"#
+    ))
+    .find_all(text)
+    .iter()
+    .any(|m| m.get(1).map(live).unwrap_or(false));
+    let after = |m: Option<crate::rx::M>| m.map(|m| var_names(&text[m.end..]).iter().any(|n| live(n))).unwrap_or(false);
+    first
+        || after(rx!(r"(?:^|[;&|]\s*)ssh\s+(?:-\S+\s+)*\S+\s").find(text))
+        || after(rx!(r"(?:^|[;&|]\s*)(?:sudo\s+)?su\s[^|;&]*\s-c\s").find(text))
+        || after(rx!(r"(?:^|[;&|]\s*)(?:psql|mysql|sqlite3)\s[^|;&]*\s-(?:c|e)\s").find(text))
+}
+
 fn command_position(text: &str, tv: &TMap) -> bool {
     rx!(r#"^\s*"?\$\{?([A-Za-z_]\w*)\}?"?(?:\s|$)"#).find(text).and_then(|m| m.get(1)).map(|v| tv.contains(v)).unwrap_or(false)
 }
@@ -851,7 +873,7 @@ pub fn analyze(
             } else {
                 text
             };
-            let found: Option<(&'static str, &str)> = if runs_tainted(text, &tv, &files) || command_position(text, &tv) {
+            let found: Option<(&'static str, &str)> = if runs_tainted(text, &tv, &files) || command_position(text, &tv) || handed_to_runner(text, &tv) {
                 Some(("shell-exec", "run as a command"))
             } else if let Some(own) = host.write_sink(text) {
                 Some(own)
