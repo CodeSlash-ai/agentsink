@@ -47,7 +47,10 @@ pub fn only(text: &str, ext: &str, sub: &str) -> Option<String> {
 
 fn python(text: &str, sub: &str) -> Option<String> {
     // code reached by name: not something a reading of branches can follow
-    if ["getattr(", "globals()", "locals()", "set_defaults(func", ".command(", "fire.Fire", "importlib", "eval(", "exec("].iter().any(|w| text.contains(w)) {
+    if ["getattr(", "globals()", "locals()", "set_defaults(func", ".command(", "fire.Fire", "importlib", "eval(", "exec(", "vars(", "__dict__", "sys.modules", "__file__", "sys.argv[0]"]
+        .iter()
+        .any(|w| text.contains(w))
+    {
         return None;
     }
     let lines: Vec<&str> = text.split('\n').collect();
@@ -78,12 +81,26 @@ fn python(text: &str, sub: &str) -> Option<String> {
     if tests.len() < 2 {
         return None;
     }
-    // the subject must be the command word and nothing else: not reassigned along the way
-    if rx!(r"^\w+$").is_match(&subject) {
-        let assigned = lines.iter().filter(|l| l.trim_start().starts_with(&format!("{subject} =")) || l.trim_start().starts_with(&format!("{subject}="))).count();
-        if assigned > 1 {
-            return None;
-        }
+    // the subject must be the command word itself: `sys.argv[1]`, a name given that value once,
+    // or the attribute argparse stores the subcommand in. A mode read from an option, the
+    // environment or a function's parameter is something else.
+    let is_command_word = if subject == "sys.argv[1]" {
+        true
+    } else if let Some((_, attr)) = subject.rsplit_once('.') {
+        text.contains("add_subparsers(") && (text.contains(&format!("dest='{attr}'")) || text.contains(&format!("dest=\"{attr}\"")))
+    } else {
+        let gives: Vec<&&str> = lines.iter().filter(|l| l.trim_start().starts_with(&format!("{subject} =")) || l.trim_start().starts_with(&format!("{subject}="))).collect();
+        gives.len() == 1 && gives[0].contains("sys.argv[1]") && !gives[0].contains("==")
+    };
+    // and it must not be walked over several words or given another value on the way
+    let rebound = text.contains(&format!("for {subject} in")) || lines.iter().any(|l| {
+        l.match_indices(subject.as_str()).any(|(at, m)| {
+            let rest = l[at + m.len()..].trim_start();
+            subject.contains('.') && rest.starts_with('=') && !rest.starts_with("==")
+        })
+    }) || text.contains(".pop(0)") || text.contains("argv[1:]") || text.contains("argv[2:]");
+    if !is_command_word || rebound {
+        return None;
     }
     let body_end = |i: usize, ind: usize| -> usize {
         let mut j = i + 1;
@@ -102,8 +119,16 @@ fn python(text: &str, sub: &str) -> Option<String> {
     };
     let mut keep = vec![true; n];
     let mut inline_cut: Vec<usize> = Vec::new();
-    for (i, ind, _, _, name, inline) in &tests {
+    // which tests share an `if`/`elif` chain with the one for `sub`
+    let mut chain_of: Vec<usize> = Vec::new();
+    for (k, t) in tests.iter().enumerate() {
+        let joins = k > 0 && t.2 && tests[k - 1].1 == t.1;
+        chain_of.push(if joins { chain_of[k - 1] } else { k });
+    }
+    let sub_chains: Vec<usize> = tests.iter().enumerate().filter(|(_, t)| t.4 == sub).map(|(k, _)| chain_of[k]).collect();
+    for (k, (i, ind, _, _, name, inline)) in tests.iter().enumerate() {
         let end = body_end(*i, *ind);
+        let in_sub_chain = sub_chains.contains(&chain_of[k]);
         if name != sub {
             keep[*i + 1..=end].iter_mut().for_each(|k| *k = false);
             if *inline {
@@ -115,7 +140,7 @@ fn python(text: &str, sub: &str) -> Option<String> {
         while j < n && lines[j].trim().is_empty() {
             j += 1;
         }
-        if j < n && indent_of(lines[j]) == *ind && lines[j].trim_start().starts_with("else") && lines[j].trim_end().ends_with(':') {
+        if in_sub_chain && j < n && indent_of(lines[j]) == *ind && lines[j].trim_start().starts_with("else") && lines[j].trim_end().ends_with(':') {
             let e = body_end(j, *ind);
             keep[j + 1..=e].iter_mut().for_each(|k| *k = false);
         }
@@ -174,6 +199,28 @@ fn python(text: &str, sub: &str) -> Option<String> {
     for (d, (_, a, b, _)) in defs.iter().enumerate() {
         if !live[d] {
             keep[*a..=*b].iter_mut().for_each(|k| *k = false);
+        }
+    }
+    // what is left must not start the program over with another command: a call back into the
+    // function that holds the chain, or another command's name as a word of its own
+    let holder = defs.iter().find(|(_, a, b, _)| tests[0].0 >= *a && tests[0].0 <= *b).map(|(name, _, _, _)| name.clone());
+    let test_lines: Vec<usize> = tests.iter().map(|t| t.0).collect();
+    for k in 0..n {
+        if !keep[k] || inline_cut.contains(&k) {
+            continue;
+        }
+        let l = lines[k];
+        if let Some(h) = &holder {
+            if in_def(k) && !l.trim_start().starts_with("def ") && !l.trim_start().starts_with("async def ") && word_in(l, h) {
+                return None;
+            }
+        }
+        if !test_lines.contains(&k) && !l.contains("add_parser") && !l.contains("choices") {
+            for t in &tests {
+                if t.4 != sub && (l.contains(&format!("'{}'", t.4)) || l.contains(&format!("\"{}\"", t.4))) {
+                    return None;
+                }
+            }
         }
     }
     Some(
@@ -252,19 +299,41 @@ fn javascript(text: &str, sub: &str) -> Option<String> {
     if !text.is_ascii() {
         return None; // positions below are bytes; a file with other text is left whole
     }
-    if [".command(", "yargs", "eval(", "new Function", "require(process", "import(process"].iter().any(|w| text.contains(w)) {
+    if [".command(", "yargs", "eval(", "new Function", "require(process", "import(process", "__filename", "process.argv[1]", "import.meta", "argv.slice", "argv.shift"].iter().any(|w| text.contains(w)) {
         return None;
     }
+    // the one name that holds the command word: declared once, from `process.argv[2]`
+    let holds_word = |subject: &str| -> bool {
+        if subject == "process.argv[2]" {
+            return true;
+        }
+        if !subject.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$') {
+            return false;
+        }
+        let declared: usize = ["const", "let", "var"].iter().map(|kw| text.matches(&format!("{kw} {subject} ")).count() + text.matches(&format!("{kw} {subject}=")).count()).sum();
+        let from_argv = ["const", "let", "var"].iter().any(|kw| text.contains(&format!("{kw} {subject} = process.argv[2]")));
+        let reassigned = text.match_indices(&format!("{subject} =")).filter(|(at, m)| {
+            let before_ok = *at == 0 || !(text.as_bytes()[at - 1].is_ascii_alphanumeric() || matches!(text.as_bytes()[at - 1], b'_' | b'.' | b'$'));
+            before_ok && !text[at + m.len()..].starts_with('=')
+        }).count();
+        declared == 1 && from_argv && reassigned == 1
+    };
+    let mut subjects: Vec<String> = Vec::new();
+    let mut others: Vec<String> = Vec::new();
     let b = text.as_bytes();
     let mut out: Vec<u8> = b.to_vec();
     let mut cut = false;
     // switch (cmd) { case 'a': ... break; case 'b': ... }
     let sw = rx!(concat!(
-        r"\bswitch\s*\(\s*(?:",
+        r"\bswitch\s*\(\s*(",
         r"(?:args|opts|options|ns|parsed|argv)\.\w+|sys\.argv\[1\]|process\.argv\[2\]|argv\[[012]\]|args\[0\]|argv\._\[0\]|cmd|command|subcommand|mode|action|task|op",
         r")\s*\)\s*\{"
     ));
     for m in sw.find_all(text) {
+        if !holds_word(m.get(1).unwrap_or("")) {
+            return None;
+        }
+        subjects.push(m.get(1).unwrap_or("").to_string());
         let open = m.end - 1;
         let end = close_of(b, open)?;
         // labels at the switch's own depth
@@ -314,10 +383,17 @@ fn javascript(text: &str, sub: &str) -> Option<String> {
             }
         }
         // a branch that runs on into the next one is not a branch of its own
+        // its last statement must leave; one that only may (`if (x) break;`) does not count
         let last = segs.len().saturating_sub(1);
-        if segs.iter().take(last).any(|(_, a, z)| !rx!(r"\b(?:break|return|throw|continue)\b|process\.exit").is_match(&text[*a..*z])) {
+        let runs_on = |a: usize, z: usize| -> bool {
+            let code = rx!(r"(?s)/\*.*?\*/|//[^\n]*").replace_all(&text[a..z], |_| String::new());
+            let end = code.trim().trim_end_matches('}').trim();
+            !end.lines().last().map(|l| rx!(r"^\s*(?:break|return\b[^\n]*|throw\b[^\n]*|process\.exit\([^\n]*)\s*;?\s*$").is_match(l)).unwrap_or(false)
+        };
+        if segs.iter().take(last).any(|(_, a, z)| runs_on(*a, *z)) {
             return None;
         }
+        others.extend(labels.iter().filter_map(|(_, _, n)| n.clone()).filter(|n| n != sub));
         for (names, a, z) in &segs {
             if !names.iter().any(|n| n.as_deref() == Some(sub)) {
                 blank(&mut out, *a, *z);
@@ -327,20 +403,37 @@ fn javascript(text: &str, sub: &str) -> Option<String> {
     }
     // if (cmd === 'a') { ... } else if (cmd === 'b') { ... } else { ... }
     let test = rx!(concat!(
-        r"\bif\s*\(\s*(?:",
+        r"\bif\s*\(\s*(",
         r"(?:args|opts|options|ns|parsed|argv)\.\w+|sys\.argv\[1\]|process\.argv\[2\]|argv\[[012]\]|args\[0\]|argv\._\[0\]|cmd|command|subcommand|mode|action|task|op",
         r#")\s*===?\s*['"]([\w-]+)['"]\s*\)\s*\{"#
     ));
     let tests = test.find_all(text);
-    if tests.len() >= 2 && tests.iter().any(|m| m.get(1) == Some(sub)) {
-        for m in &tests {
+    if tests.len() >= 2 && tests.iter().any(|m| m.get(2) == Some(sub)) {
+        // the `else` of the chain the test for `sub` is in runs only when no command matched
+        let chained = |k: usize| k > 0 && rx!(r"^\s*else\s*$").is_match(&text[close_of(b, tests[k - 1].end - 1).unwrap_or(0)..tests[k].start]);
+        let mut chain_of: Vec<usize> = Vec::new();
+        for k in 0..tests.len() {
+            chain_of.push(if chained(k) { chain_of[k - 1] } else { k });
+        }
+        let sub_chains: Vec<usize> = (0..tests.len()).filter(|k| tests[*k].get(2) == Some(sub)).map(|k| chain_of[k]).collect();
+        for (k, m) in tests.iter().enumerate() {
+            if !holds_word(m.get(1).unwrap_or("")) {
+                return None;
+            }
+            subjects.push(m.get(1).unwrap_or("").to_string());
+            if m.get(2) != Some(sub) {
+                others.push(m.get(2).unwrap_or("").to_string());
+            }
             let open = m.end - 1;
             let end = close_of(b, open)?;
-            if m.get(1) != Some(sub) {
+            if m.get(2) != Some(sub) {
                 blank(&mut out, open + 1, end - 1);
                 cut = true;
             }
             // a closing `else { ... }` runs only when no command matched
+            if !sub_chains.contains(&chain_of[k]) {
+                continue;
+            }
             if let Some(em) = rx!(r"^\s*else\s*\{").find(&text[end..]) {
                 let eopen = end + em.end - 1;
                 let eend = close_of(b, eopen)?;
@@ -353,6 +446,16 @@ fn javascript(text: &str, sub: &str) -> Option<String> {
         return None;
     }
     let pruned = String::from_utf8(out).ok()?;
+    // one subject decides, and what is left must not name another command as a word of its own
+    // (a call that starts the program over)
+    subjects.dedup();
+    if subjects.len() != 1 {
+        return None;
+    }
+    let bare = rx!(r#"\bcase\s+['"][\w-]+['"]\s*:|===?\s*['"][\w-]+['"]"#).replace_all(&pruned, |_| String::new());
+    if others.iter().any(|o| bare.contains(&format!("'{o}'")) || bare.contains(&format!("\"{o}\""))) {
+        return None;
+    }
     // top-level functions nothing left in the file names
     let def = rx!(r"(?m)^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(|^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)");
     let pb = pruned.as_bytes();

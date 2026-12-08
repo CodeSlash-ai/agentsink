@@ -132,6 +132,8 @@ pub struct Level {
     pub steps: OMap<TMap>,
     /// Steps of this job that check who is asking, or that only run when such a step allowed it.
     pub checked: BTreeSet<String>,
+    /// Steps that fetch who is asking (a permission, the author's association) without testing it.
+    pub asked: BTreeSet<String>,
 }
 
 struct Call {
@@ -1348,8 +1350,22 @@ impl Analyzer {
                 }
             }
         }
-        if strings.iter().any(|s| s.contains("GITHUB_ENV")) {
-            consts.retain(|(n, _)| !strings.iter().any(|s| s.contains("GITHUB_ENV") && s.contains(n.as_str())));
+        // names are matched whatever their case, so two spellings of one name settle nothing
+        let lower: Vec<String> = consts.iter().map(|(n, _)| n.to_lowercase()).collect();
+        consts.retain(|(n, _)| lower.iter().filter(|l| **l == n.to_lowercase()).count() == 1);
+        // and the value is fixed only if no step could change the environment: a write to
+        // GITHUB_ENV, `core.exportVariable`, a program or an action whose doings are not in view
+        let could_set = job.get("steps").as_seq().map(|v| &v[..]).unwrap_or(&[]).iter().any(|step| {
+            let uses = step.get("uses").text().to_lowercase();
+            let known = ["actions/checkout@", "actions/setup-", "actions/cache", "actions/upload-artifact", "actions/download-artifact", "actions/github-script@"];
+            let mut said = Vec::new();
+            step.strings(&mut said);
+            (!uses.is_empty() && !known.iter().any(|k| uses.starts_with(k)))
+                || said.iter().any(|t| t.contains("GITHUB_ENV") || t.contains("exportVariable"))
+                || rx!(r"\.(?:sh|bash|py|js|mjs|cjs|ts|rb|pl)\b|\b(?:make|npm|npx|yarn|pnpm|bun|just|task|source)\s|(?:^|\s)\.\s+\S").is_match(step.get("run").text())
+        });
+        if could_set {
+            consts.clear();
         }
         let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone(), text: strings.join("\n"), consts };
         // run logs the job reads, or sends an agent to read: which workflow's? Its name is looked
@@ -1495,8 +1511,8 @@ impl Analyzer {
                 }
             }
         }
-        let mut lv = Level { env: wf_env.clone(), steps: OMap::new(), checked: BTreeSet::new() };
-        let before = Level { env: wf_env.clone(), steps: OMap::new(), checked: BTreeSet::new() };
+        let mut lv = Level { env: wf_env.clone(), steps: OMap::new(), checked: BTreeSet::new(), asked: BTreeSet::new() };
+        let before = Level { env: wf_env.clone(), steps: OMap::new(), checked: BTreeSet::new(), asked: BTreeSet::new() };
         self.env_into(job.get("env"), &cx, &before, &mut lv.env, &guard);
 
         let uses = job.get("uses").text();
@@ -1732,9 +1748,9 @@ impl Analyzer {
             expr::requirements(st.get("if").text()).iter().find_map(|t| {
                 let m = rx!(r"^env\.(\w+)\s*(==|!=)\s*'([^']*)'$").find(t)?;
                 let (name, lit) = (m.get(1)?, m.get(3)?);
-                let (_, val) = jc.consts.iter().find(|(n, _)| n == name)?;
+                let (_, val) = jc.consts.iter().find(|(n, _)| n.eq_ignore_ascii_case(name))?;
                 let holds = val.eq_ignore_ascii_case(lit) == (m.get(2) == Some("=="));
-                (!holds && matches!(st.get("env").get(name), Y::Null)).then(|| format!("`env.{name}` is fixed to '{val}' in this workflow, so this step never runs"))
+                (!holds && st.get("env").as_map().map(|m| !m.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))).unwrap_or(true)).then(|| format!("`env.{name}` is fixed to '{val}' in this workflow, so this step never runs"))
             })
         };
         let guard = cx.guard.clone().or_else(switched_off).or_else(|| expr::trust_gate(st.get("if").text(), &trigger_set(&cx.triggers)));
@@ -1748,7 +1764,15 @@ impl Analyzer {
             .iter()
             .filter(|t| !rx!(r"(?i)outputs\.[\w-]*(?:fork|external|cross|untrusted|outsider)[\w-]*\s*(?:==\s*'true'|!=\s*'false')").is_match(t))
             .flat_map(|t| rx!(r"steps\.([\w-]+)\.(?:outputs|outcome|conclusion)").find_all(t).iter().filter_map(|m| m.get(1).map(|s| s.to_lowercase())).collect::<Vec<_>>())
-            .find(|id| lv.checked.contains(id));
+            .find(|id| lv.checked.contains(id))
+            // or the condition itself tests what a step fetched: `steps.who.outputs.assoc == 'OWNER'`
+            .or_else(|| {
+                expr::requirements(step_if)
+                    .iter()
+                    .filter(|t| rx!(r"'(?:OWNER|MEMBER|COLLABORATOR|admin|write|maintain)'|\x22(?:OWNER|MEMBER|COLLABORATOR)\\?\x22").is_match(t) && !rx!(r"!=\s*'|!\s*contains").is_match(t))
+                    .flat_map(|t| rx!(r"steps\.([\w-]+)\.outputs").find_all(t).iter().filter_map(|m| m.get(1).map(|s| s.to_lowercase())).collect::<Vec<_>>())
+                    .find(|id| lv.asked.contains(id))
+            });
         if !sid.is_empty() {
             let mut text = Vec::new();
             st.strings(&mut text);
@@ -1757,11 +1781,12 @@ impl Analyzer {
             // association, an approval check (a bot filter or a quota is not one)
             // and only when the answer is compared with something: a step that copies the
             // association into an output or the prompt, and names no role, tests nothing
-            let names_role = text.iter().any(|t| rx!(r"\b(?:OWNER|MEMBER|COLLABORATOR|CONTRIBUTOR)\b|\b(?:admin|write|maintain|triage)\b").is_match(t));
-            let asks = text.iter().any(|t| {
-                rx!(r"check-approval").is_match(t)
-                    || (names_role && rx!(r"getCollaboratorPermissionLevel|collaborators/[^\s\x22']+/permission|checkCollaborator\b|author_association").is_match(t))
-            });
+            let names_role = text.iter().any(|t| rx!(r#"\b(?:OWNER|MEMBER|COLLABORATOR|CONTRIBUTOR)\b|["'|(](?:admin|write|maintain|triage)["'|)]"#).is_match(t));
+            let fetches = text.iter().any(|t| rx!(r"getCollaboratorPermissionLevel|collaborators/[^\s\x22']+/permission|checkCollaborator\b|author_association").is_match(t));
+            let asks = text.iter().any(|t| rx!(r"check-approval").is_match(t)) || (names_role && fetches);
+            if fetches && !names_role {
+                lv.asked.insert(sid.clone());
+            }
             // or the step works out whether the pull request comes from this repository
             let same_repo = text.iter().any(|t| {
                 (t.contains("github.repository") || t.contains("GITHUB_REPOSITORY"))
@@ -2551,7 +2576,7 @@ impl Analyzer {
         inner_cx.needs = OMap::new();
         inner_cx.guard = guard.clone();
         inner_cx.action_dir = action_file.parent().map(|p| p.to_path_buf());
-        let mut inner = Level { env: env.clone(), steps: OMap::new(), checked: BTreeSet::new() };
+        let mut inner = Level { env: env.clone(), steps: OMap::new(), checked: BTreeSet::new(), asked: BTreeSet::new() };
         self.steps(action.get("runs").get("steps"), &inner_cx, &mut inner, files, jc, depth + 1);
         let mut outs: TMap = OMap::new();
         if let Some(m) = action.get("outputs").as_map() {
@@ -2617,44 +2642,67 @@ impl<'a> shell::Host for RunHost<'a> {
 }
 
 /// Can the permission lookup in this job stop anything? A step that only fetches the answer, to
-/// print it or to hand it to the prompt, is not a check: the lookup counts when its step can fail
-/// on the answer, when a later `if:` or a job output reads what it found, or when it is an action
-/// whose inner workings are not in view.
+/// print it or to hand it to the prompt, is not a check: the lookup counts when its step fails
+/// on what it found, when what it found picks the agent's tools or is written to a variable a
+/// later `if:` reads, or when it is an action whose inner workings are not in view. (A later
+/// step whose own `if:` reads the lookup's output is handled where that step is read.)
 fn lookup_gates(job: &Y) -> bool {
     let Some(steps) = job.get("steps").as_seq() else { return true };
     let ifs: Vec<&str> = steps.iter().map(|st| st.get("if").text()).collect();
-    let mut exported = Vec::new();
-    job.get("outputs").strings(&mut exported);
     let mut found = false;
     for st in steps {
-        let mut text = Vec::new();
-        st.strings(&mut text);
+        if st.get("continue-on-error").text() == "true" {
+            continue;
+        }
+        // what the step runs and is given, apart from a prompt (which may only talk about it)
+        let mut text: Vec<&str> = Vec::new();
+        st.get("run").strings(&mut text);
+        st.get("env").strings(&mut text);
+        if let Some(with) = st.get("with").as_map() {
+            for (k, v) in with.iter() {
+                if !rx!(r"(?i)prompt|instruction").is_match(k) {
+                    v.strings(&mut text);
+                }
+            }
+        }
         if !text.iter().any(|s| rx!(r"getCollaboratorPermissionLevel|collaborators/[^\s\x22']+/permission|checkCollaborator\b").is_match(s)) {
             continue;
         }
         found = true;
-        let stops = text.iter().any(|s| rx!(r"\bexit\s+[1-9$\x22]|core\.setFailed|process\.exit\(\s*[1-9]|\bthrow\s|sys\.exit\(|\breturn\s+1\b").is_match(s));
+        let code: Vec<String> = text.iter().map(|s| rx!(r"(?m)(?:^|\s)(?:#|//)[^\n]*$").replace_all(s, |_| String::new())).collect();
+        // it fails on the answer: a role is compared, and the step exits or ends on the test
+        let compares = code.iter().any(|s| rx!(r#"["'|(](?:admin|write|maintain|triage|read|none)["'|)]"#).is_match(s));
+        let exits = code.iter().any(|s| rx!(r"\bexit\s+[1-9$\x22]|core\.setFailed|process\.exit\(\s*[1-9]|\bthrow\s|\braise\s|sys\.exit\(|\breturn\s+1\b").is_match(s));
+        let ends_on_test = code.iter().any(|s| {
+            s.lines().rev().find(|l| !l.trim().is_empty()).map(|l| rx!(r"\bgrep\s+-\w*q|^\s*\[\[?\s.*\]\]?\s*$|^\s*test\s").is_match(l)).unwrap_or(false)
+        });
+        let stops = compares && (exits || ends_on_test);
         let uses = st.get("uses").text().to_lowercase();
         let opaque = !uses.is_empty() && !uses.starts_with("actions/github-script");
         let id = st.get("id").text().to_lowercase();
-        let read_later = !id.is_empty() && {
-            let needle = format!("steps.{id}.");
-            ifs.iter().chain(exported.iter()).any(|c| c.to_lowercase().contains(&needle))
-        };
-        let through_env = text.iter().any(|s| s.contains("GITHUB_ENV")) && ifs.iter().any(|c| c.contains("env."));
+        // a variable it writes for later steps, and a later `if:` that reads that variable
+        let through_env = code.iter().any(|s| {
+            s.lines().filter(|l| l.contains("GITHUB_ENV")).any(|l| {
+                rx!(r"\b([A-Za-z_]\w*)=").find_all(l).iter().filter_map(|m| m.get(1)).any(|name| {
+                    let needle = format!("env.{}", name.to_lowercase());
+                    ifs.iter().any(|c| c.to_lowercase().contains(&needle))
+                })
+            })
+        });
         // or what it found picks the tools the agent gets (`--allowedTools "Read${{ steps.trust.outputs.more }}"`)
         let picks_tools = !id.is_empty() && {
             let needle = format!("steps.{id}.");
-            let mut all = Vec::new();
-            for other in steps {
-                other.get("with").strings(&mut all);
-            }
-            all.iter().any(|v| v.to_lowercase().contains(&needle) && rx!(r"(?i)allowed.?tools|disallowed|--tools\b|sandbox|permission-mode|extra-rules").is_match(v))
-                || steps.iter().any(|other| {
-                    other.get("with").as_map().map(|m| m.iter().any(|(k, v)| v.text().to_lowercase().contains(&needle) && rx!(r"(?i)tools|rules|sandbox|permission").is_match(k))).unwrap_or(false)
-                })
+            steps.iter().any(|other| {
+                other.get("with").as_map().map(|m| {
+                    m.iter().any(|(k, v)| {
+                        !rx!(r"(?i)prompt|instruction").is_match(k)
+                            && v.text().to_lowercase().contains(&needle)
+                            && (rx!(r"(?i)tools|rules|sandbox|permission").is_match(k) || rx!(r"(?i)allowed.?tools|disallowed|--tools\b|permission-mode").is_match(v.text()))
+                    })
+                }).unwrap_or(false)
+            })
         };
-        if stops || opaque || read_later || through_env || picks_tools {
+        if stops || opaque || through_env || picks_tools {
             return true;
         }
     }

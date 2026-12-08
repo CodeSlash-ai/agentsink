@@ -1052,7 +1052,12 @@ pub fn follow(host: &mut RunHost, text: &str, line: usize, vars: &TMap, files: &
             shell_script(host, &path, &rel, vars, files, &passed, first.as_deref(), &mut out);
         } else {
             // the command word: the first argument that is not an option
-            let word = words(&args).into_iter().find(|w| !w.starts_with('-'));
+            // only when it stands first and no second bare word follows: `tool.py --level x ask`
+            // and `tool.py labels ask` are not calls of one known command
+            let ws = words(&args);
+            let bare = |w: &String| !w.starts_with('-') && w.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+            let second = ws.iter().enumerate().skip(1).any(|(k, w)| bare(w) && !ws[k - 1].starts_with('-'));
+            let word = ws.first().filter(|w| bare(w) && !second).cloned();
             program(host, &path, &rel, line, vars, &passed, if stdin { here } else { &[] }, &caller, word.as_deref(), &mut out);
         }
     }

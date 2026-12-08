@@ -74,7 +74,7 @@ pub trait Host {
     }
 }
 
-fn logical_lines(script: &str) -> Vec<(usize, String)> {
+pub(crate) fn logical_lines(script: &str) -> Vec<(usize, String)> {
     let (mut out, mut buf, mut start) = (Vec::new(), String::new(), 0);
     for (i, raw) in script.split('\n').enumerate() {
         if buf.is_empty() {
@@ -431,8 +431,16 @@ fn line_taints(host: &mut dyn Host, text: &str, ln: usize, tv: &TMap, files: &TM
     // `grep -v -F -f seen.txt ids.txt > new.txt`: the pattern file decides which lines of the
     // other input come through, and none of its own text does
     let sifted;
-    let text: &str = if text.contains("grep") && rx!(r"\bgrep\b[^|;&]*?\s(?:-\w*f|--file)[= ]").is_match(text) {
-        sifted = rx!(r#"(\bgrep\b[^|;&]*?\s(?:-\w*f|--file)[= ]\s*)"?[\w./${}-]+"?"#).replace_all(text, |m| m.get(1).unwrap_or("").to_string());
+    let text: &str = if text.contains("grep") && rx!(r"\bgrep\b[^|;&)]*?\s(?:-\w*f|--file)[= ]").is_match(text) {
+        sifted = rx!(r#"(\bgrep\b[^|;&)]*?\s(?:-\w*f|--file)[= ]\s*)"?[\w./${}-]+"?"#).replace_all(text, |m| {
+            let lead = m.get(1).unwrap_or("");
+            // `-e -f x`, `-ef x` and `-- -f x` make `-f` or `x` something other than a pattern file
+            if rx!(r"\s-\w*e\w*\s|\s--\s|\s-\w*e\w*f[= ]\s*$").is_match(lead) {
+                m.as_str().to_string()
+            } else {
+                lead.to_string()
+            }
+        });
         &sifted
     } else {
         text
@@ -540,7 +548,15 @@ pub fn analyze(
             }
         }
         let mut set_aside: Vec<(String, Vec<Taint>)> = Vec::new();
-        for var in &pins[idx] {
+        for (var, literal) in &pins[idx] {
+            // a number or a hash carries no text, but whoever wrote it still picks which one a
+            // command that writes is pointed at
+            if !literal
+                && rx!(r"\bgh\s+(?:issue|pr|release|label|api|repo|workflow|run|secret|variable)\b|\bgit\s+(?:push|commit|tag|merge|checkout|branch|config|remote|apply|am)\b|\b(?:curl|wget|glab|az)\b")
+                    .is_match(text)
+            {
+                continue;
+            }
             if let Some(ts) = tv.get(var).cloned().filter(|ts| !ts.is_empty()) {
                 tv.insert(var.clone(), Vec::new());
                 set_aside.push((var.clone(), ts));
