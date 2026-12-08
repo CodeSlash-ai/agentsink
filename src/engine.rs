@@ -65,7 +65,7 @@ pub struct JobCtx {
 impl JobCtx {
     /// Secrets beyond the key the agent needs to reach its model.
     fn other_secrets(&self) -> bool {
-        let model = rx!(r"(?i)ANTHROPIC|CLAUDE|OPENAI|CODEX|OPENCODE|GEMINI|GOOGLE_API|VERTEX|MISTRAL|OPENROUTER|LLM|MODEL");
+        let model = rx!(r"(?i)ANTHROPIC|CLAUDE|OPENAI|CODEX|OPENCODE|GEMINI|GOOGLE_API|VERTEX|MISTRAL|OPENROUTER|FIREWORKS|GROQ|TOGETHER|DEEPSEEK|XAI_|GROK|COHERE|PERPLEXITY|CEREBRAS|DASHSCOPE|QWEN|MOONSHOT|ZHIPU|BIGMODEL|LLM|MODEL");
         self.secrets.iter().any(|s| !model.is_match(s))
     }
     pub fn privileged(&self) -> bool {
@@ -1568,9 +1568,6 @@ impl Analyzer {
                             // without a name every artifact lands in a folder of its own
                             keys.push(if dir.is_empty() { format!("{name}/{rel}") } else { format!("{dir}/{name}/{rel}") });
                         }
-                        if !dir.is_empty() {
-                            keys.push(format!("{dir}/"));
-                        }
                         for key in keys {
                             let cur = files.get(&key).cloned().unwrap_or_default();
                             files.insert(key, merge2(&cur, &ts));
@@ -1661,9 +1658,12 @@ impl Analyzer {
             rx!(r"pull_request\.head\.|refs/pull/|github\.head_ref|workflow_run\.head_|merge_commit_sha").is_match(&with).then_some("actions/checkout with the pull request's ref")
         } else {
             let run = st.get("run").text();
-            (run.contains("pr checkout") || run.contains("pull/") || run.contains("FETCH_HEAD") || (run.contains("gh") && run.contains("checkout")))
+            (run.contains("pr checkout") || run.contains("pull/") || run.contains("FETCH_HEAD") || (run.contains("gh") && run.contains("checkout")) || (run.contains("git fetch") && run.contains("HEAD_")) || run.contains("PR_SHA") || run.contains("PR_REF") || run.contains("PR_HEAD"))
                 .then(|| {
                     rx!(r"\bgh\s+pr\s+checkout\b|\bgit\s+checkout\s+FETCH_HEAD").is_match(run)
+                        // `git fetch origin "$HEAD_SHA"` and a checkout of it: the head worked out by hand
+                        || (rx!(r"\bgit\s+fetch\b[^\n]*\$\{?\w*(?:HEAD_SHA|PR_SHA|PR_HEAD|HEAD_REF|PR_REF)\w*").is_match(run)
+                            && rx!(r"\bgit\s+(?:checkout|switch|reset|merge)\b[^\n]*(?:FETCH_HEAD|\$\{?\w*(?:HEAD_SHA|PR_SHA|PR_HEAD|HEAD_REF|PR_REF)\w*)").is_match(run))
                         // a fetch into a ref of its own puts nothing in the workspace until it is checked out
                         || (rx!(r"\bgit\s+fetch\s+(?:-\S+\s+)*\S+\s+[\x22']?\+?(?:refs/)?pull/").is_match(run)
                             && (!rx!(r"pull/[^\s\x22':]+:\S").is_match(run) || rx!(r"\bgit\s+(?:checkout|switch|worktree\s+add|merge|reset)\b").is_match(run)))
