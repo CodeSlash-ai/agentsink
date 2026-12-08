@@ -1362,7 +1362,8 @@ impl Analyzer {
             step.strings(&mut said);
             (!uses.is_empty() && !known.iter().any(|k| uses.starts_with(k)))
                 || said.iter().any(|t| t.contains("GITHUB_ENV") || t.contains("exportVariable"))
-                || rx!(r"\.(?:sh|bash|py|js|mjs|cjs|ts|rb|pl)\b|\b(?:make|npm|npx|yarn|pnpm|bun|just|task|source)\s|(?:^|\s)\.\s+\S").is_match(step.get("run").text())
+                || (uses.starts_with("actions/github-script@") && said.iter().any(|t| t.contains("require(") || t.contains("import(")))
+                || !plain_commands(step.get("run").text())
         });
         if could_set {
             consts.clear();
@@ -1580,6 +1581,13 @@ impl Analyzer {
                     for (rel, ts) in held {
                         let ts: Vec<Taint> = ts.iter().map(|t| t.then(format!("downloaded again from artifact `{name}`"), &cx.file, line)).collect();
                         let mut keys = vec![if dir.is_empty() { rel.clone() } else { format!("{dir}/{rel}") }];
+                        if !dir.is_empty() {
+                            // read as a group (`git apply incoming/*.patch`, `for f in incoming/*`)
+                            keys.push(format!("{dir}/*"));
+                            if with.get("path").text().trim().starts_with("./") {
+                                keys.push(format!("./{dir}/{rel}"));
+                            }
+                        }
                         if want.is_empty() {
                             // without a name every artifact lands in a folder of its own
                             keys.push(if dir.is_empty() { format!("{name}/{rel}") } else { format!("{dir}/{name}/{rel}") });
@@ -2651,6 +2659,10 @@ fn lookup_gates(job: &Y) -> bool {
     let ifs: Vec<&str> = steps.iter().map(|st| st.get("if").text()).collect();
     let mut found = false;
     for st in steps {
+        let mut whole = Vec::new();
+        st.strings(&mut whole);
+        // seen at all, prompt included: a job that holds one is not "out of view"
+        found |= whole.iter().any(|s| rx!(r"getCollaboratorPermissionLevel|collaborators/[^\s\x22']+/permission|checkCollaborator\b").is_match(s));
         if st.get("continue-on-error").text() == "true" {
             continue;
         }
@@ -2718,4 +2730,22 @@ fn artifact_path(p: &str) -> String {
     let p = rx!(r"(?:\$\{\{\s*github\.workspace\s*\}\}|\$\{?GITHUB_WORKSPACE\}?)/?").replace_all(&p, |_| String::new());
     let p = rx!(r"\$\{(\w+)\}").replace_all(&p, |m| format!("${}", m.get(1).unwrap_or("")));
     p.trim_start_matches("./").trim_end_matches('/').to_string()
+}
+
+/// Does a `run:` script use nothing but everyday commands that cannot set the job's environment
+/// behind the scanner's back? A program, a build tool or a script of the repository could.
+fn plain_commands(run: &str) -> bool {
+    const KNOWN: &[&str] = &[
+        "echo", "printf", "git", "gh", "jq", "curl", "cat", "mkdir", "test", "true", "false", "exit", "set", "cd", "ls", "grep", "sed", "awk", "tr", "cut", "head", "tail", "sort", "uniq",
+        "wc", "date", "sleep", "rm", "cp", "mv", "touch", "tee", "read", "export", "local", "return", "continue", "break", ":", "if", "then", "else", "elif", "fi", "for", "do", "done",
+        "while", "until", "case", "esac", "in", "{", "}", "[[", "[", "!", "basename", "dirname", "xargs", "base64", "sha256sum", "diff", "find", "pwd", "env", "unset", "shift", "wait",
+    ];
+    let bare = rx!(r#""(?:[^"\\]|\\.)*"|'[^']*'"#).replace_all(run, |_| "\"\"".to_string());
+    bare.split(|c| matches!(c, '\n' | ';' | '|' | '&' | '(' | '`')).all(|seg| {
+        let mut words = seg.split_whitespace().skip_while(|w| rx!(r"^[A-Za-z_]\w*\+?=").is_match(w));
+        match words.next() {
+            None => true,
+            Some(w) => KNOWN.contains(&w) || w.ends_with(')') || w.starts_with('#'),
+        }
+    })
 }

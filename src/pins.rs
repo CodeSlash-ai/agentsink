@@ -63,17 +63,22 @@ fn sets(t: &str, var: &str) -> bool {
             }
             continue;
         }
+        // the command this word belongs to
+        let seg = t[..s].rsplit(|c| matches!(c, ';' | '|' | '&' | '(')).next().unwrap_or("").trim_start();
+        let seg = ["then ", "do ", "else "].iter().find_map(|p| seg.strip_prefix(p)).unwrap_or(seg);
+        let cmd = seg.split_whitespace().next().unwrap_or("");
+        let names_target = matches!(cmd, "read" | "for" | "select" | "printf" | "mapfile" | "readarray" | "declare" | "local" | "typeset" | "export" | "readonly" | "unset" | "getopts" | "let" | "IFS=,") || seg.contains(" read ");
         if quoted[s] {
+            // `printf -v "var"`, `read -r "var"`: the name in quotes of its own
+            if names_target && b[s - 1] == b'"' && rest.starts_with('"') {
+                return true;
+            }
             continue;
         }
         if (rest.starts_with('=') && !rest.starts_with("==")) || rest.starts_with("+=") || rest.starts_with('[') {
             return true;
         }
-        // the command this word belongs to
-        let seg = t[..s].rsplit(|c| matches!(c, ';' | '|' | '&' | '(')).next().unwrap_or("").trim_start();
-        let seg = ["then ", "do ", "else "].iter().find_map(|p| seg.strip_prefix(p)).unwrap_or(seg);
-        let cmd = seg.split_whitespace().next().unwrap_or("");
-        if matches!(cmd, "read" | "for" | "select" | "printf" | "mapfile" | "readarray" | "declare" | "local" | "typeset" | "export" | "readonly" | "unset" | "getopts" | "let" | "IFS=,") || seg.contains(" read ") {
+        if names_target {
             return true;
         }
     }
@@ -148,18 +153,19 @@ fn first_word(t: &str) -> &str {
     t.split(|c: char| c.is_whitespace() || c == ';').next().unwrap_or("")
 }
 
-/// Does this line end the run of the script (or, with `soft`, of the function or loop turn)?
-/// Only a plain `exit`, alone or after other plain commands: one behind `&&` or `||` may not run.
-fn leaves(t: &str, soft: bool) -> bool {
+/// Does this line end the run of the script? Only a plain `exit`, alone or after other plain
+/// commands: one behind `&&`, `||` or `&` may not run. `ret`: a `return` counts (inside a
+/// function); `turn`: so do `continue` and `break` (inside a loop).
+fn leaves(t: &str, ret: bool, turn: bool) -> bool {
     let t = strip_quoted(t.trim());
-    if t.contains("&&") || t.contains("||") {
+    if t.contains('&') || t.contains("||") {
         return false;
     }
     t.split(';').any(|seg| {
         let seg = seg.trim().trim_start_matches('{').trim();
         let seg = seg.strip_prefix("then ").unwrap_or(seg).trim();
         let w = seg.split_whitespace().next().unwrap_or("");
-        w == "exit" || (soft && matches!(w, "return" | "continue" | "break"))
+        w == "exit" || (ret && w == "return") || (turn && matches!(w, "continue" | "break"))
     })
 }
 
@@ -207,7 +213,9 @@ pub fn pinned(lines: &[(usize, String)]) -> Vec<Vec<(String, bool)>> {
     let mut alt: Vec<Option<usize>> = vec![None; n];
     let mut depth_of: Vec<usize> = vec![0; n];
     let mut in_func = vec![false; n];
-    let mut stack: Vec<(usize, bool)> = Vec::new(); // opening line, is a function body
+    let mut in_loop = vec![false; n];
+    let mut prev_code = String::new();
+    let mut stack: Vec<(usize, u8)> = Vec::new(); // opening line; 1: a function body, 2: a loop
     let mut heredoc: Option<String> = None;
     let mut text_line = vec![false; n];
     let (mut in_string, mut string_lines) = (false, 0usize);
@@ -257,19 +265,24 @@ pub fn pinned(lines: &[(usize, String)]) -> Vec<Vec<(String, bool)>> {
             }
         }
         depth_of[i] = stack.len();
-        in_func[i] = stack.iter().any(|(_, f)| *f);
+        in_func[i] = stack.iter().any(|(_, k)| *k == 1);
+        in_loop[i] = stack.iter().any(|(_, k)| *k == 2);
         let opens = matches!(first, "if" | "for" | "while" | "until" | "case");
         let brace = t.ends_with('{');
         if (opens && !rx!(r"(?:^|[;\s])(?:fi|esac|done)\s*(?:$|[;#|&)])").is_match(t)) || (brace && !opens) {
-            stack.push((i, brace && !opens && rx!(r"^(?:function\s+[\w:.-]+|[\w:.-]+\s*\(\))").is_match(t)));
+            let func = brace && !opens && (rx!(r"^(?:function\s+[\w:.-]+|[\w:.-]+\s*\(\))").is_match(t) || (t == "{" && rx!(r"^[\w:.-]+\s*\(\)$").is_match(&prev_code)));
+            stack.push((i, if func { 1 } else if matches!(first, "for" | "while" | "until") { 2 } else { 0 }));
         }
+        prev_code = t.to_string();
     }
     if !stack.is_empty() || heredoc.is_some() || in_string {
         return out;
     }
     let code = |k: usize| !text_line[k];
     // a variable a function gives a value to can change wherever that function is called
-    let free = |var: &str| !(0..n).any(|k| code(k) && in_func[k] && sets(&lines[k].1, var));
+    // (a function written on one line is a line with `()` in it)
+    let free = |var: &str| !(0..n).any(|k| code(k) && (in_func[k] || rx!(r"\(\)\s*\{").is_match(&lines[k].1)) && sets(&lines[k].1, var));
+    let set_within = |var: &str, from: usize, to: usize| (from..to.min(n)).any(|k| code(k) && sets(&lines[k].1, var));
     let set_after = |var: &str, from: usize| (from..n).any(|k| code(k) && sets(&lines[k].1, var));
     // lines after a guard that only run once it passed: up to where its own block, branch or
     // alternative ends
@@ -302,9 +315,9 @@ pub fn pinned(lines: &[(usize, String)]) -> Vec<Vec<(String, bool)>> {
         }
     };
     // a guard's body: plain commands only, one of which leaves
-    let body_leaves = |from: usize, to: usize, soft: bool| -> bool {
+    let body_leaves = |from: usize, to: usize, ret: bool, turn: bool| -> bool {
         (from..to).all(|k| text_line[k] || !matches!(first_word(lines[k].1.trim()), "if" | "for" | "while" | "until" | "case"))
-            && (from..to).any(|k| code(k) && leaves(&lines[k].1, soft))
+            && (from..to).any(|k| code(k) && leaves(&lines[k].1, ret, turn))
     };
 
     // flags: `for x in "${list[@]}"; do if [[ "$v" == "$x" ]]; then ok=true; ...`
@@ -321,6 +334,10 @@ pub fn pinned(lines: &[(usize, String)]) -> Vec<Vec<(String, bool)>> {
             continue;
         }
         let Some(end) = close[i] else { continue };
+        // inside another loop or a function the flag would carry over from one turn to the next
+        if depth_of[i] != 0 {
+            continue;
+        }
         // the loop variable is the list's item and nothing else
         if (i + 1..end).any(|k| sets(&lines[k].1, item)) {
             continue;
@@ -368,20 +385,24 @@ pub fn pinned(lines: &[(usize, String)]) -> Vec<Vec<(String, bool)>> {
         }
         let t = lines[i].1.trim();
         let first = first_word(t);
-        let soft = in_func[i] || depth_of[i] > 0;
+        let (ret, turn) = (in_func[i], in_loop[i]);
         if first == "if" {
             let Some(fi) = close[i] else { continue };
             // the condition: up to `; then`, or the whole line when `then` is on the next one
             let cond = t[2..].trim();
             let cond = cond.split_once("; then").map(|(c, _)| c).unwrap_or(cond).trim_end_matches(';').trim();
             let Some((var, positive, literal)) = pinned_by(cond, &flags) else { continue };
-            if !free(&var) {
+            // a value given on the `if` line itself, or anywhere in the part the check covers (a
+            // loop there runs its lines again), leaves nothing to rely on
+            if !free(&var) || sets(&lines[i].1, &var) {
                 continue;
             }
             let upto = alt[i].unwrap_or(fi);
             if positive {
-                pin(&mut out, &var, literal, i + 1, upto);
-            } else if alt[i].is_none() && body_leaves(i + 1, fi, soft) && !set_after(&var, i) {
+                if !set_within(&var, i + 1, upto) {
+                    pin(&mut out, &var, literal, i + 1, upto);
+                }
+            } else if alt[i].is_none() && body_leaves(i + 1, fi, ret, turn) && !set_after(&var, i) {
                 // `if [[ "$v" != "a" && "$v" != "b" ]]; then exit 1; fi`: what follows saw it pass
                 pin(&mut out, &var, literal, fi + 1, follows(i, fi + 1));
             }
@@ -433,7 +454,7 @@ pub fn pinned(lines: &[(usize, String)]) -> Vec<Vec<(String, bool)>> {
                 continue;
             }
             for (literal, _, from, to) in &branches {
-                if *literal {
+                if *literal && !set_within(&var, *from, to + 1) {
                     pin(&mut out, &var, true, *from, to + 1);
                 }
             }
@@ -442,7 +463,7 @@ pub fn pinned(lines: &[(usize, String)]) -> Vec<Vec<(String, bool)>> {
             let leaves_branch = |b: &(bool, bool, usize, usize)| {
                 let label_line = lines[b.2].1.trim();
                 let after_label = label_line.split_once(')').map(|(_, r)| r).unwrap_or("");
-                leaves(after_label.trim_end_matches(";;"), soft) || body_leaves(b.2 + 1, b.3 + 1, soft)
+                leaves(after_label.trim_end_matches(";;"), ret, turn) || body_leaves(b.2 + 1, b.3 + 1, ret, turn)
             };
             if branches.iter().any(|b| b.1) && branches.iter().any(|b| b.0) && branches.iter().filter(|b| !b.0).all(leaves_branch) && !set_after(&var, i) {
                 pin(&mut out, &var, true, esac + 1, follows(i, esac + 1));
@@ -453,15 +474,15 @@ pub fn pinned(lines: &[(usize, String)]) -> Vec<Vec<(String, bool)>> {
             let (cond, rest) = (&t[..at + 2], t[at + 5..].trim());
             let (ok, end) = if let Some(inner) = rest.strip_prefix('{') {
                 if rest.ends_with('}') || rest.ends_with("};") {
-                    (leaves(inner.trim_end_matches(';').trim_end_matches('}'), soft), i)
+                    (leaves(inner.trim_end_matches(';').trim_end_matches('}'), ret, turn), i)
                 } else {
                     match close[i] {
-                        Some(e) => (inner.trim().is_empty() && body_leaves(i + 1, e, soft), e),
+                        Some(e) => (inner.trim().is_empty() && body_leaves(i + 1, e, ret, turn), e),
                         None => continue,
                     }
                 }
             } else {
-                (leaves(rest, soft), i)
+                (leaves(rest, ret, turn), i)
             };
             if !ok {
                 continue;

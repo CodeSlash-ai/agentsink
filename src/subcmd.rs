@@ -90,7 +90,11 @@ fn python(text: &str, sub: &str) -> Option<String> {
         text.contains("add_subparsers(") && (text.contains(&format!("dest='{attr}'")) || text.contains(&format!("dest=\"{attr}\"")))
     } else {
         let gives: Vec<&&str> = lines.iter().filter(|l| l.trim_start().starts_with(&format!("{subject} =")) || l.trim_start().starts_with(&format!("{subject}="))).collect();
-        gives.len() == 1 && gives[0].contains("sys.argv[1]") && !gives[0].contains("==")
+        // the word itself and nothing that could stand in for it (`os.environ.get(...) or sys.argv[1]`)
+        gives.len() == 1
+            && gives[0].trim_start().strip_prefix(subject.as_str()).map(|r| r.trim_start()).and_then(|r| r.strip_prefix('=')).map(|rhs| {
+                rx!(r#"^\s*sys\.argv\[1\](?:\.(?:lower|strip)\(\))*(?:\s+if\s+len\(sys\.argv\)\s*>\s*1\s+else\s+['"][\w-]*['"])?\s*(?:#.*)?$"#).is_match(rhs)
+            }).unwrap_or(false)
     };
     // and it must not be walked over several words or given another value on the way
     let rebound = text.contains(&format!("for {subject} in")) || lines.iter().any(|l| {
@@ -316,7 +320,18 @@ fn javascript(text: &str, sub: &str) -> Option<String> {
             let before_ok = *at == 0 || !(text.as_bytes()[at - 1].is_ascii_alphanumeric() || matches!(text.as_bytes()[at - 1], b'_' | b'.' | b'$'));
             before_ok && !text[at + m.len()..].starts_with('=')
         }).count();
-        declared == 1 && from_argv && reassigned == 1
+        // a function's parameter of the same name is another variable
+        let shadowed = text.contains(&format!("{subject} =>"))
+            || text.contains(&format!("({subject}) =>"))
+            || text.match_indices("function").any(|(at, _)| {
+                let rest = &text[at..];
+                match (rest.find('('), rest.find(')')) {
+                    (Some(o), Some(c)) if o < c && c - o < 200 => rest[o + 1..c].split(',').any(|p| p.trim().split('=').next().unwrap_or("").trim() == subject),
+                    _ => false,
+                }
+            });
+        let alone = ["const", "let", "var"].iter().any(|kw| rx!(r"=\s*process\.argv\[2\]\s*;?\s*(?://[^\n]*)?(?:\n|$)").is_match(text) && text.contains(&format!("{kw} {subject} = process.argv[2]")));
+        declared == 1 && from_argv && alone && reassigned == 1 && !shadowed
     };
     let mut subjects: Vec<String> = Vec::new();
     let mut others: Vec<String> = Vec::new();

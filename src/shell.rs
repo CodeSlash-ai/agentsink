@@ -448,7 +448,7 @@ fn line_taints(host: &mut dyn Host, text: &str, ln: usize, tv: &TMap, files: &TM
     for i in look.candidates(files, text) {
         let (fname, ts) = &files.items[i];
         // a folder (name ending in `/`) taints every path under it
-        if mentions_file(text, fname) || (fname.len() > 2 && fname.ends_with('/') && text.contains(fname.as_str())) {
+        if mentions_file(text, fname) || (fname.len() > 2 && (fname.ends_with('/') || fname.ends_with("/*")) && text.contains(fname.as_str())) {
             via_var.extend(ts.iter().map(|t| t.then(format!("read back from file {fname}"), file, ln)));
         }
     }
