@@ -22,6 +22,10 @@ options:
   --baseline FILE             a report written earlier with --format json, for example of the
                               base branch of a pull request: findings that are in it are not
                               shown and do not count towards the exit status
+  --suggest                   with the text and json formats: under a finding whose remedy can be
+                              written down for certain, the lines to change (a check on who
+                              started the job, a pasted ${{ }} moved to env:, persist-credentials:
+                              false, the action reference to pin); other findings get none
   --show-guarded              also show paths that a trust check already blocks
   --no-follow-scripts         do not read the script files that steps call
   --threads N                 threads to use (default: one per available CPU, at most 16;
@@ -54,7 +58,7 @@ fn run(args: Vec<String>) -> i32 {
         (None, None, None, None);
     let mut baseline: Option<String> = None;
     let (mut format, mut fail_on, mut min_sev) = ("text".to_string(), "high".to_string(), "low".to_string());
-    let (mut show_guarded, mut follow) = (false, true);
+    let (mut show_guarded, mut follow, mut suggest) = (false, true, false);
     let mut threads: Option<usize> = None;
     let mut repo_map: Vec<String> = Vec::new();
     let mut it = args.into_iter().skip(1);
@@ -66,6 +70,7 @@ fn run(args: Vec<String>) -> i32 {
         let value = |it: &mut dyn Iterator<Item = String>| inline.clone().or_else(|| it.next());
         match flag.as_str() {
             "--show-guarded" => show_guarded = true,
+            "--suggest" => suggest = true,
             "--no-follow-scripts" => follow = false,
             "--root" | "--repo" | "--repo-map" | "--format" | "--output" | "--fail-on" | "--min-severity" | "--baseline" | "--threads" | "--script-budget" => {
                 let Some(v) = value(&mut it) else { return usage(&format!("{flag} needs a value")) };
@@ -149,11 +154,16 @@ fn run(args: Vec<String>) -> i32 {
         baseline_known,
         unresolved: an.unresolved.borrow().iter().cloned().collect(),
     };
+    let suggestions: Vec<_> = if suggest && matches!(format.as_str(), "text" | "json") {
+        shown.iter().map(|f| agentsink::suggest::suggest(&an.root, f)).collect()
+    } else {
+        Vec::new()
+    };
     let out = match format.as_str() {
-        "json" => report::as_json(&shown, &stats),
+        "json" => report::as_json_with(&shown, &stats, &suggestions),
         "sarif" => report::as_sarif(&shown),
         "github" => report::as_github(&shown),
-        _ => report::as_text(&shown, &stats),
+        _ => report::as_text_with(&shown, &stats, &suggestions),
     };
     match output {
         Some(file) => {
