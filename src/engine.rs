@@ -2064,19 +2064,23 @@ impl Analyzer {
         }
         // The action's own check is on whoever started the run. Issues read off a list were written
         // by whoever opened them, and a run on a timer has nobody to check.
-        // So does a run another workflow's run or a dispatch started: claude-code-action and
-        // opencode check the person only on issue, pull request, comment and review events, and
-        // on `workflow_run` the files and logs it is handed are the earlier run's, whoever started
-        // it. (Such a run has no triggering item for the action to read by itself: that way in is
-        // left as it was.)
+        // Nor does the check run on every event (read from each action's source, Dec 2026):
+        // claude-code-action checks the person on issue, pull request, comment and review events
+        // and, on `workflow_run`, also whoever started the earlier run, but not on a dispatch;
+        // opencode only on issue, comment and review events. (The action's own read of the
+        // triggering item is left as it was.)
         if guard.is_none() {
             if let Some(own) = spec.gate(with) {
-                let event_only = matches!(spec.kind, specs::Kind::Claude | specs::Kind::OpenCode);
+                let unchecked = |e: &str| match spec.kind {
+                    specs::Kind::Claude => !actor_checked(e) && e != "workflow_run",
+                    specs::Kind::OpenCode => !actor_checked(e),
+                    _ => false,
+                };
                 for t in taints.iter_mut() {
                     if t.guard.as_deref() == Some(own.as_str())
                         && (t.source != READ_BY_ACTION || t.events.iter().all(|e| e == "stored"))
                         && !t.events.is_empty()
-                        && t.events.iter().all(|e| e == "stored" || (event_only && !actor_checked(e)))
+                        && t.events.iter().all(|e| e == "stored" || unchecked(e))
                     {
                         t.guard = None;
                     }
@@ -2085,11 +2089,14 @@ impl Analyzer {
         }
         // The other way round for text the author wrote and a step fetched: where the author is the
         // one who started the run (an issue or pull request event, not a comment on it), the
-        // action's check on that person does vouch for it.
+        // action's check on that person does vouch for it. So does claude-code-action's check on
+        // `workflow_run`, which covers whoever started the earlier run: for a pull request from a
+        // fork, its author, whose branch and logs these are.
         let mut behind_commenter = false;
         if let Some(own) = gate.as_ref() {
             for t in taints.iter_mut() {
-                let by_author = !t.events.is_empty() && t.events.iter().all(|e| matches!(e.as_str(), "issues" | "pull_request" | "pull_request_target"));
+                let by_author = !t.events.is_empty()
+                    && t.events.iter().all(|e| matches!(e.as_str(), "issues" | "pull_request" | "pull_request_target") || (e == "workflow_run" && spec.kind == specs::Kind::Claude));
                 if t.guard.is_none() && (t.source == FETCHED || t.source == PR_FILES) && by_author {
                     t.guard = Some(own.clone());
                 }
@@ -2098,7 +2105,7 @@ impl Analyzer {
             // dispatch carries, which takes a write token to send, is graded down on its own)
             let open: Vec<&Taint> = taints.iter().filter(|t| t.guard.is_none() && !t.events.iter().all(|e| e == "repository_dispatch")).collect();
             behind_commenter = !open.is_empty()
-                && open.iter().all(|t| (t.source == FETCHED || t.source == PR_FILES) && !t.events.is_empty() && !t.events.is_subset(&cx.gated) && t.events.iter().all(|e| e != "stored" && e != "workflow_run"));
+                && open.iter().all(|t| (t.source == FETCHED || t.source == PR_FILES) && !t.events.is_empty() && !t.events.is_subset(&cx.gated) && t.events.iter().all(|e| e != "stored"));
         }
         if tools {
             let mut notes = jc.notes();

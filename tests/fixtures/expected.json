@@ -1153,5 +1153,9 @@
       "AWI001",
       "AWI003"
     ]
+  },
+  "safe_run_head_checkout_action_checks_actor": {
+    "vulnerable": false,
+    "rules": []
   }
 }

@@ -411,9 +411,10 @@ What is not there yet:
   not-a-fork check, and so does `workflow_run.event` being `push`, `schedule` or `workflow_dispatch`.
   A check on the branch name alone (`startsWith(workflow_run.head_branch, 'bot/')`) does not: a fork
   can name its branch the same way.
-- claude-code-action and opencode check who started the run only on issue, pull request, comment
-  and review events. On `workflow_run` and `repository_dispatch` that check is not counted, and a
-  path into the agent is not lowered as "only for a commenter with write access".
+- An agent action's own check on who started the run counts only where the action makes it:
+  claude-code-action checks on issue, pull request, comment and review events and, on
+  `workflow_run`, also whoever started the earlier run (so it vouches for a fork's branch and logs
+  there), but not on `repository_dispatch`; opencode checks on issue, comment and review events only.
 - A condition on an output of another job that checks who is asking (an allow-list, a permission
   lookup) is treated like a home-made authorisation job.
 - An agent whose tools are limited to an allow-list, or that runs read-only, drops one level.

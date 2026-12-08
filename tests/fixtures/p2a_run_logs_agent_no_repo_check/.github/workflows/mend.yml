@@ -27,10 +27,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ github.event.workflow_run.id }}
         run: gh run view "$RUN" --log-failed > /tmp/failed.log
-      - uses: anthropics/claude-code-action@v1
-        with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          claude_args: |
-            --allowedTools Bash,Read,Edit,Write
-          prompt: |
-            The checks failed. The failed logs are in /tmp/failed.log. Fix the cause.
+      - name: Mend
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          claude -p "The checks failed. The failed logs are in /tmp/failed.log. Fix the cause." \
+            --allowedTools "Bash,Read,Edit,Write"
