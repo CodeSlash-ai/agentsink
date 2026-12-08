@@ -271,7 +271,7 @@ nobody was contacted.
 | aikido-opengrep | 411 | 750 |
 | grackle | 74 | 84 |
 
-agentsink on the same repositories: 72 paths at high or critical, 464 at medium, and 2,207 more that it traced
+agentsink on the same repositories: 69 paths at high or critical, 513 at medium, and 2,205 more that it traced
 and judged blocked by a trust check (kept, shown with `--show-guarded`).
 
 **What the AI-specific tools flag at high where agentsink reports no path.** On a first cut of 7,259 repositories
@@ -290,7 +290,7 @@ then tried to refute every claimed miss.
 The misses fell into a few shapes: text read back through the API in `actions/github-script`, a scheduled agent
 sent to read open pull requests by its prompt, an agent wrapper action agentsink did not know, text carried through
 files a script writes, and agents started through a project's own binary. After the work those misses led to, the
-current build reports a path in 7 of the 16. The other 9 are still missed.
+current build reports a path in all 16: 5 at high or critical, 9 at medium, and 2 at low or below, which is where their reviewer put them (a model with no tools whose answer is posted as a comment). The nine that an earlier build still missed were fixed against these same rows, so this says the causes are handled, not how many such paths a new repository hides.
 
 **How often agentsink was right, before the fixes that review led to.** Every high or critical path on that first
 cut, and 32 medium ones, were read the same way (first reviewer told to refute; second reviewer told to refute
@@ -306,10 +306,26 @@ build, checked against these verdicts: every path called real is still reported 
 and 30 of the 46 false alarms are gone or rated lower. The fixed causes were agents started with no tools, trust
 checks behind a job or step output or in the calling workflow, and agent names inside strings. Sixteen remain:
 permissions taken from the wrong job for a finding inside a script, checks done inside called scripts, approval
-environments, and values that are provably numbers or hashes. All 72 high or critical paths the current build reports on the full corpus have now been read this way: 52 real,
-16 false alarm, 4 unsure. Forty-five of them were in the first review, whose verdicts the scanner was then tuned
-on; the other 27 were reviewed fresh (18 real, 7 false alarm, 2 unsure), and that second figure is the fairer
-guide to what a new repository will see.
+environments, and values that are provably numbers or hashes.
+
+**After a second round of fixes.** Those sixteen, and the nine misses above, were then worked on directly, and a
+separate validator agent tried about 200 small workflows against each new rule; nine of the fourteen rules could
+hide a real path as first written and were narrowed. On the full corpus the build now reports 69 paths at high or
+critical. Every one has been read by a reviewer agent at some point: 62 real, 3 false alarm, 4 unsure. That figure
+is fitted, because most of those verdicts are the ones the scanner was tuned on. The fair figure is the review of
+what the second round changed, read fresh by four reviewer agents before any of their verdicts were acted on:
+
+| Changed findings (48 read) | Real, level right | Real, rated too high | Real, rated too low | False alarm | Unsure |
+|---|---|---|---|---|---|
+| New at high or critical (13) | 10 | 1 | 0 | 2 | 0 |
+| New at medium (29) | 14 | 5 | 3 | 6 | 1 |
+| Raised, lowered or no longer reported (6) | 1 | 0 | 4 | 0 | 1 |
+
+So about three in four new high findings were right as rated, and about half of the new medium ones. Of the
+sixteen earlier false alarms, fourteen are now below high and two are not (an agent allowed to run any `gh issue`
+command, which is not a read-only tool list). Still wrong after this round: a model answer checked against a fixed
+list before it is used, a file that is only used as a filter, a permission lookup whose result is written into
+the prompt and gates nothing, and a model answer that crosses jobs as an artifact, which is not followed.
 
 The directions added after this review (section 5's last rows, plus AWI004, AWI005 and AWI111) were each read by
 a separate validator agent against real hits. All eleven said to keep them with changes, and several said the first
