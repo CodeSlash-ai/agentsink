@@ -1,0 +1,19 @@
+trigger:
+  - main
+pr:
+  - main
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - script: npm install -g @anthropic-ai/claude-code
+    displayName: Install agent
+  # Steps kept under a template expression are steps all the same.
+  - ${{ if ne(variables['Build.Reason'], 'Manual') }}:
+    - bash: |
+        claude -p "Review the pull request from branch $(System.PullRequest.SourceBranch) and post your findings." --allowedTools "Bash,Edit"
+      displayName: AI review
+      env:
+        ANTHROPIC_API_KEY: $(AnthropicApiKey)
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)

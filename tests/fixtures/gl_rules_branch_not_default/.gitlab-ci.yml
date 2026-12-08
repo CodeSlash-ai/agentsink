@@ -1,0 +1,16 @@
+stages: [review]
+
+# CI_COMMIT_BRANCH is empty in merge request pipelines, so this rule holds there.
+ai-review:
+  stage: review
+  image: node:22
+  rules:
+    - if: $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+  before_script:
+    - npm install -g @anthropic-ai/claude-code
+  script:
+    - |
+      claude -p "Review this merge request.
+      Title: $CI_MERGE_REQUEST_TITLE
+      Description: $CI_MERGE_REQUEST_DESCRIPTION" --allowedTools "Bash,Edit" > review.md
+    - cat review.md

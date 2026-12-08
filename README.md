@@ -369,6 +369,13 @@ What is not there yet:
 - Between jobs nothing is followed: no artifacts, dotenv reports or output variables.
 - `glab` and `az` write commands inside a called script file are not recognised (`git`, `curl`
   and `eval` are). The configuration rules (AWI1xx) do not look at these files.
+- A job started by hand (`when: manual`) is treated as guarded, on the ground that a project
+  member decides when it runs. The text it then reads is still the merge request author's, so
+  look at these with `--show-guarded` when members start such jobs without reading the request.
+- Conditions are read narrowly. In GitLab, a test on `CI_COMMIT_BRANCH` or `CI_COMMIT_TAG` keeps
+  a job off merge request pipelines only when it needs the variable to be set, with no `||`. In
+  Azure, a test in `condition:` counts only as the whole condition or an argument of `and(...)`;
+  steps under `${{ if }}` are read whatever the expression says.
 - PowerShell is not traced. `rules:changes`, `rules:exists`, rules behind `!reference`, and
   template expressions other than `${{ parameters.name }}` are not evaluated.
 

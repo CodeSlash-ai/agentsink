@@ -1,0 +1,19 @@
+stages: [review]
+
+# Only merge requests that touch docs/ are turned away; the others reach the second rule.
+ai-review:
+  stage: review
+  image: node:22
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: [docs/**/*]
+      when: never
+    - if: $CI_MERGE_REQUEST_IID
+  before_script:
+    - npm install -g @anthropic-ai/claude-code
+  script:
+    - |
+      claude -p "Review this merge request.
+      Title: $CI_MERGE_REQUEST_TITLE
+      Description: $CI_MERGE_REQUEST_DESCRIPTION" --allowedTools "Bash,Edit" > review.md
+    - cat review.md

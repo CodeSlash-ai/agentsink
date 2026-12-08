@@ -1,0 +1,19 @@
+stages: [review]
+
+# The entries under variables: are alternatives: a labelled merge request from a fork gets in.
+ai-review:
+  stage: review
+  image: node:22
+  only:
+    refs: [merge_requests]
+    variables:
+      - $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH == $CI_PROJECT_PATH
+      - $CI_MERGE_REQUEST_LABELS =~ /ai-review/
+  before_script:
+    - npm install -g @anthropic-ai/claude-code
+  script:
+    - |
+      claude -p "Review this merge request.
+      Title: $CI_MERGE_REQUEST_TITLE
+      Description: $CI_MERGE_REQUEST_DESCRIPTION" --allowedTools "Bash,Edit" > review.md
+    - cat review.md
