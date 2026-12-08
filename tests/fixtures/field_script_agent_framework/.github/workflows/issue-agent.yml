@@ -1,0 +1,24 @@
+name: Issue agent
+
+on:
+  issues:
+    types: [opened]
+
+jobs:
+  work-issue:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          pip install -e .
+      - name: Work the issue
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          python agents/run_issue.py \
+            --issue ${{ github.event.issue.number }}

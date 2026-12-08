@@ -1,0 +1,30 @@
+name: Sort submission
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  sort:
+    if: contains(github.event.issue.labels.*.name, 'submission')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Classify submission
+        id: classify
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python .github/scripts/classify_submission.py
+      - name: Post suggestion
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = `Suggested title: ${{ steps.classify.outputs.title }}\nSuggested category: ${{ steps.classify.outputs.category }}`;
+            await github.rest.issues.createComment({owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, body});

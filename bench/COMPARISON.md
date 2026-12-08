@@ -44,11 +44,11 @@ be exploited.
 | p2s_inference_shell | vulnerable | flagged | flagged | flagged |
 | p2s_inline_model_api | vulnerable | flagged | **clean** | flagged |
 | p2s_reusable | vulnerable | flagged | flagged | flagged |
-| real_script_agent_framework | vulnerable | flagged | **clean** | **clean** |
-| real_script_answer_to_exec | vulnerable | flagged | **clean** | **clean** |
-| real_script_answer_to_js | vulnerable | flagged | **clean** | **clean** |
-| real_script_answer_to_shell | vulnerable | flagged | **clean** | **clean** |
-| real_script_crew_agents | vulnerable | flagged | **clean** | **clean** |
+| field_script_agent_framework | vulnerable | flagged | **clean** | **clean** |
+| field_script_answer_to_exec | vulnerable | flagged | **clean** | **clean** |
+| field_script_answer_to_js | vulnerable | flagged | **clean** | **clean** |
+| field_script_answer_to_shell | vulnerable | flagged | **clean** | **clean** |
+| field_script_crew_agents | vulnerable | flagged | **clean** | **clean** |
 | safe_called_gated | safe | clean | clean | **flagged** |
 | safe_called_no_agent | safe | clean | clean | clean |
 | safe_claude_default | safe | clean | **flagged** | **flagged** |
@@ -77,7 +77,7 @@ Twelve of these cases were added with the features they test: scripts that a ste
 (`*_called_*`) and text read while the job runs (`*_event_file*`, `*_script_payload*`, `*_gh_fetch*`).
 Both other tools miss one of them (`p2a_called_reads_event`: the workflow file names neither an
 agent nor any outsider text; a Python script reads the event file and starts the agent). The other
-new cases are caught by at least one of them. The five `real_*` cases are the subject of section 4.
+new cases are caught by at least one of them. The five `field_script_*` cases are the subject of section 4.
 
 ## 2. Where the agent's answer is executed: is that place reported?
 
@@ -137,17 +137,20 @@ Counting rule, fixed before searching:
   fetched.
 - agentsink exits 1 at the default threshold on both.
 - The path was read by hand in the workflow and the script, and an outsider can start it.
-- Repositories are not named. Each fixture keeps the real structure and names of steps, cut down
-  to the lines on the path. Rename them before this repository is made public, and re-run the
-  other scanners afterwards, because names feed a keyword matcher.
+- Repositories are not named. Each fixture keeps the shape of the path, cut down to the lines on it.
+  File names, job and step names, labels, trigger words and prompt wording were changed before
+  this repository was made public (the directories were called `real_*` until then), and both
+  other scanners were re-run on the renamed copies with the same verdicts. One rename had to be
+  redone: calling a workflow "triage" made agentic-actions-guard flag it, because that word is on
+  its keyword list.
 
 | Fixture | What an outsider does | Path | agentsink | ci-agent-audit | agentic-actions-guard |
 |---|---|---|---|---|---|
-| `real_script_answer_to_js` | opens an issue | a Python script sends the issue body to a model; the answer becomes a step output that a later step pastes into `actions/github-script` JavaScript | critical | clean | clean |
-| `real_script_answer_to_exec` | writes an issue that a maintainer labels | a Node script sends the issue body to a model and interpolates the answer into an `execSync` shell command | high | clean | clean |
-| `real_script_answer_to_shell` | opens an issue containing a trigger word | a Node script asks a model for a fix; its summary is pasted into a shell step by `${{ }}`, in a job that pushes to the default branch | critical | clean | clean |
-| `real_script_agent_framework` | opens an issue | a Python script fetches the issue through the API and gives it to a framework agent with shell and file tools; default token | high | clean | clean |
-| `real_script_crew_agents` | opens an issue | a Python script fetches the issue and gives it to a crew of agents whose tools commit files and open pull requests; the branch to commit to is an argument the model chooses, so it can be the default branch; default token | high | clean | clean |
+| `field_script_answer_to_js` | opens an issue | a Python script sends the issue body to a model; the answer becomes a step output that a later step pastes into `actions/github-script` JavaScript | critical | clean | clean |
+| `field_script_answer_to_exec` | writes an issue that a maintainer labels | a Node script sends the issue body to a model and interpolates the answer into an `execSync` shell command | high | clean | clean |
+| `field_script_answer_to_shell` | opens an issue containing a trigger word | a Node script asks a model for a fix; its summary is pasted into a shell step by `${{ }}`, in a job that pushes to the default branch | critical | clean | clean |
+| `field_script_agent_framework` | opens an issue | a Python script fetches the issue through the API and gives it to a framework agent with shell and file tools; default token | high | clean | clean |
+| `field_script_crew_agents` | opens an issue | a Python script fetches the issue and gives it to a crew of agents whose tools commit files and open pull requests; the branch to commit to is an argument the model chooses, so it can be the default branch; default token | high | clean | clean |
 
 How they were found: GitHub code search for CI scripts that read issue, comment or pull
 request text and call a model or start an agent (seven rounds of queries, 7 December 2026), then
@@ -196,18 +199,18 @@ independent benchmark.
 | Script reads the event file itself (`p2a_script_payload` / `safe_script_payload_gated`) | **tells apart** | flags both | misses | misses | **tells apart** | misses | misses |
 | Event file handed to the agent (`p2a_event_file` / `safe_event_file_gated`) | **tells apart** | flags both | flags both | misses | flags both | misses | **tells apart** |
 | Issue text fetched with gh inside the job (`p2a_gh_fetch` / `safe_gh_fetch_gated`) | **tells apart** | flags both | misses | misses | **tells apart** | misses | misses |
-| Pull request files checked out, then read by an agent (`real_pr_checkout_agent` / `safe_pr_checkout_agent_gated`) | **tells apart** | misses | flags both | flags both | flags both | misses | misses |
+| Pull request files checked out, then read by an agent (`field_pr_checkout_agent` / `safe_pr_checkout_agent_gated`) | **tells apart** | misses | flags both | flags both | flags both | misses | misses |
 | Files from a fork run, picked up by a privileged run (`p2a_artifact_from_fork_run` / `safe_artifact_same_repo`) | **tells apart** | flags both | flags both | flags both | flags both | misses | misses |
 | Stored issues read on a schedule (`p2a_scheduled_sweep` / `safe_scheduled_numbers_only`) | **tells apart** | flags both | flags both | flags both | flags both | misses | misses |
 | Stored pull requests, everyone except a bot (`p2a_scheduled_not_bot` / `safe_scheduled_bot_prs`) | **tells apart** | flags both | flags both | flags both | flags both | misses | misses |
 | Agent told to fetch the issue itself (`p2a_told_to_fetch` / `safe_told_to_fetch_gated`) | **tells apart** | flags both | flags both | flags both | flags both | misses | misses |
-| Model answer run by a program the step calls (`real_script_answer_to_exec` / `safe_script_answer_args`) | **tells apart** | misses | misses | misses | misses | misses | misses |
+| Model answer run by a program the step calls (`field_script_answer_to_exec` / `safe_script_answer_args`) | **tells apart** | misses | misses | misses | misses | misses | misses |
 | Model answer through a rendering helper into a command (`p2s_answer_rendered_to_exec` / `safe_answer_to_temp_file`) | **tells apart** | misses | misses | misses | misses | misses | misses |
-| Model answer (HTTP call) into inline JavaScript (`real_http_model_answer_to_js` / `safe_http_model_answer_env`) | **tells apart** | misses | flags both | flags both | misses | misses | misses |
+| Model answer (HTTP call) into inline JavaScript (`field_http_model_answer_to_js` / `safe_http_model_answer_env`) | **tells apart** | misses | flags both | flags both | misses | misses | misses |
 | Model answer into a program written inline in the step (`p2s_inline_program` / `safe_inline_program_args`) | **tells apart** | misses | flags both | flags both | misses | misses | flags both |
 | Model answer loosely filtered, then pasted (`p2s_loose_word_filter` / `safe_fixed_word_filter`) | **tells apart** | misses | flags both | flags both | misses | flags both | misses |
 | Model verdict approves or merges (`p2w_verdict_approves` / `safe_verdict_approves_gated`) | **tells apart** | misses | flags both | flags both | **tells apart** | misses | misses |
-| Agent framework (crew of agents) in a called script (`real_script_crew_agents` / `safe_script_crew_readonly`) | **tells apart** | misses | misses | misses | misses | misses | misses |
+| Agent framework (crew of agents) in a called script (`field_script_crew_agents` / `safe_script_crew_readonly`) | **tells apart** | misses | misses | misses | misses | misses | misses |
 | Compiled agentic workflow (gh-aw) open to everyone (`p2a_ghaw_open_to_all` / `safe_ghaw_role_checked`) | **tells apart** | misses | misses | flags both | misses | misses | misses |
 | Allow-list filled in with whoever started the run (`p2a_allowlist_names_author` / `safe_allowlist_fixed_names`) | **tells apart** | flags both | flags both | flags both | flags both | misses | misses |
 | Label still on the pull request after new commits (`p2a_label_sticky` / `safe_label_on_labelling`) | **tells apart** | flags both | flags both | flags both | flags both | flags both | misses |
