@@ -190,6 +190,77 @@ steps:
   agents are (`"$AGENT_BIN" --model ... < prompt`), one level lower because its tools are unknown.
 - A helper that lists discussions, issues or pull requests through the GraphQL API and prints them.
 
+## Other CI systems (experimental)
+
+When the scanned folder holds a `.gitlab-ci.yml`, an `azure-pipelines.yml` or a `.azure-pipelines/`
+folder, those files are read as well, next to any GitHub workflows. Every finding from them carries
+the note `experimental: GitLab CI support` or `experimental: Azure Pipelines support`. The rules
+are the same three: outsider text reaching an agent (AWI001), a model's answer executed (AWI002),
+a model's answer passed to something that writes (AWI003).
+
+What is read:
+
+- **GitLab CI.** Jobs in `.gitlab-ci.yml` and in files it includes with `include: local`
+  (`*` in the file name too), through `extends:`, `default:` and `!reference`. `before_script` and
+  `script` are read as one shell script, `after_script` as another, by the same shell reader as a
+  GitHub `run:` step, and script files a job calls are followed. Outsider text is the predefined
+  variables a merge request or a commit fills in: `CI_MERGE_REQUEST_TITLE`,
+  `CI_MERGE_REQUEST_DESCRIPTION`, `CI_MERGE_REQUEST_SOURCE_BRANCH_NAME`, `CI_COMMIT_MESSAGE`,
+  `CI_COMMIT_TITLE`, `CI_COMMIT_DESCRIPTION`, `CI_COMMIT_AUTHOR`, `CI_COMMIT_REF_NAME`,
+  `CI_COMMIT_BRANCH`, `CI_COMMIT_TAG`, `CI_COMMIT_TAG_MESSAGE`, also when `variables:` passes one
+  on under another name. Writes are `glab` commands, `git`, and API calls with the job token.
+- **Azure Pipelines.** `steps:` at the top of the file, in `jobs:` and in `stages:`, deployment
+  jobs included, and step, job and stage templates kept in the same repository (plain string
+  parameters are filled in). `bash:` and `script:` steps and the inline scripts of the Bash,
+  CmdLine and AzureCLI tasks go through the shell reader. Outsider text is
+  `System.PullRequest.SourceBranch`, and, as text that arrives with a commit,
+  `Build.SourceVersionMessage`, `Build.SourceBranch` and `Build.SourceBranchName`. A macro such as
+  `$(Build.SourceVersionMessage)` is pasted into the script before the shell runs it, and is
+  followed as that; the upper-cased form `$BUILD_SOURCEVERSIONMESSAGE` and anything mapped with
+  `env:` is followed as a variable. A model's answer kept with `task.setvariable` is followed into
+  the later steps of the job, where pasting it with `$(name)` is AWI002. Writes are `az repos`,
+  `az pipelines`, `az boards`, `git`, and calls to the Azure DevOps API. `pwsh:` and `powershell:`
+  steps, and `script:` on a Windows pool, are not read line by line: an agent command in one,
+  together with the outsider text the script names, is reported with low or medium confidence.
+
+How findings are rated:
+
+- Whether a fork's pipeline runs here at all, and with which secrets, is decided by project
+  settings that are not in the repository. So a finding is rated **medium at most**, unless the
+  file itself shows a credential in the job, or for Azure in the step (the job token, a variable
+  named like a token or password, `System.AccessToken`, kept git credentials), and a rule that
+  runs the job for merge or pull requests, with nothing in the way. Each finding names the
+  settings to check.
+- Merge request variables in a job that never runs in merge request pipelines hold nothing, so
+  they are not reported. The rules read for this are `rules:if`, `only:` / `except:`,
+  `workflow: rules`, and for Azure the `pr:` key and `condition:`.
+- A job that only lets in merge requests from the same project
+  (`$CI_MERGE_REQUEST_SOURCE_PROJECT_PATH == $CI_MERGE_REQUEST_PROJECT_PATH`), a job started by
+  hand (`when: manual`), a step that skips pull requests from forks
+  (`eq(variables['System.PullRequest.IsFork'], 'False')`) and a pipeline with `pr: none` are kept
+  as guarded paths (`--show-guarded`).
+- Text that arrives with a commit, outside a merge request pipeline, is two levels lower, as a
+  push is for GitHub. In Azure that covers `Build.SourceVersionMessage` everywhere: on a pull
+  request build it is the message of the merge commit the server makes.
+
+What is not there yet:
+
+- No reviewed set of real pipelines stands behind these two readers, unlike the GitHub one. The
+  cases under `tests/fixtures/gl_*` and `az_*` were written from the documentation.
+- Project, group and pipeline settings are not visible: protected variables and branches, who may
+  run a fork's pipeline in the parent project, whether fork builds get secrets, approval checks on
+  environments, variables kept in the web interface or in variable groups.
+- Nothing from another project is read: `include: project`, `remote`, `template` and `component`
+  in GitLab, `template: file@repository` and `extends:` across repositories in Azure. They are
+  listed as "not followed".
+- Text fetched while the job runs (`glab mr view`, an API call for the merge request's notes) is
+  not a source yet, and neither is what a trigger token or webhook sends (`TRIGGER_PAYLOAD`).
+- Between jobs nothing is followed: no artifacts, dotenv reports or output variables.
+- `glab` and `az` write commands inside a called script file are not recognised (`git`, `curl`
+  and `eval` are). The configuration rules (AWI1xx) do not look at these files.
+- PowerShell is not traced. `rules:changes`, `rules:exists`, rules behind `!reference`, and
+  template expressions other than `${{ parameters.name }}` are not evaluated.
+
 ## What lowers or removes a finding
 
 - An `if:` that lets only trusted users through on every branch (`author_association` in OWNER /
@@ -240,7 +311,10 @@ steps:
 
 ## Limits
 
-- GitHub Actions only.
+- GitHub Actions is the system the scanner was built and checked against. GitLab CI and Azure
+  Pipelines are read experimentally, with the gaps listed under "Other CI systems" above: no
+  reviewed set of real pipelines behind them, no view of project settings, nothing read from
+  other projects or remote templates.
 - Reusable workflows and actions in other repositories are not fetched. They are listed as "not followed"
   unless you give a local checkout with `--repo-map`.
 - Called scripts are found by their path on the command line. A script reached another way (an npm
@@ -282,7 +356,8 @@ cargo test --lib                       # unit tests
 
 The source is in `src/`: `yaml.rs` (loading with line numbers), `expr.rs` (`${{ }}` and `if:`),
 `specs.rs` (known agents), `shell.rs` (script reading), `scripts.rs` (called scripts), `engine.rs`
-(the walk over workflows, jobs and steps), `report.rs` (output formats).
+(the walk over workflows, jobs and steps), `report.rs` (output formats), and for the other CI
+systems `gitlab.rs`, `azure.rs` and what they share in `ci.rs`.
 
 Each directory under `tests/fixtures/` is a small repository; `expected.json` says which rules must
 fire and whether the scan must fail.

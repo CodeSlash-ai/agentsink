@@ -1,11 +1,15 @@
 //! agentsink: traces attacker-controlled text through AI agents in GitHub Actions workflows.
+//! GitLab CI and Azure Pipelines files are read too, experimentally (`gitlab.rs`, `azure.rs`).
 
 pub mod rx;
+pub mod azure;
 pub mod cache;
+pub mod ci;
 pub mod config;
 pub mod engine;
 pub mod expr;
 pub mod ghaw;
+pub mod gitlab;
 pub mod model;
 pub mod omap;
 pub mod pins;
@@ -23,7 +27,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn root_for(path: &Path) -> PathBuf {
     let mut cur = Some(path);
     while let Some(p) = cur {
-        if p.join(".github").is_dir() {
+        // a repository of another CI system has no `.github`: its pipeline file marks the root
+        if p.join(".github").is_dir() || p.join(".gitlab-ci.yml").is_file() || p.join("azure-pipelines.yml").is_file() || p.join(".azure-pipelines").is_dir() {
             return p.to_path_buf();
         }
         cur = p.parent();
@@ -61,7 +66,7 @@ pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Findin
     let root = opts.root.clone().unwrap_or_else(|| root_for(&path));
     let mut an = engine::Analyzer::new(&root, &opts.repos, opts.name.as_deref());
     an.follow_scripts = opts.follow_scripts;
-    let files = if path.is_file() { vec![path] } else { an.workflow_files() };
+    let files = if path.is_file() { vec![path.clone()] } else { an.workflow_files() };
     // --threads, else AGENTSINK_THREADS, else one per CPU this process may use (the count respects
     // cgroup limits and CPU affinity) up to MAX_THREADS; never more threads than files
     let asked = opts.threads.or_else(|| std::env::var("AGENTSINK_THREADS").ok().and_then(|v| v.parse::<usize>().ok())).filter(|n| *n > 0);
@@ -69,7 +74,10 @@ pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Findin
         .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(MAX_THREADS))
         .min(files.len());
     if files.len() < PARALLEL_FROM || threads < 2 {
-        let findings = an.run(Some(files));
+        let count = files.len();
+        an.run(Some(files));
+        ci::scan(&an, &path, count);
+        let findings = an.sorted_findings();
         return (an, findings);
     }
     // Many workflow files: each thread analyses every n-th one with its own analyzer.
@@ -99,6 +107,8 @@ pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Findin
     for (findings, unresolved, scanned, agent_steps) in parts {
         an.absorb(findings, unresolved, scanned, agent_steps);
     }
+    // pipeline files of other CI systems (experimental), after the workflows
+    ci::scan(&an, &path, files.len());
     let findings = an.sorted_findings();
     (an, findings)
 }

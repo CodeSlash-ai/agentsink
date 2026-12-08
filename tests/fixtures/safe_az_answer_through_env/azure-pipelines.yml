@@ -1,0 +1,23 @@
+pr:
+  branches:
+    include: [main]
+
+pool:
+  vmImage: ubuntu-latest
+
+jobs:
+  - job: name_branch
+    steps:
+      - bash: |
+          BODY=$(jq -n --arg b "$SYSTEM_PULLREQUEST_SOURCEBRANCH" '{model: "gpt-4o-mini", messages: [{role: "user", content: ("Suggest a short release tag for the branch " + $b)}]}')
+          TAG=$(curl -s https://api.openai.com/v1/chat/completions -H "Authorization: Bearer $OPENAI_API_KEY" -H "Content-Type: application/json" -d "$BODY" | jq -r '.choices[0].message.content')
+          echo "##vso[task.setvariable variable=suggestedTag]$TAG"
+        displayName: Ask the model
+        env:
+          OPENAI_API_KEY: $(OpenAiKey)
+      # The answer arrives as an environment variable and is only printed, in quotes.
+      - bash: |
+          echo "Suggested tag: $SUGGESTED"
+        displayName: Show
+        env:
+          SUGGESTED: $(suggestedTag)

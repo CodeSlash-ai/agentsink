@@ -1,0 +1,15 @@
+variables:
+  PROMPT_HEAD: "You are the triage bot of this project."
+
+# Only merge requests whose source branch is in this project get in: pushing one takes the Developer role.
+triage:
+  image: node:22
+  variables:
+    GITLAB_TOKEN: $TRIAGE_BOT_TOKEN
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH == $CI_MERGE_REQUEST_PROJECT_PATH
+  script:
+    - npm install -g @openai/codex
+    - |
+      SUMMARY=$(codex exec --full-auto "$PROMPT_HEAD Summarise and label this merge request: $CI_MERGE_REQUEST_DESCRIPTION")
+    - glab mr note "$CI_MERGE_REQUEST_IID" --message "$SUMMARY"

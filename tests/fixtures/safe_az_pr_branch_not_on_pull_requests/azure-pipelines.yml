@@ -1,0 +1,19 @@
+trigger:
+  - main
+
+stages:
+  - stage: review
+    # Not run for pull request builds, so the pull request variables are empty here.
+    condition: ne(variables['Build.Reason'], 'PullRequest')
+    jobs:
+      - job: describe
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - bash: npm install -g @google/gemini-cli
+          - bash: |
+              gemini --yolo -p "Describe what the branch $(System.PullRequest.SourceBranch) changes" > description.txt
+              cat description.txt
+            displayName: Describe
+            env:
+              GEMINI_API_KEY: $(GeminiKey)

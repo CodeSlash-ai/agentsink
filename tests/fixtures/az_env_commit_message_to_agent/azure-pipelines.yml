@@ -1,0 +1,16 @@
+trigger:
+  branches:
+    include: ['*']
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - bash: npm install -g @openai/codex
+  # Passing the text through env: keeps it out of the script, but the agent still reads it.
+  - bash: |
+      codex exec --full-auto "Write release notes for this change: $COMMIT_MESSAGE" > notes.md
+    displayName: Release notes
+    env:
+      OPENAI_API_KEY: $(OpenAiKey)
+      COMMIT_MESSAGE: $(Build.SourceVersionMessage)

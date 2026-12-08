@@ -1,0 +1,9 @@
+# The prompt is fixed text: nothing an outsider writes reaches the agent.
+nightly-docs:
+  image: node:22
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  script:
+    - npm install -g @anthropic-ai/claude-code
+    - claude -p "Check that every public function in src/ has a doc comment and list the ones that do not." --allowedTools "Read,Grep" > report.md
+    - echo "Pipeline $CI_PIPELINE_ID on $CI_COMMIT_SHORT_SHA"

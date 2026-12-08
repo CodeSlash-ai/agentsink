@@ -8,7 +8,7 @@ pub type TMap = OMap<Vec<Taint>>;
 
 #[derive(Clone, Debug)]
 pub struct Sink {
-    /// shell-injection | shell-exec | env-injection | github-write | git-write | network | comment
+    /// shell-injection | shell-exec | env-injection | github-write | git-write | ci-write | network | comment
     pub kind: &'static str,
     pub line: usize,
     pub detail: String,
@@ -70,6 +70,11 @@ pub trait Host {
     }
     /// Read program code written inline (a heredoc fed to an interpreter, `python -c`, `node -e`).
     fn inline(&mut self, _code: &str, _ext: &str, _line: usize, _vars: &TMap, _here: &[Taint]) -> Option<Nested> {
+        None
+    }
+    /// A command of the host's own CI system that writes (`glab mr note`, `az repos pr update`),
+    /// when the line holds one: the kind of sink and what happens to the text.
+    fn write_sink(&mut self, _text: &str) -> Option<(&'static str, &'static str)> {
         None
     }
 }
@@ -832,6 +837,8 @@ pub fn analyze(
             };
             let found: Option<(&'static str, &str)> = if runs_tainted(text, &tv, &files) || command_position(text, &tv) {
                 Some(("shell-exec", "run as a command"))
+            } else if let Some(own) = host.write_sink(text) {
+                Some(own)
             } else if rx!(r"\bgh\s+(?:issue|pr)\s+(?:comment|review)\b|\bgh\s+api\b[^\n]*/comments\b").is_match(text)
                 || (rx!(r"\bgh\s+api\b[^\n]*/pulls/[^\s/]+/reviews\b").is_match(text) && !rx!(r"APPROVE|REQUEST_CHANGES").is_match(text))
             {

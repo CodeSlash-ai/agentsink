@@ -1,0 +1,15 @@
+trigger:
+  - main
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - bash: npm install -g @openai/codex
+  # The prompt is fixed text; the build number and commit id are not text anyone chooses.
+  - bash: |
+      codex exec --full-auto "Write release notes from CHANGELOG.md for build $(Build.BuildNumber)" > notes.md
+      echo "Built $(Build.SourceVersion)"
+    displayName: Release notes
+    env:
+      OPENAI_API_KEY: $(OpenAiKey)

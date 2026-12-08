@@ -1,0 +1,7 @@
+default:
+  image: python:3.12
+
+autofix:
+  script:
+    - pip install aider-chat
+    - ./ci/autofix.sh "$CI_COMMIT_MESSAGE"

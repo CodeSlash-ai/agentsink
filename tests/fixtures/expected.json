@@ -948,5 +948,114 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "gl_mr_title_to_claude": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_gl_mr_title_default_branch_only": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gl_commit_message_model_eval": {
+    "vulnerable": false,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "safe_gl_commit_message_model_printed": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gl_mr_description_codex_job_token": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "safe_gl_mr_same_project_only": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gl_mr_branch_gemini_include": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "safe_gl_mr_manual_job": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gl_commit_message_aider_script": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_gl_fixed_prompt_agent": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "az_pr_branch_to_claude_token": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_az_pr_not_from_fork": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "az_macro_answer_pasted": {
+    "vulnerable": false,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "safe_az_answer_through_env": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "az_template_branch_to_gemini": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "safe_az_pr_branch_not_on_pull_requests": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "az_pwsh_branch_to_claude": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_az_pr_none": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "az_macro_commit_message_to_agent": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "az_env_commit_message_to_agent": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_az_fixed_prompt_agent": {
+    "vulnerable": false,
+    "rules": []
   }
 }

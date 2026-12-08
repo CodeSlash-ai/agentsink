@@ -1,0 +1,16 @@
+stages: [label]
+
+# A project member starts this job by hand from the pipeline page.
+label-merge-request:
+  stage: label
+  image: node:22
+  only:
+    - merge_requests
+  when: manual
+  variables:
+    BRANCH: $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME
+  before_script:
+    - npm install -g @google/gemini-cli
+  script:
+    - LABEL=$(gemini --yolo -p "Pick one label (bug, feature, docs) for a branch called $BRANCH")
+    - glab mr update "$CI_MERGE_REQUEST_IID" --label "$LABEL"

@@ -1,0 +1,16 @@
+# The model's answer is only compared with fixed words and printed.
+classify-commit:
+  image: alpine:3.20
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    - apk add --no-cache curl jq
+    - |
+      BODY=$(jq -n --arg msg "$CI_COMMIT_MESSAGE" '{model: "gpt-4o-mini", messages: [{role: "user", content: ("Answer feat, fix or chore for this commit: " + $msg)}]}')
+    - |
+      ANSWER=$(curl -s https://api.openai.com/v1/chat/completions -H "Authorization: Bearer $OPENAI_API_KEY" -H "Content-Type: application/json" -d "$BODY" | jq -r '.choices[0].message.content')
+    - |
+      case "$ANSWER" in
+        feat|fix|chore) echo "kind: $ANSWER" ;;
+        *) echo "kind: unknown" ;;
+      esac

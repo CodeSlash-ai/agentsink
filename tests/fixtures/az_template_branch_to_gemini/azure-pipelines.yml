@@ -1,0 +1,15 @@
+trigger:
+  - main
+
+stages:
+  - stage: review
+    jobs:
+      - job: describe
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            persistCredentials: true
+          - template: templates/describe.yml
+            parameters:
+              branch: $(System.PullRequest.SourceBranch)
