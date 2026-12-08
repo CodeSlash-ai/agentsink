@@ -1154,6 +1154,112 @@
       "AWI003"
     ]
   },
+  "p2a_run_head_lookup_action_checks_actor": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_run_checkout_event_repo": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_run_checkout_owner_repo": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_run_checkout_vars_repo": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_run_checkout_format_repo": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_run_checkout_compared_repo": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_run_checkout_branch_ref": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_run_checkout_looked_up_head": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "write_verdict_compared_to_approve": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "write_verdict_merge_status_get": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "write_verdict_prose_mentions_merge": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "write_verdict_quote_constant_then_merge": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "write_verdict_trailing_comment_merge": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "write_verdict_js_block_comment": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "write_verdict_js_trailing_comment": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "write_verdict_js_template_text": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "write_verdict_job_env_pat": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "write_verdict_gh_token_pat": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "write_verdict_pat_named_for_model": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
   "safe_run_head_checkout_action_checks_actor": {
     "vulnerable": false,
     "rules": []

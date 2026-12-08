@@ -1,0 +1,24 @@
+name: After build
+on:
+  workflow_run:
+    workflows: ["Build"]
+    types: [completed]
+permissions:
+  contents: write
+jobs:
+  fix:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    env:
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DOCS_REPO }}
+          ref: main
+          persist-credentials: false
+      - name: Agent
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          claude -p "Update the changelog." --allowedTools "Bash,Read,Edit,Write"

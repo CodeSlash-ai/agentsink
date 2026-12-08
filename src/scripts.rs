@@ -202,7 +202,7 @@ fn lands_in(path: &Path, index: &Index) -> (BTreeSet<&'static str>, Option<(Path
             }
             seen.push(p.clone());
             let Some(text) = read(&p) else { continue };
-            for (what, line) in landing(&text) {
+            for (what, line) in landing(&p, &text) {
                 let rank = LANDS.iter().position(|w| *w == what).unwrap_or(LANDS.len());
                 if place.as_ref().map(|(_, _, r)| rank < *r).unwrap_or(true) {
                     place = Some((p.clone(), line, rank));
@@ -218,30 +218,117 @@ fn lands_in(path: &Path, index: &Index) -> (BTreeSet<&'static str>, Option<(Path
 const LANDS: [&str; 3] = ["approves a pull request", "merges a pull request", "pushes commits"];
 
 /// Approving or merging a pull request, or pushing commits, in program code: the line and what
-/// it does, the weightiest first. Comments and docstrings, which describe these, are skipped.
-fn landing(text: &str) -> Vec<(&'static str, usize)> {
+/// it does, the weightiest first. Comments, and string literals that are prose rather than a
+/// command or a single word (`"A maintainer will run gh pr merge"`), describe these; they are
+/// blanked before matching. An approval counts only as a review's event (`event="APPROVE"`,
+/// `--approve`); the merge endpoint only when it is sent with PUT or POST.
+fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
     if !has(text, &["APPROVE", "--approve", "merge", "Merge", "push"]) {
         return Vec::new();
     }
-    let picked = Picked::of(text, &["APPROVE", "--approve", "merge", "Merge", "push"]);
+    let code = code_only(text, ext_of(path));
+    let line_of = |pos: usize| code[..pos].matches('\n').count() + 1;
     let mut out = Vec::new();
-    let checks: [(&'static str, &crate::rx::Rx); 3] = [
-        (LANDS[0], rx!(r#"["']APPROVE["']|\bevent\s*=\s*["']?APPROVE\b|["']--approve["']|\bgh\s+pr\s+review\b[^\n]*--approve"#)),
-        (
-            LANDS[1],
-            rx!(concat!(
-                r#"pulls/[^\s"'()]*/merge\b|\bpulls\.merge\(|enablePullRequestAutoMerge|\bmergePullRequest\b"#,
-                r#"|\b(?:pr|pull|pull_request|pullrequest)\.merge\(|["']gh["']\s*,\s*["']pr["']\s*,\s*["']merge["']|\bgh\s+pr\s+merge\b"#
-            )),
-        ),
-        (LANDS[2], rx!(r#"\bgit\s+push\b|["']git["'][^\n]*["']push["']|\b(?:origin|remote)\.push\("#)),
-    ];
-    for (what, pat) in checks {
-        if let Some(m) = pat.find(&picked.text) {
-            out.push((what, picked.line(m.start)));
+    let approve = rx!(r#"(?i:event)["']?\s*[=:]\s*["']?APPROVE\b|--event[\s=]+["']?APPROVE\b|["']--approve["']|\bgh\s+pr\s+review\b[^\n]*--approve"#);
+    if let Some(m) = approve.find(&code) {
+        out.push((LANDS[0], line_of(m.start)));
+    }
+    let merge = rx!(concat!(
+        r#"\bpulls\.merge\(|enablePullRequestAutoMerge|\bmergePullRequest\b"#,
+        r#"|\b(?:pr|pull|pull_request|pullrequest)\.merge\(|["']gh["']\s*,\s*["']pr["']\s*,\s*["']merge["']|\bgh\s+pr\s+merge\b"#
+    ));
+    let merge_url = rx!(r#"pulls/[^\s"'()]*/merge\b"#);
+    // the merge endpoint answers GET with whether the pull request was merged
+    let sent = rx!(r#"(?i)\b(?:PUT|POST)\b|\.(?:put|post)\("#);
+    let lines: Vec<&str> = code.split('\n').collect();
+    let mut at = merge.find(&code).map(|m| line_of(m.start));
+    for m in merge_url.find_all(&code) {
+        let l = line_of(m.start);
+        if lines[l.saturating_sub(3)..(l + 3).min(lines.len())].iter().any(|x| sent.is_match(x)) {
+            at = Some(at.map_or(l, |a| a.min(l)));
+            break;
         }
     }
+    if let Some(l) = at {
+        out.push((LANDS[1], l));
+    }
+    if let Some(m) = rx!(r#"\bgit\s+push\b|["']git["'][^\n]*["']push["']|\b(?:origin|remote)\.push\("#).find(&code) {
+        out.push((LANDS[2], line_of(m.start)));
+    }
     out
+}
+
+/// Program text with comments blanked, and string literals blanked unless they are one word
+/// (`"merge"`, a URL) or start with a command or a request (`"git push origin"`,
+/// `` `gh pr merge ${n}` ``, `'PUT /repos/...'`). Lines stay where they were.
+fn code_only(text: &str, ext: &str) -> String {
+    let js = matches!(ext, "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx" | "go" | "java" | "kt" | "rs" | "cs" | "php");
+    let shell = matches!(ext, "sh" | "bash" | "zsh" | "");
+    let b = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let blank = |out: &mut Vec<u8>, part: &[u8]| out.extend(part.iter().map(|c| if *c == b'\n' { b'\n' } else { b' ' }));
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let prev = if i == 0 { b'\n' } else { b[i - 1] };
+        let comment = if js {
+            b[i..].starts_with(b"//") && prev != b':'
+        } else {
+            c == b'#' && (!shell || prev.is_ascii_whitespace() || prev == b';') && !(shell && (prev == b'$' || prev == b'{'))
+        };
+        if comment {
+            let end = b[i..].iter().position(|x| *x == b'\n').map_or(b.len(), |e| i + e);
+            blank(&mut out, &b[i..end]);
+            i = end;
+            continue;
+        }
+        if js && b[i..].starts_with(b"/*") {
+            let end = text[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+            blank(&mut out, &b[i..end]);
+            i = end;
+            continue;
+        }
+        let quote = c == b'"' || c == b'\'' || (c == b'`' && js);
+        if !quote {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        // a string literal: triple-quoted and template literals run across lines, others end there
+        let triple = !js && !shell && b[i..].len() >= 3 && b[i + 1] == c && b[i + 2] == c;
+        let open = if triple { 3 } else { 1 };
+        let mut j = i + open;
+        let mut end = None;
+        while j < b.len() {
+            if b[j] == b'\\' && !(shell && c == b'\'') {
+                j += 2;
+                continue;
+            }
+            if b[j] == b'\n' && !triple && c != b'`' {
+                break;
+            }
+            if b[j] == c && (!triple || b[j..].starts_with(&[c, c, c])) {
+                end = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        let close = end.map_or(j.min(b.len()), |e| e + open);
+        let inner_end = end.unwrap_or(j.min(b.len()));
+        let inner = &text[(i + open).min(inner_end)..inner_end];
+        let t = inner.trim_start();
+        let keep = !t.contains(char::is_whitespace)
+            || rx!(r"^(?:gh|git|hub|curl|PUT|POST|PATCH)\s").is_match(t);
+        if keep {
+            out.extend_from_slice(&b[i..close]);
+        } else {
+            out.extend_from_slice(&b[i..i + open]);
+            blank(&mut out, &b[i + open..inner_end]);
+            out.extend_from_slice(&b[inner_end..close]);
+        }
+        i = close;
+    }
+    String::from_utf8(out).unwrap_or_default()
 }
 
 fn local_imports(path: &Path, text: &str) -> Vec<PathBuf> {
@@ -326,7 +413,8 @@ impl Picked {
         for (i, l) in text.lines().enumerate() {
             let t = l.trim_start();
             // comments and docstrings describe commands; they do not run them
-            let fence = t.matches("\"\"\"").count() + t.matches("'''").count();
+            let bare = t.replace("'\"\"\"'", "").replace("\"'''\"", "");
+            let fence = bare.matches("\"\"\"").count() + bare.matches("'''").count();
             let was_doc = doc;
             if fence % 2 == 1 {
                 doc = !doc;
@@ -1527,7 +1615,8 @@ fn acted_on(host: &mut RunHost, path: &Path, s: &Summary, rel: &str, line: usize
         Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
         None => return,
     };
-    let cred = host.creds.iter().find(|c| s.env_read.contains(*c));
+    // `gh` and git helpers read GH_TOKEN and GITHUB_TOKEN themselves: the program need not name them
+    let cred = host.creds.iter().find(|c| s.env_read.contains(*c)).or_else(|| host.creds.iter().find(|c| matches!(c.as_str(), "GH_TOKEN" | "GITHUB_TOKEN" | "GH_ENTERPRISE_TOKEN")));
     let where_ = host.an.rel(file);
     let shown = if where_ == rel { rel.to_string() } else { format!("{where_} (run by {rel})") };
     let detail = match cred {
@@ -1653,5 +1742,36 @@ mod tests {
     #[test]
     fn splits_arguments_like_a_shell() {
         assert_eq!(words(r#"--title "$TITLE" 'a b' c"#), ["--title", "$TITLE", "a b", "c"]);
+    }
+}
+
+#[cfg(test)]
+mod landing_tests {
+    use super::*;
+
+    fn lands(name: &str, text: &str) -> Vec<&'static str> {
+        landing(Path::new(name), text).into_iter().map(|(w, _)| w).collect()
+    }
+
+    #[test]
+    fn commands_in_code_count() {
+        assert_eq!(lands("a.py", "subprocess.run([\"gh\", \"pr\", \"merge\", n])\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.sh", "if [ $# -gt 0 ]; then gh pr merge \"$1\" --squash; fi\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.js", "await exec(`gh pr merge ${n} --squash`);\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.js", "await github.request('PUT /repos/{owner}/{repo}/pulls/{n}/merge');\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.py", "requests.put(f\"https://api.github.com/repos/o/r/pulls/{n}/merge\", headers=h)\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.js", "await octokit.pulls.createReview({ pull_number: n, event: 'APPROVE' });\n"), vec![LANDS[0]]);
+        assert_eq!(lands("a.py", "review_event = \"APPROVE\" if ok else \"COMMENT\"\n"), vec![LANDS[0]]);
+        assert_eq!(lands("a.py", "\"\"\"Helper.\"\"\"\nsubprocess.run([\"git\", \"push\", \"origin\", \"HEAD\"])\n"), vec![LANDS[2]]);
+    }
+
+    #[test]
+    fn words_about_commands_do_not() {
+        assert!(lands("a.py", "if verdict == \"APPROVE\":\n    label = \"ok\"\n").is_empty());
+        assert!(lands("a.py", "print(note)  # then: gh pr merge\n").is_empty());
+        assert!(lands("a.py", "r = get(f\"https://api.github.com/repos/o/r/pulls/{n}/merge\")\n").is_empty());
+        assert!(lands("a.js", "const u = \"https://example.test/x\"; // git push later\n").is_empty());
+        assert!(lands("a.js", "/*\n gh pr merge --squash\n*/\nlog(1);\n").is_empty());
+        assert!(lands("a.sh", "echo \"Run gh pr merge when ready\"\n").is_empty());
     }
 }

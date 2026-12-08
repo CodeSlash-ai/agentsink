@@ -1,0 +1,34 @@
+name: Fix on request
+on:
+  workflow_run:
+    workflows: ["Slash command"]
+    types: [completed]
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: request
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=$(cat request/number)
+          gh pr view "$n" --json headRefOid,headRepository,headRepositoryOwner --jq '"head_sha=\(.headRefOid)"' >> "$GITHUB_OUTPUT"
+          echo "head_repo=$(gh pr view "$n" --json headRepositoryOwner,headRepository --jq '.headRepositoryOwner.login + "/" + .headRepository.name')" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pr.outputs.head_repo }}
+          ref: ${{ steps.pr.outputs.head_sha }}
+          persist-credentials: false
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_args: --allowedTools "Bash,Read,Edit,Write"
+          prompt: Fix the failing tests in this checkout.

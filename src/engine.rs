@@ -32,6 +32,8 @@ const RUN_LOGS: &str = "logs of earlier workflow runs";
 const RUN_LOGS_OPEN: &str = "logs of workflow runs an outsider can start";
 const TOLD: &str = "issue or pull request text the agent fetches itself";
 const POINTED: &str = "issue or pull request the agent is pointed at by number";
+/// First hop of a checkout written as the triggering run's own head.
+const RUN_HEAD: &str = "actions/checkout of the head of the triggering run (`github.event.workflow_run.head_*`)";
 const READ_BY_ACTION: &str = "issue, pull request or comment text read by the action";
 
 const FIX_AGENT: &str = "Keep outsiders away from this agent: gate the job on `author_association` being OWNER, MEMBER or COLLABORATOR, or remove the agent's tools, secrets and write permissions and treat what it returns as untrusted.";
@@ -61,6 +63,8 @@ pub struct JobCtx {
     pub text: String,
     /// Environment variables the workflow or the job sets to a fixed value that no step changes.
     pub consts: Vec<(String, String)>,
+    /// Variables of the workflow's or the job's `env:` that carry a credential (see `step_creds`).
+    pub creds: Vec<String>,
 }
 
 impl JobCtx {
@@ -1379,7 +1383,9 @@ impl Analyzer {
         if could_set {
             consts.clear();
         }
-        let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone(), text: strings.join("\n"), consts };
+        let mut creds = step_creds(wf);
+        creds.extend(step_creds(job));
+        let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone(), text: strings.join("\n"), consts, creds };
         // run logs the job reads, or sends an agent to read: which workflow's? Its name is looked
         // for where a name can stand: the command, a variable, a matrix value, the prompt (not in
         // the names of steps, which can say anything)
@@ -1690,8 +1696,10 @@ impl Analyzer {
         let uses = st.get("uses").text().to_lowercase();
         let mut after_run = false;
         let how = if uses.starts_with("actions/checkout") {
-            let with = format!("{} {}", st.get("with").get("ref").text(), st.get("with").get("repository").text());
-            if rx!(r"pull_request\.head\.|refs/pull/|github\.head_ref|workflow_run\.head_|merge_commit_sha").is_match(&with) {
+            let with = format!("{} {}", without_comparisons(st.get("with").get("ref").text()), without_comparisons(st.get("with").get("repository").text()));
+            if cx.triggers.contains("workflow_run") && rx!(r"workflow_run\.head_").is_match(&with) {
+                Some(RUN_HEAD)
+            } else if rx!(r"pull_request\.head\.|refs/pull/|github\.head_ref|workflow_run\.head_|merge_commit_sha").is_match(&with) {
                 Some("actions/checkout with the pull request's ref")
             } else if cx.triggers.contains("workflow_run") && self.run_head_checkout(st) {
                 after_run = true;
@@ -1736,13 +1744,15 @@ impl Analyzer {
         (!t.events.is_empty()).then_some(t)
     }
 
-    /// In a `workflow_run` workflow, does this checkout take the head of the run that triggered it,
-    /// worked out at run time rather than written as `github.event.workflow_run.head_*`? Signs: the
-    /// repository is chosen at run time (only a fork's head lives in another repository); the ref
-    /// or the repository is a value named for a pull request's head (`env.HEAD_SHA`,
-    /// `needs.x.outputs.head_repo`: the name is read, not what the variable was set to); or the
-    /// step opts into checking out a fork's pull request (`allow-unsafe-pr-checkout`, which
-    /// actions/checkout otherwise refuses).
+    /// In a `workflow_run` workflow, does this checkout take a pull request's head worked out at run
+    /// time rather than written as `github.event.workflow_run.head_*`? Signs: the repository is a
+    /// value named for a head's repository or a fork (`needs.x.outputs.head_repo`); the ref is a
+    /// value named for a head's commit (`env.HEAD_SHA`: a fork's commit can be fetched from this
+    /// repository); or the step opts into checking out a fork's pull request
+    /// (`allow-unsafe-pr-checkout`, which actions/checkout otherwise refuses). Only the name is
+    /// read, not what the value was set to. A ref named for a branch, with no such repository, is
+    /// a branch of this repository; any other repository expression (`vars.X`,
+    /// `github.repository_owner`, the event's own repository) is not taken as a fork's.
     fn run_head_checkout(&self, st: &Y) -> bool {
         let with = st.get("with");
         let unsafe_ok = with.get("allow-unsafe-pr-checkout").text().trim().to_lowercase();
@@ -1751,15 +1761,10 @@ impl Analyzer {
         if !unsafe_ok.is_empty() && unsafe_ok != "false" && !other_event {
             return true;
         }
-        let headish = rx!(r"(?i)head[_-]?(?:repo|repository|sha|ref|branch)\b|\bpr[_-]?(?:repo|sha|ref|head|branch)\b|\bfork");
-        let repo = with.get("repository").text();
-        let refv = with.get("ref").text();
-        if headish.is_match(repo) || headish.is_match(refv) {
-            return true;
-        }
-        // `repository: ${{ env.X }}` or `${{ needs.a.outputs.b }}`: anything but this repository
-        let fixed = rx!(r"^\s*\$\{\{\s*github\.repository\s*\}\}\s*$|^[\w.-]+/[\w.-]+$");
-        !repo.trim().is_empty() && repo.contains("${{") && !fixed.is_match(repo)
+        let repo = without_comparisons(with.get("repository").text());
+        let refv = without_comparisons(with.get("ref").text());
+        rx!(r"(?i)head[_-]?repo(?:sitory)?\b|\bpr[_-]?repo\b|\bfork").is_match(&repo)
+            || rx!(r"(?i)head[_-]?sha\b|\bpr[_-]?(?:sha|head)\b").is_match(&refv)
     }
 
     /// The checkout's files as an agent step sees them: the step's own gate clears them only when
@@ -2090,13 +2095,15 @@ impl Analyzer {
         // The other way round for text the author wrote and a step fetched: where the author is the
         // one who started the run (an issue or pull request event, not a comment on it), the
         // action's check on that person does vouch for it. So does claude-code-action's check on
-        // `workflow_run`, which covers whoever started the earlier run: for a pull request from a
-        // fork, its author, whose branch and logs these are.
+        // `workflow_run`, which covers whoever started the earlier run, for that run's own head
+        // (`github.event.workflow_run.head_*`) and nothing else: a pull request looked up another
+        // way, or text fetched from it, may be someone else's.
         let mut behind_commenter = false;
         if let Some(own) = gate.as_ref() {
             for t in taints.iter_mut() {
+                let run_head = spec.kind == specs::Kind::Claude && t.source == PR_FILES && t.hops.first().map(|h| h.text.starts_with(RUN_HEAD)).unwrap_or(false);
                 let by_author = !t.events.is_empty()
-                    && t.events.iter().all(|e| matches!(e.as_str(), "issues" | "pull_request" | "pull_request_target") || (e == "workflow_run" && spec.kind == specs::Kind::Claude));
+                    && t.events.iter().all(|e| matches!(e.as_str(), "issues" | "pull_request" | "pull_request_target") || (e == "workflow_run" && run_head));
                 if t.guard.is_none() && (t.source == FETCHED || t.source == PR_FILES) && by_author {
                     t.guard = Some(own.clone());
                 }
@@ -2185,7 +2192,10 @@ impl Analyzer {
             }
         }
         let res = {
-            let creds = step_creds(st);
+            // a step's own `env:` comes on top of the job's and the workflow's
+            let mut creds = step_creds(st);
+            let own: Vec<String> = st.get("env").as_map().map(|m| m.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
+            creds.extend(jc.creds.iter().filter(|c| !own.contains(c)).cloned());
             let mut host = RunHost { an: self, cx, lv, guard, depth, stack: Vec::new(), workdir, script_dir: None, in_script: None, creds };
             shell::analyze(&run.s, &|off| run.line_of(off), env, &mut host, &cx.file, files)
         };
@@ -2720,21 +2730,33 @@ impl<'a> shell::Host for RunHost<'a> {
     }
 }
 
+/// An expression with its comparisons taken out: `a.head_repository.full_name == github.repository
+/// && github.repository || 'x/y'` names no head's repository as a value.
+fn without_comparisons(text: &str) -> String {
+    if !text.contains("==") && !text.contains("!=") {
+        return text.to_string();
+    }
+    rx!(r"[\w.\[\]*-]+\s*[!=]=\s*(?:'[^']*'|[\w.\[\]*-]+)").replace_all(text, |_| String::new())
+}
+
 /// Is this an event on which an agent action's check of who started the run means anything? Not
 /// on a run that another run, a dispatch or a timer started (`stored`: read later by such a job).
 fn actor_checked(event: &str) -> bool {
     !matches!(event, "workflow_run" | "repository_dispatch" | "stored" | "schedule" | "push" | "workflow_dispatch")
 }
 
-/// Variables of a step's `env:` that carry a credential of the repository's own: a secret that is
-/// neither GITHUB_TOKEN nor a model key, or a token a step minted (an app token).
+/// Variables of a step's (or a job's, or a workflow's) `env:` that carry a credential of the
+/// repository's own: a secret that is neither GITHUB_TOKEN nor a model key, or a token a step
+/// minted (an app token). A secret named as a personal access token (`CLAUDE_BOT_PAT`) is one
+/// whatever else its name says.
 fn step_creds(st: &Y) -> Vec<String> {
     let Some(env) = st.get("env").as_map() else { return Vec::new() };
     let model = rx!(r"(?i)ANTHROPIC|CLAUDE|OPENAI|CODEX|OPENCODE|GEMINI|GOOGLE_API|VERTEX|MISTRAL|OPENROUTER|FIREWORKS|GROQ|TOGETHER|DEEPSEEK|XAI_|GROK|COHERE|PERPLEXITY|CEREBRAS|DASHSCOPE|QWEN|MOONSHOT|ZHIPU|BIGMODEL|LLM|MODEL");
     env.iter()
         .filter(|(_, v)| {
             let v = v.text();
-            rx!(r"secrets\.(\w+)").find_all(v).iter().any(|m| m.get(1).map(|n| n != "GITHUB_TOKEN" && !model.is_match(n)).unwrap_or(false))
+            let pat = rx!(r"(?i)(?:^|_)PAT(?:_|$)|(?:^|_)(?:GH|GITHUB|BOT)_TOKEN$");
+            rx!(r"secrets\.(\w+)").find_all(v).iter().any(|m| m.get(1).map(|n| n != "GITHUB_TOKEN" && (!model.is_match(n) || pat.is_match(n))).unwrap_or(false))
                 || rx!(r"steps\.[\w-]+\.outputs\.(?:token|app[_-]?token)\b").is_match(v)
         })
         .map(|(k, _)| k.clone())

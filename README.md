@@ -251,9 +251,12 @@ The action above takes the same file as its `baseline` input.
 - A pull request's own files. After `gh pr checkout`, or `actions/checkout` with the pull request's
   ref, on a trigger that carries secrets, an agent working in that folder reads files the pull
   request's author wrote (code, `AGENTS.md`, `CLAUDE.md`, prompt files) as if they were instructions.
-  On `workflow_run`, a checkout of the triggering run's head counts too when it is worked out at run
-  time: a `repository:` chosen by an expression, a ref or repository named for a head
-  (`HEAD_SHA`, `head_repo`), or `allow-unsafe-pr-checkout` switched on.
+  On `workflow_run`, a checkout of a pull request's head counts too when it is worked out at run
+  time: a `repository:` named for a head's repository or a fork (`head_repo`), a `ref:` named for
+  a head's commit (`HEAD_SHA`), or `allow-unsafe-pr-checkout` switched on. Only the name is read.
+  A `ref:` named for a branch with no such repository is a branch of this repository, and another
+  repository expression (`vars.X`, `github.repository_owner`, the event's own repository) is not
+  taken as a fork's.
 - Scripts a step calls (`./scripts/triage.sh "$TITLE"`, `python3 .github/scripts/review.py`,
   `node scripts/ask.mjs`, `python -m tools.review`). Shell scripts are read like a `run:` block, with
   the arguments and environment they are given. Python and JavaScript are summarised: does the file,
@@ -263,8 +266,13 @@ The action above takes the same file as its `baseline` input.
   interpolates it into a shell command (`execSync`, `os.system`, `subprocess` with a shell).
 - A program that starts no agent but reads an agent's answer (an environment variable, its
   arguments, standard input) and approves or merges a pull request or pushes commits: the answer
-  decides what it does (AWI003). High when the step hands the program a credential of its own that
-  it reads, a secret other than `GITHUB_TOKEN` and model keys or a token a step minted.
+  decides what it does (AWI003). High when the step, its job or its workflow hands the program a
+  credential of its own that it reads, a secret other than `GITHUB_TOKEN` and model keys (a name
+  marked as a personal access token, `..._PAT`, counts whatever else it says) or a token a step
+  minted; one in `GH_TOKEN` or `GITHUB_TOKEN` counts unread, since `gh` reads it itself. Comments,
+  and strings that are prose rather than a command, are left out; an approval counts only as a
+  review's event (`event="APPROVE"`, `--approve`), and the merge endpoint only when sent with PUT
+  or POST.
 - Agent frameworks that are handed tools (agno, CrewAI, AutoGen, smolagents, LangGraph and similar),
   and models called over HTTP from a `run:` step or a script, including providers such as Groq,
   DeepSeek, Mistral, OpenRouter and GitHub Models.
@@ -413,8 +421,11 @@ What is not there yet:
   can name its branch the same way.
 - An agent action's own check on who started the run counts only where the action makes it:
   claude-code-action checks on issue, pull request, comment and review events and, on
-  `workflow_run`, also whoever started the earlier run (so it vouches for a fork's branch and logs
-  there), but not on `repository_dispatch`; opencode checks on issue, comment and review events only.
+  `workflow_run`, also whoever started the earlier run, but not on `repository_dispatch`; opencode
+  checks on issue, pull request, comment and review events only. On `workflow_run` that check
+  vouches only for a checkout written as the earlier run's own head
+  (`github.event.workflow_run.head_*`): a pull request found another way (a number in an
+  artifact, `gh pr view`, a lookup job's output) and text fetched from it stay open.
 - A condition on an output of another job that checks who is asking (an allow-list, a permission
   lookup) is treated like a home-made authorisation job.
 - An agent whose tools are limited to an allow-list, or that runs read-only, drops one level.
