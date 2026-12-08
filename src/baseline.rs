@@ -37,23 +37,10 @@ fn job_at(src: &Source, line: usize) -> Option<&str> {
     src.jobs.iter().filter(|(at, _)| *at <= line).max_by_key(|(at, _)| *at).map(|(_, id)| id.as_str())
 }
 
-/// The text of a line without its indentation, with every run of digits made one `0`: a line that
-/// only counts differently (an issue number, a port) is the same line.
+/// The text of a line without its indentation. Digits stay as written: `deploy-1.yml` and
+/// `deploy-2.yml` are different commands.
 fn line_text(line: &str) -> String {
-    let mut out = String::new();
-    let mut in_digits = false;
-    for c in line.trim().chars() {
-        if c.is_ascii_digit() {
-            if !in_digits {
-                out.push('0');
-            }
-            in_digits = true;
-        } else {
-            out.push(c);
-            in_digits = false;
-        }
-    }
-    out
+    line.trim().to_string()
 }
 
 /// Give every finding its anchor: the job its sink is in and the text of the sink's line. For a
@@ -217,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn anchors_name_the_job_and_the_line_but_not_its_number() {
+    fn anchors_name_the_job_and_the_line_as_written() {
         let dir = std::env::temp_dir().join(format!("agentsink-anchor-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("scripts")).unwrap();
         std::fs::write(dir.join("w.yml"), "jobs:\n  a:\n    steps:\n      - run: echo 12\n  b:\n    steps:\n      - run:   echo 7\n").unwrap();
@@ -233,6 +220,6 @@ mod tests {
         set_anchors(&dir, &mut all);
         std::fs::remove_dir_all(&dir).ok();
         let anchors: Vec<&str> = all.iter().map(|f| f.anchor.as_str()).collect();
-        assert_eq!(anchors, ["a\u{0}- run: echo 0", "b\u{0}- run:   echo 0", "b\u{0}eval \"$0\"", "b\u{0}"]);
+        assert_eq!(anchors, ["a\u{0}- run: echo 12", "b\u{0}- run:   echo 7", "b\u{0}eval \"$1\"", "b\u{0}"]);
     }
 }

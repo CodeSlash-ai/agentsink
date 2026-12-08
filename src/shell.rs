@@ -398,7 +398,7 @@ fn handed_to_runner(text: &str, tv: &TMap) -> bool {
     first
         || after(rx!(r"(?:^|[;&|]\s*)ssh\s+(?:-\S+\s+)*\S+\s").find(text))
         || after(rx!(r"(?:^|[;&|]\s*)(?:sudo\s+)?su\s[^|;&]*\s-c\s").find(text))
-        || after(rx!(r"(?:^|[;&|]\s*)(?:psql|mysql|sqlite3)\s[^|;&]*\s-(?:c|e)\s").find(text))
+        || after(rx!(r"(?:^|[;&|]\s*)(?:psql|mysql|sqlite3)\s(?:[^|;&]*\s)?-(?:c|e)\s").find(text))
 }
 
 fn command_position(text: &str, tv: &TMap) -> bool {

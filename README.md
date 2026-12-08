@@ -472,6 +472,15 @@ that copies the author's association into an output or the prompt and names no r
 - Files are followed through `upload-artifact` and `download-artifact` between jobs of one
   workflow when the paths are written out. A path held in a shell variable of a called script is
   not matched.
+- A model's answer given to `jq`, `sed`, `awk` or `sqlite3` as their program is not reported
+  (given to `watch`, `timeout`, `env`, `ssh`, `su -c` or a database client's `-c`, it is).
+- A value checked to be a number or a commit hash is not followed into text, but is still
+  followed into commands that write, since whoever wrote it picks which number. The check is not
+  seen when the variable is also set inside a function, and the reader gives up on a script
+  whose blocks or quotes it cannot pair up.
+- `--baseline` tells findings apart by rule, file, source, job, the text of the sink's line and
+  what the job runs with. A change that keeps all of those (only the agent's tool list on
+  another line, say) is not seen as new.
 - Whether a file's text reaches what a Python or JavaScript program writes is not worked out: a
   program given a tainted file and an output path is assumed to pass the text on, also when it
   only uses the file to decide what to drop.
