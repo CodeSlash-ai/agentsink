@@ -362,60 +362,82 @@ pub fn checks_person(text: &str) -> bool {
         .is_match(text)
 }
 
+/// The top-level `||` branches of a condition.
+pub fn or_branches(cond: &str) -> Vec<String> {
+    let b = body(cond);
+    split_top(strip_parens(&b), "||")
+}
+
+/// The requirements of a condition: its top-level `&&` terms. Empty when the condition is an
+/// `||` at the top, where no single term has to hold.
+pub fn requirements(cond: &str) -> Vec<String> {
+    let b = body(cond);
+    let e = strip_parens(&b);
+    if split_top(e, "||").len() > 1 {
+        return Vec::new();
+    }
+    split_top(e, "&&").iter().map(|t| strip_parens(t).to_string()).collect()
+}
+
 /// Does the condition insist that the needed job `job` succeeded? Only a requirement of its own
 /// counts (`... && needs.job.result == 'success'`): inside an `||` another branch can let the
 /// job run without it.
 pub fn requires_success(cond: &str, job: &str) -> bool {
-    if !cond.contains(".result") {
-        return false;
-    }
-    let b = body(cond);
-    split_top(strip_parens(&b), "&&").iter().any(|part| {
-        rx!(r"^needs\.([\w-]+)\.result\s*==\s*'success'$").find(strip_parens(part)).and_then(|m| m.get(1)).map(|j| j.eq_ignore_ascii_case(job)).unwrap_or(false)
-    })
+    cond.contains(".result")
+        && requirements(cond).iter().any(|part| {
+            rx!(r"^needs\.([\w-]+)\.result\s*==\s*'success'$").find(part).and_then(|m| m.get(1)).map(|j| j.eq_ignore_ascii_case(job)).unwrap_or(false)
+        })
 }
 
 /// Does the condition make the job wait for `job` alone to finish, whether it succeeded or was
-/// skipped (`... && (needs.job.result == 'success' || needs.job.result == 'skipped')`)? Enough
-/// to pass on an approval that `job` waits for, since `job` is skipped only for people who need none.
+/// skipped (`... && (needs.job.result == 'success' || needs.job.result == 'skipped')`)?
 pub fn waits_for(cond: &str, job: &str) -> bool {
-    if !cond.contains(".result") {
-        return false;
-    }
-    let b = body(cond);
-    split_top(strip_parens(&b), "&&").iter().any(|part| {
-        let ors = split_top(strip_parens(part), "||");
-        let mut success = false;
-        let all = ors.iter().all(|o| match rx!(r"^needs\.([\w-]+)\.result\s*==\s*'(success|skipped)'$").find(strip_parens(o)) {
-            Some(m) if m.get(1).map(|j| j.eq_ignore_ascii_case(job)).unwrap_or(false) => {
-                success |= m.get(2) == Some("success");
-                true
-            }
-            _ => false,
-        });
-        all && success
+    cond.contains(".result")
+        && requirements(cond).iter().any(|part| {
+            let ors = split_top(part, "||");
+            let mut success = false;
+            let all = ors.iter().all(|o| match rx!(r"^needs\.([\w-]+)\.result\s*==\s*'(success|skipped)'$").find(strip_parens(o)) {
+                Some(m) if m.get(1).map(|j| j.eq_ignore_ascii_case(job)).unwrap_or(false) => {
+                    success |= m.get(2) == Some("success");
+                    true
+                }
+                _ => false,
+            });
+            all && success
+        })
+}
+
+/// Does this condition hold only for runs that come from outside: a head repository that is not
+/// this one, a fork? A job with such a condition is skipped for the repository's own people.
+pub fn only_outsiders(cond: &str) -> bool {
+    requirements(cond).iter().any(|t| {
+        rx!(r"^github\.event\.(?:workflow_run\.head_repository|pull_request\.head\.repo)\.full_name\s*!=\s*github\.repository$|^github\.repository\s*!=\s*github\.event\.(?:workflow_run\.head_repository|pull_request\.head\.repo)\.full_name$|^github\.event\.pull_request\.head\.repo\.fork(?:\s*==\s*true)?$")
+            .is_match(t)
     })
 }
 
-/// The name of an environment that is there to hold runs for a reviewer's approval: one named for
-/// that (`external-contributor`, `manual-approval`), or any environment of a job that is itself
-/// named for approving. The name may sit in an expression. An environment named after what the
-/// job does (`pr-review`, `preview`) says nothing about approval.
-pub fn approval_environment(value: &str, job: &str) -> Option<String> {
+/// The name of an environment that is there to hold runs for a reviewer's approval. Either the
+/// environment is named for that (`manual-approval`, `external-contributors`), or it is given
+/// only to runs from outside (`${{ <head repo is not this one> && 'name' || ... }}`, or any
+/// environment on a job that runs only for outsiders: `outsiders_only`). An environment named
+/// after what the job does (`pr-review`, `production`) says nothing about approval.
+pub fn approval_environment(value: &str, outsiders_only: bool) -> Option<String> {
+    let value = value.trim();
     if value.is_empty() {
         return None;
     }
-    let names: Vec<String> = if value.contains("${{") {
-        rx!(r"'([^']+)'").find_all(value).iter().filter_map(|m| m.get(1).map(|s| s.to_string())).collect()
-    } else {
-        vec![value.trim().to_string()]
-    };
-    let approving_job = rx!(r"(?i)(?:^|[_-])approv").is_match(job);
-    names.into_iter().find(|n| {
-        !is_external(n)
-            && rx!(r"^[\w .-]+$").is_match(n)
-            && (approving_job || rx!(r"(?i)(?:^|[\s_.-])(?:external|approv\w*|forks?|contributors?|untrusted|manual)(?:$|[\s_.-])").is_match(n))
-    })
+    let plain = |n: &str| rx!(r"^[\w .-]+$").is_match(n) && !is_external(n);
+    if value.contains("${{") {
+        // given to outsiders only: the name follows a test that the head repository is another one
+        let m = rx!(r"(?:!=\s*github\.repository|head\.repo\.fork(?:\s*==\s*true)?)\s*\)*\s*&&\s*'([^']+)'").find(value)?;
+        return m.get(1).filter(|n| plain(n)).map(|n| n.to_string());
+    }
+    if !plain(value) {
+        return None;
+    }
+    let named = rx!(r"(?i)(?:^|[\s_.-])(?:approval|approvals|approve|manual[\s_.-]approval|external[\s_.-]contributors?|external[\s_.-]prs?|untrusted|fork[\s_.-]prs?)(?:$|[\s_.-])").is_match(value)
+        && !rx!(r"(?i)(?:^|[\s_.-])(?:no|non|not|auto|skip|un|without)[\s_.-]?approv").is_match(value);
+    (named || outsiders_only).then(|| value.to_string())
 }
 
 pub fn soft_gate(cond: &str) -> Option<String> {

@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 const MAX_DEPTH: usize = 5;
 /// Key under which a job's file map remembers that the workspace holds a pull request's files.
 const WORKSPACE: &str = "\u{0}workspace";
+/// Set beside WORKSPACE when the outsider's files were checked out into a folder of their own
+/// (`path:`), which leaves the root of the workspace the repository's.
+const SUBDIR: &str = "\u{0}workspace-subdir";
 const PR_FILES: &str = "files of the pull request's branch";
 const FETCHED: &str = "issue or pull request text fetched with `gh`";
 const COMMITS: &str = "commit messages of merged changes";
@@ -60,7 +63,7 @@ pub struct JobCtx {
 impl JobCtx {
     /// Secrets beyond the key the agent needs to reach its model.
     fn other_secrets(&self) -> bool {
-        let model = rx!(r"(?i)ANTHROPIC|CLAUDE|OPENAI|CODEX|GEMINI|GOOGLE_API|VERTEX|MISTRAL|OPENROUTER|LLM|MODEL");
+        let model = rx!(r"(?i)ANTHROPIC|CLAUDE|OPENAI|CODEX|OPENCODE|GEMINI|GOOGLE_API|VERTEX|MISTRAL|OPENROUTER|LLM|MODEL");
         self.secrets.iter().any(|s| !model.is_match(s))
     }
     pub fn privileged(&self) -> bool {
@@ -147,6 +150,8 @@ struct WfState {
     checkers: BTreeSet<String>,
     /// Jobs that only run past a check the scanner cannot fully read, and what that check is.
     job_soft: HashMap<String, String>,
+    /// Each job's own condition.
+    job_if: HashMap<String, String>,
 }
 
 pub struct Analyzer {
@@ -543,13 +548,19 @@ impl Analyzer {
         if !rx!(r"^[\w-]+$").is_match(name) {
             return false;
         }
-        [".github", ".codex", ".github/codex", ".github/workflows"].iter().any(|dir| {
-            let Ok(rd) = std::fs::read_dir(self.root.join(dir)) else { return false };
-            rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("toml")).take(20).any(|p| {
-                std::fs::metadata(&p).map(|m| m.len() < 100_000).unwrap_or(false)
-                    && std::fs::read_to_string(&p).map(|t| specs::codex_profile_read_only(&t, name)).unwrap_or(false)
-            })
-        })
+        // every file that defines the profile has to define it as read-only
+        let mut verdicts: Vec<bool> = Vec::new();
+        for dir in [".github", ".codex", ".github/codex", ".github/workflows"] {
+            let Ok(rd) = std::fs::read_dir(self.root.join(dir)) else { continue };
+            for p in rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("toml")).take(20) {
+                if let Ok(t) = std::fs::read_to_string(&p) {
+                    if t.len() < 100_000 && t.contains(&format!("[permissions.{name}")) {
+                        verdicts.push(specs::codex_profile_read_only(&t, name));
+                    }
+                }
+            }
+        }
+        !verdicts.is_empty() && verdicts.iter().all(|v| *v)
     }
 
     /// Workflows of this repository: display name, file name, and whether someone without write
@@ -576,7 +587,14 @@ impl Analyzer {
                         on.push_str(line);
                     }
                 }
-                let open = rx!(r"\b(?:issues|issue_comment|pull_request|pull_request_target|pull_request_review|pull_request_review_comment|discussion|discussion_comment)\b").is_match(&on);
+                // closed only when every trigger is a timer, a manual start, a push or a release
+                let mut events: Vec<String> = rx!(r"(?m)^\s{1,4}([a-z_]+)\s*:").find_all(&on).iter().filter_map(|m| m.get(1).map(|s| s.to_string())).collect();
+                events.extend(rx!(r"[a-z_]+").find_all(on.lines().next().unwrap_or("").split_once(':').map(|(_, v)| v).unwrap_or("")).iter().map(|m| m.as_str().to_string()));
+                const OPEN: [&str; 15] = [
+                    "issues", "issue_comment", "pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment",
+                    "discussion", "discussion_comment", "workflow_run", "merge_group", "fork", "watch", "gollum", "check_run", "check_suite",
+                ];
+                let open = events.iter().any(|e| OPEN.contains(&e.as_str()));
                 let file = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
                 out.push((name, file, open));
             }
@@ -588,20 +606,42 @@ impl Analyzer {
     /// `open` when an outsider can start that workflow. None when no workflow is named.
     fn named_runs(&self, strings: &[&str]) -> Option<(bool, String)> {
         let names = self.workflow_names();
+        let lookup = |piece: &str| -> Option<(bool, String)> {
+            let piece = piece.trim();
+            if piece.len() < 2 || piece.len() > 80 {
+                return None;
+            }
+            names.iter().find(|(name, file, _)| (piece == name && !name.is_empty()) || piece == file || file.strip_suffix(".yml").or(file.strip_suffix(".yaml")) == Some(piece)).map(|(name, file, open)| (*open, if name.is_empty() { file.clone() } else { name.clone() }))
+        };
+        // the command says which workflow: `--workflow X`, `-w X`, `workflows/<file>/runs`
+        let mut said = false;
+        let mut variable = false;
         let mut hit: Option<(bool, String)> = None;
         for s in strings {
-            for piece in s.split(|c| matches!(c, ',' | '\n' | '/' | '"' | '\'')) {
-                let piece = piece.trim();
-                if piece.len() < 2 || piece.len() > 80 {
-                    continue;
-                }
-                for (name, file, open) in names.iter() {
-                    if (piece == name && !name.is_empty()) || piece == file {
-                        if *open {
-                            return Some((true, name.clone()));
-                        }
-                        hit.get_or_insert((false, name.clone()));
+            for m in rx!(r#"(?:--workflow|\s-w)[= ]\s*(?:"([^"\n]+)"|'([^'\n]+)'|([^\s"']+))|workflows/([\w.-]+)/runs"#).find_all(s) {
+                said = true;
+                let v = m.first_group().unwrap_or("");
+                if v.contains('$') {
+                    variable = true;
+                } else if let Some(found) = lookup(v) {
+                    if found.0 {
+                        return Some(found);
                     }
+                    hit.get_or_insert(found);
+                }
+            }
+        }
+        if said && !variable {
+            return hit;
+        }
+        // otherwise a name held in a variable, a matrix value or the prompt
+        for s in strings {
+            for piece in s.split(|c| matches!(c, ',' | '\n' | '/' | '"' | '\'')) {
+                if let Some(found) = lookup(piece) {
+                    if found.0 {
+                        return Some(found);
+                    }
+                    hit.get_or_insert(found);
                 }
             }
         }
@@ -939,7 +979,11 @@ impl Analyzer {
             ))
             .is_match(text);
         // an agent started with a GitHub MCP server holds the same tools without the workflow naming them
-        let told = told || ((text.contains("server-github") || text.contains("github-mcp-server")) && rx!(r"@modelcontextprotocol/server-github\b|\bgithub-mcp-server\b|ghcr\.io/github/github-mcp-server").is_match(text));
+        let told = told
+            || ((text.contains("server-github") || text.contains("github-mcp-server"))
+                && text.lines().filter(|l| !l.trim_start().starts_with('#')).any(|l| {
+                    rx!(r#"\bnpx\b[^\n]*@modelcontextprotocol/server-github\b|\bdocker\s+run\b[^\n]*github-mcp-server|--with-extension[^\n]*(?:server-github|github-mcp-server)|"[^"\n]*(?:server-github|github-mcp-server)[^"\n]*""#).is_match(l)
+                }));
         if told {
             let how = format!("{name} is told, or given the tools, to read the issue or pull request itself");
             let t = self.event_taint(TOLD, how, cx, gate, &cx.file, ln);
@@ -1196,7 +1240,7 @@ impl Analyzer {
             None => (own, None, BTreeSet::new(), BTreeSet::new(), OMap::new(), None, None),
         };
         let unknown = !is_call && !triggers.is_empty() && triggers.iter().all(|(k, _)| k == "workflow_call");
-        let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new(), checkers: BTreeSet::new(), job_soft: HashMap::new() };
+        let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new(), checkers: BTreeSet::new(), job_soft: HashMap::new(), job_if: HashMap::new() };
         for (id, job) in wf.get("jobs").as_map().map(|m| m.iter().collect::<Vec<_>>()).unwrap_or_default() {
             let mut text = Vec::new();
             job.strings(&mut text);
@@ -1326,6 +1370,7 @@ impl Analyzer {
             }
         }
         st.job_gates.insert(jid.to_lowercase(), gated.clone());
+        st.job_if.insert(jid.to_lowercase(), cond.to_string());
         let external: BTreeSet<String> = tset.iter().filter(|t| expr::is_external(t)).cloned().collect();
         let mut guard = base.guard.clone();
         if guard.is_none() && !external.is_empty() && external.is_subset(&gated) {
@@ -1363,11 +1408,15 @@ impl Analyzer {
             // the environment is set up that way (its rules are not in the repository)
             let env = job.get("environment");
             let name = if env.as_map().is_some() { env.get("name").text() } else { env.text() };
-            cx.soft = expr::approval_environment(name, jid).map(|n| format!("environment `{n}`"));
+            cx.soft = expr::approval_environment(name, expr::only_outsiders(cond)).map(|n| format!("environment `{n}`"));
         }
         if cx.soft.is_none() {
             // a job this one needs went past such a check, and this one is skipped when that one is
-            cx.soft = needs_of(job).into_iter().filter(|n| !runs_anyway || insists(n) || expr::waits_for(cond, n)).find_map(|n| st.job_soft.get(&n.to_lowercase()).cloned());
+            let skipped_for_insiders = |n: &str| st.job_if.get(&n.to_lowercase()).map(|c| expr::only_outsiders(c)).unwrap_or(false);
+            cx.soft = needs_of(job)
+                .into_iter()
+                .filter(|n| !runs_anyway || insists(n) || (expr::waits_for(cond, n) && skipped_for_insiders(n)))
+                .find_map(|n| st.job_soft.get(&n.to_lowercase()).cloned());
         }
         if let Some(soft) = &cx.soft {
             st.job_soft.insert(jid.to_lowercase(), soft.clone());
@@ -1378,8 +1427,28 @@ impl Analyzer {
         if cx.needs_label.is_none() && cx.sticky_label.is_none() {
             let all = rx!(r"contains\(\s*(?:toJSON\()?github\.event\.(?:issue|pull_request)\.labels\.\*\.name\)?\s*,\s*'([^']+)'\s*\)|github\.event\.label\.name\s*==\s*'([^']+)'")
                 .find_all(cond);
-            // a label the job refuses (`!contains(...)`) is not one it waits for
-            let found = all.iter().find(|m| !cond[..m.start].trim_end().trim_end_matches('(').trim_end().ends_with('!'));
+            // a label the job refuses (`!contains(...)`, or anything inside a negated group) is
+            // not one it waits for; nor is a label beside a branch that runs without it
+            let negated_before = |at: usize| {
+                let (mut depth, mut i) = (0i32, at);
+                let b = cond.as_bytes();
+                while i > 0 {
+                    i -= 1;
+                    match b[i] {
+                        b')' => depth += 1,
+                        b'(' if depth > 0 => depth -= 1,
+                        b'(' => {
+                            if cond[..i].trim_end().ends_with('!') {
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                cond[..at].trim_end().ends_with('!')
+            };
+            let open_branch = expr::or_branches(cond).iter().any(|b| rx!(r"^!\s*contains\([^()]*labels[^()]*\)$").is_match(b.trim()));
+            let found = if open_branch { None } else { all.iter().find(|m| !negated_before(m.start)) };
             if let Some(m) = found {
                 let label = m.first_group().unwrap_or("").to_string();
                 // The label being present is not the label being added: where the job also runs
@@ -1561,10 +1630,12 @@ impl Analyzer {
         // whose own `if:` leans on its outputs, and so on down the chain.
         let step_if = st.get("if").text();
         let sid = st.get("id").text().to_lowercase();
-        let leans_on: Option<String> = rx!(r"steps\.([\w-]+)\.(?:outputs|outcome|conclusion)")
-            .find_all(step_if)
+        // only where the step's answer is a requirement of its own, and not where the step runs
+        // because the answer was "this comes from outside"
+        let leans_on: Option<String> = expr::requirements(step_if)
             .iter()
-            .filter_map(|m| m.get(1).map(|s| s.to_lowercase()))
+            .filter(|t| !rx!(r"(?i)outputs\.[\w-]*(?:fork|external|cross|untrusted|outsider)[\w-]*\s*(?:==\s*'true'|!=\s*'false')").is_match(t))
+            .flat_map(|t| rx!(r"steps\.([\w-]+)\.(?:outputs|outcome|conclusion)").find_all(t).iter().filter_map(|m| m.get(1).map(|s| s.to_lowercase())).collect::<Vec<_>>())
             .find(|id| lv.checked.contains(id));
         if !sid.is_empty() {
             let mut text = Vec::new();
@@ -1596,6 +1667,12 @@ impl Analyzer {
         let first_line = [st.get("uses").line(), st.get("run").line(), st.line()].into_iter().find(|l| *l > 0).unwrap_or(0);
         self.summons(st, cx, &guard, first_line);
         if let Some(t) = self.untrusted_checkout(st, cx, &guard, first_line) {
+            let sub = st.get("with").get("path").text().trim_matches(|c| c == '.' || c == '/');
+            if sub.is_empty() || sub.contains('$') {
+                files.remove(SUBDIR);
+            } else {
+                files.insert(SUBDIR, vec![t.clone()]);
+            }
             files.insert(WORKSPACE, vec![t]);
         }
         if let Some(t) = self.untrusted_artifact(st, cx, &guard, first_line) {
@@ -1823,7 +1900,12 @@ impl Analyzer {
             }
             let profile = with.and_then(|m| m.get("permission-profile")).map(|v| v.text()).unwrap_or("");
             let locked = spec.restricted(with).or_else(|| {
-                (spec.name == "OpenAI Codex Action" && !profile.is_empty() && !profile.starts_with(':') && self.codex_profile(profile))
+                let widened = with
+                    .map(|m| m.iter().any(|(k, v)| matches!(k.as_str(), "sandbox" | "codex-args" | "safety-strategy") && rx!(r"danger|bypass|unsafe|workspace-write|full-auto|yolo").is_match(v.text())))
+                    .unwrap_or(false);
+                // in an outsider's checkout the configuration file may be the outsider's
+                let root_is_ours = files.get(WORKSPACE).is_none() || files.get(SUBDIR).is_some();
+                (spec.name == "OpenAI Codex Action" && !profile.is_empty() && !profile.starts_with(':') && !widened && root_is_ours && self.codex_profile(profile))
                     .then(|| format!("it runs in the Codex permission profile `{profile}`, which this repository defines as reading files only, with no network"))
             });
             if let Some(locked) = locked {
@@ -1902,8 +1984,8 @@ impl Analyzer {
                 .unwrap_or_default();
             let mut call_taints = merge2(&call.taints, &from_tree);
             // a tool allow-list that leaves out `gh` and the GitHub tools: the agent cannot fetch
-            let allow: String = rx!(r#"--allowed-?[Tt]ools[= ]+("[^"]*"|'[^']*'|\S+)"#).find_all(&run.s).iter().filter_map(|m| m.get(1)).collect::<Vec<_>>().join(" ");
-            let cannot_fetch = !allow.is_empty() && !allow.contains('$') && !rx!(r"\bBash(?!\()|Bash\(\*|Bash\(:\*|Bash\(gh\b|mcp__github|WebFetch").is_match(&allow);
+            let own = shell::command_at(&run.s, |off| run.line_of(off), call.line).unwrap_or_else(|| run.s.clone());
+            let cannot_fetch = specs::cannot_fetch(&call.cli, &own);
             if call_taints.is_empty() && call.file.is_none() && !cannot_fetch {
                 // nothing flows in through the script: is the agent sent to fetch it?
                 let mut said = step_text.join("\n");
@@ -1922,7 +2004,10 @@ impl Analyzer {
             // in the script file that holds it
             let started = match &call.file {
                 None => {
-                    let mut text = run.s.clone();
+                    // the call's own command, unless its flags are kept in a variable set elsewhere in the step
+                    let mut text = shell::command_at(&run.s, |off| run.line_of(off), call.line)
+                        .filter(|own| !rx!(r#"\$\{?\w*(?i:ARGS|FLAGS|OPTS|OPTIONS|EXTRA|PARAMS)\w*"#).is_match(own))
+                        .unwrap_or_else(|| run.s.clone());
                     if let Some(envs) = st.get("env").as_map() {
                         for (k, v) in envs.iter().filter(|(k, _)| k.contains("PERMISSION") || k.contains("CONFIG")) {
                             text.push_str(&format!("\n{k}: {}", v.text()));
@@ -1930,17 +2015,33 @@ impl Analyzer {
                     }
                     Some(text)
                 }
-                Some(f) => std::fs::read_to_string(self.root.join(f)).ok(),
+                Some(f) => {
+                    let whole = std::fs::read_to_string(self.root.join(f)).ok();
+                    if f.ends_with(".sh") || f.ends_with(".bash") {
+                        whole.map(|t| shell::command_at(&t, |off| off + 1, call.line).unwrap_or(t))
+                    } else {
+                        whole
+                    }
+                }
             };
             let program = call.file.as_deref().map(|f| !f.ends_with(".sh") && !f.ends_with(".bash")).unwrap_or(false);
             // files of an outsider's branch can carry agent settings of their own, which only a
             // denial on the command line overrides
             let limit = match &started {
                 Some(text) if from_tree.is_empty() => specs::cli_limits(&call.cli, text, &self.agent_settings(), program),
-                Some(text) => specs::cli_denied(&call.cli, text).map(|why| (1, why)),
+                // the checkout's own `.claude/settings.json` can carry hooks, which run whatever
+                // the tool list says: a denial counts only when project settings are left out
+                Some(text)
+                    if call.cli.trim_matches('`') != "claude"
+                        || rx!(r"--bare\b|--setting-sources[= ]+(?:user|\x22\x22|'')").is_match(text)
+                        || rx!(r"\brm\s+-\w*r\w*\s[^\n]*\.claude\b").is_match(&jc.text) =>
+                {
+                    specs::cli_denied(&call.cli, text).map(|why| (1, why))
+                }
+                Some(_) => None,
                 None => None,
             };
-            if !specs::known_cli(&call.cli) {
+            if !specs::known_cli(&call.cli) && !call.unsafe_flags {
                 base = sev_shift(base, -1);
                 notes.push(format!("Rated one level lower because `{}` is a program of this project's own: it is started the way agents are (a model, then a prompt), but the scanner does not know what tools it has.", call.cli));
             }
@@ -2057,6 +2158,12 @@ impl Analyzer {
             }
             if !text.is_empty() {
                 for m in rx!(r#"writeFile(?:Sync)?\(\s*['"`]([\w./-]+)['"`]"#).find_all(s) {
+                    // what is written has to be the text, not a count or a flag made from it
+                    let call: String = s[m.end..].chars().take(300).collect();
+                    let call = call.split(");").next().unwrap_or("");
+                    if !rx!(r"\b(?:body|title)\b|JSON\.stringify|\.data\b").is_match(call) || rx!(r"\.length\b|\.includes\(|\.number\b").is_match(call) {
+                        continue;
+                    }
                     let target = m.get(1).unwrap_or("").trim_start_matches("./").to_string();
                     let ln = script.as_ystr().map(|y| y.line_of(s[..m.start].matches('\n').count())).unwrap_or(script.line());
                     let written: Vec<Taint> = text.iter().map(|t| t.then(format!("written to file {target}"), &cx.file, ln)).collect();

@@ -1,0 +1,18 @@
+name: Triage
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+  issues: write
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          BODY: ${{ github.event.issue.body }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          N=$(jq -r .issue.number "$GITHUB_EVENT_PATH") # it's a number
+          claude -p "$BODY" --allowedTools "Bash,Read,Edit"

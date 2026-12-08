@@ -841,5 +841,47 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "p2a_claude_tools_denied_but_project_settings_loaded": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_needs_success_beside_an_or": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_comment_apostrophe_before_agent": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_two_agent_calls_one_step": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_script_subcommand_after_shift": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_run_logs_named_by_the_command": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_environment_of_an_auto_approve_job": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

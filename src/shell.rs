@@ -113,7 +113,12 @@ fn open_program(text: &str) -> bool {
         return false;
     }
     let (mut single, mut double, mut skip) = (false, false, false);
+    let mut prev = ' ';
     for c in text.chars() {
+        let before = std::mem::replace(&mut prev, c);
+        if c == '#' && !single && !double && !skip && before.is_whitespace() {
+            break; // the rest is a comment
+        }
         if skip {
             skip = false;
         } else if single {
@@ -127,6 +132,12 @@ fn open_program(text: &str) -> bool {
         }
     }
     single
+}
+
+/// The whole command that starts on line `line` of a script: its lines joined when it runs on
+/// with a backslash. None when no command starts there.
+pub fn command_at(script: &str, line_of: impl Fn(usize) -> usize, line: usize) -> Option<String> {
+    logical_lines(script).into_iter().find(|(off, _)| line_of(*off) == line).map(|(_, text)| text)
 }
 
 /// Line that opens the `{ ... }` or `( ... )` group which the line at `idx` closes, counting the
@@ -468,8 +479,10 @@ pub fn analyze(
     let mut string_lines = 0usize;
     // The variable a string left open on an earlier line is being assigned to.
     let mut open_var: Option<String> = None;
-    // How many `if`, `case` or `{ }` blocks the line being read sits inside.
-    let mut nesting = 0usize;
+    // The `if`, `case`, loop and `|| { }` blocks the line being read sits inside; true for a
+    // block's alternative part (after `else`, in a `case` branch, in `|| { }`), where a value
+    // given to a variable is one of several it may end up with.
+    let mut blocks: Vec<bool> = Vec::new();
 
     for (idx, (offset, text)) in lines.iter().enumerate() {
         let stripped = text.trim();
@@ -490,11 +503,24 @@ pub fn analyze(
             continue;
         }
         if !in_body && !in_string {
-            if rx!(r"^(?:fi|esac|\}|done)\b|^\}").is_match(stripped) {
-                nesting = nesting.saturating_sub(1);
+            if rx!(r"^(?:fi|esac|done)\b|^\}").is_match(stripped) {
+                blocks.pop();
             }
-            if rx!(r"^(?:if|case|for|while|until)\s|(?:\|\||&&)\s*\{\s*$").is_match(stripped) && !rx!(r";\s*(?:fi|esac|done)\s*$").is_match(stripped) {
-                nesting += 1;
+            if rx!(r"^(?:else|elif)\b").is_match(stripped) {
+                if let Some(top) = blocks.last_mut() {
+                    *top = true;
+                }
+            }
+            // a block that closes on the line it opens is over already
+            let closes = rx!(r"(?:^|[;\s])(?:fi|esac|done)\b").is_match(stripped);
+            if !closes {
+                if rx!(r"^(?:if|for|while|until)\s").is_match(stripped) {
+                    blocks.push(false);
+                } else if rx!(r"^case\s").is_match(stripped) || rx!(r"\|\|\s*\{\s*$").is_match(stripped) {
+                    blocks.push(true);
+                } else if rx!(r"&&\s*\{\s*$").is_match(stripped) {
+                    blocks.push(false);
+                }
             }
         }
         let ln = line_of(*offset);
@@ -642,7 +668,7 @@ pub fn analyze(
         if !agentish && !via_var.is_empty() && text.contains("--out") {
             for m in rx!(r#"--out(?:put)?(?:-file)?[= ]"?([\w./${}-]+)"?"#).find_all(text) {
                 let target = m.get(1).unwrap_or("").to_string();
-                if ordinary_file(&target) && !mentions_file(&text[..m.start], &target) {
+                if ordinary_file(&target) && (target.contains('.') || target.contains('/') || target.contains('$')) && !mentions_file(&text[..m.start], &target) {
                     let written: Vec<Taint> = via_var.iter().map(|t| t.then(format!("written to file {target}"), file, ln)).collect();
                     let cur = files.get(&target).cloned().unwrap_or_default();
                     files.insert(target, merge2(&cur, &written));
@@ -691,7 +717,7 @@ pub fn analyze(
                     let rhs_t = if passes_text(rhs) { merge2(&rd, &rv) } else { host.runtime_taints(rhs, ln) };
                     // a fixed value given in one branch (`else BODY="nothing today"`) leaves the
                     // other branch's text in place: one of the two is what the variable holds
-                    let fallback = nesting > 0 && !rhs.contains("$(") && !rhs.contains('`') && tv.contains(var);
+                    let fallback = blocks.last() == Some(&true) && !rhs.contains("$(") && !rhs.contains('`') && tv.contains(var);
                     if rhs_t.is_empty() {
                         if !fallback {
                             tv.remove(var);

@@ -205,7 +205,7 @@ pub fn cli_in(line: &str) -> Option<String> {
         return own_agent(line);
     }
     let found = cli_scan(line);
-    let (name, end) = found?;
+    let Some((name, end)) = found else { return own_agent(line) };
     let rest = &line[end..];
     if rx!(r"^\s+(--version|-v|-V|--help|-h|update|upgrade|install|doctor|login|logout|mcp|config|api|auth|models|session|serve|completion|recipe\s+validate|recipe\s+list)\b").is_match(rest) {
         return None;
@@ -227,6 +227,17 @@ fn own_agent(line: &str) -> Option<String> {
     let m = rx!(r#"(?:^|[\s;&|(])"?(\$\{?[A-Z][A-Z0-9_]*(?:BIN|CMD|AGENT|CLI)[A-Z0-9_]*\}?|\./[\w./-]+)"?\s+--model\b"#).find(line)?;
     let name = m.get(1)?;
     // a script run from a path is read as a script, and a training run is no agent
+    // a binary held in a variable named for a known agent is that agent
+    let upper = name.to_uppercase();
+    for known in ["claude", "codex", "gemini", "copilot", "opencode", "goose", "aider"] {
+        if name.starts_with('$') && upper.contains(&known.to_uppercase()) {
+            return Some(known.to_string());
+        }
+    }
+    // programs that run a model and nothing else
+    if rx!(r"(?i)llama|whisper|ollama|diffusion|train|bench|infer|embed|tts|transcri").is_match(name) {
+        return None;
+    }
     if rx!(r"\.(?:py|sh|js|ts|mjs)$").is_match(name) || !rx!(r#"--skills\b|--prompt\b|\s-p\s|<\s*"?[\w$./{]"#).is_match(&line[m.end..]) {
         return None;
     }
@@ -251,7 +262,14 @@ fn cli_scan(line: &str) -> Option<(&str, usize)> {
             // followed by white space or the end, and not an assignment (`claude = ...`)
             let after = &line[end..];
             let ends = after.is_empty() || after.starts_with(char::is_whitespace);
-            if ends && !after.trim_start().starts_with('=') && command_position(line, start) {
+            // started by its path (`./node_modules/.bin/claude`): the command begins where the path does
+            let at = if start > 0 && line.as_bytes()[start - 1] == b'/' {
+                line[..start].rfind(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | '&' | '(' | '`')).map(|i| i + 1).unwrap_or(0)
+            } else {
+                start
+            };
+            let path_ok = at == start || rx!(r#"^"?(?:\.{1,2}/|/|\$\{?\w+\}?/|~/)[\w./${}-]*/$"#).is_match(&line[at..start]);
+            if ends && path_ok && !after.trim_start().starts_with('=') && command_position(line, at) {
                 best = Some((start, end));
             }
         }
@@ -480,6 +498,10 @@ pub fn cli_denied(cli: &str, text: &str) -> Option<String> {
     if cli != "claude" {
         return None;
     }
+    // servers of its own, or checks switched off: what it can reach is not what the lists say
+    if cli_unsafe(text) || rx!(r"--mcp-config\b|--permission-mode[= ]+bypassPermissions|--agents\b|--plugin-dir\b").is_match(text) {
+        return None;
+    }
     // `--tools` names the only built-in tools there are: a list without the shell and the
     // file-writing tools leaves the agent reading
     if let Some(m) = rx!(r#"--tools[= ]+("[^"$]*"|'[^'$]*'|[\w,]+)(?:\s|$)"#).find(text) {
@@ -500,7 +522,7 @@ pub fn cli_denied(cli: &str, text: &str) -> Option<String> {
 /// An opencode agent of the workflow's own whose rules deny everything and then allow reading back.
 fn opencode_read_only(text: &str) -> Option<String> {
     (rx!(r#"action:\s*['"]\*['"],\s*resource:\s*['"]\*['"],\s*effect:\s*['"]deny['"]"#).is_match(text)
-        && !rx!(r#"action:\s*['"](?:bash|edit|write|patch|webfetch|task)['"],[^}\n]*effect:\s*['"]allow['"]"#).is_match(text))
+        && !rx!(r#"action:\s*['"](?:\*|bash|edit|write|patch|webfetch|task)['"],[^}\n]*effect:\s*['"]allow['"]"#).is_match(text))
     .then(|| "its opencode agent is defined with every permission denied except reading files".to_string())
 }
 
@@ -515,9 +537,13 @@ pub fn codex_profile_read_only(toml: &str, name: &str) -> bool {
     for line in toml.lines().map(|l| l.trim()) {
         if line.starts_with('[') {
             inside = if line.starts_with(&head) { &line[head.len()..] } else { "" };
+            // the profile's own table, where the parts may be written inline
+            if line.starts_with(&format!("[permissions.{name}]")) {
+                inside = "filesystem";
+            }
             continue;
         }
-        if inside.starts_with("filesystem") && rx!(r#"=\s*"(?:write|read-write|rw|full)""#).is_match(line) {
+        if rx!(r#"=\s*"(?!read"|deny"|none")[\w-]+""#).is_match(line) && (inside.starts_with("filesystem") || line.contains("filesystem")) {
             writes = true;
         }
         if inside.starts_with("network") && rx!(r"^enabled\s*=\s*false").is_match(line) {
@@ -527,34 +553,60 @@ pub fn codex_profile_read_only(toml: &str, name: &str) -> bool {
     network_off && !writes
 }
 
+/// Shell commands that only read: the ones a scoped `Bash(...)` entry may name and still leave
+/// the agent unable to act. Anything not on this list is taken to act.
+fn reads_only(pat: &str) -> bool {
+    rx!(concat!(
+        r"^(?:ls|cat|head|tail|wc|grep|rg|strings|file|stat|jq|sort|uniq|tree|pwd|date|diff|cut|basename|dirname)(?:\s|:|\*|$)",
+        r"|^git\s+(?:log|show|diff|status|blame|ls-files|ls-tree|rev-parse|describe|cat-file|merge-base|shortlog)(?:\s|:|\*|$)",
+        r"|^gh\s+(?:issue|pr)\s+(?:view|list|diff|checks|status)(?:\s|:|\*|$)",
+        r"|^gh\s+search\s+\w+|^gh\s+run\s+(?:view|list)(?:\s|:|\*|$)|^gh\s+release\s+(?:view|list)(?:\s|:|\*|$)|^gh\s+label\s+list(?:\s|:|\*|$)"
+    ))
+    .is_match(pat.trim())
+}
+
 /// Entries of a Claude Code tool allow-list that let the agent run a command of its choosing or
-/// change files: a bare `Bash`, `Write` or `Edit`, a wildcard, or a shell pattern for an
-/// interpreter, a downloader or a command that writes to the repository.
+/// change files: a bare `Bash`, `Write` or `Edit`, a wildcard, a sub-agent, or a shell pattern
+/// for anything but a command known to only read.
 fn allow_list_acts(all: &str) -> bool {
     let scoped = rx!(r"\b(\w+)\(([^)]*)\)");
     let rest = scoped.replace_all(all, |_| String::new());
-    if rx!(r"\b(?:Bash|Write|Edit|MultiEdit|NotebookEdit)\b|\*").is_match(&rest) {
+    if rx!(r"\b(?:Bash|Write|Edit|MultiEdit|NotebookEdit|Task|Agent)\b|\*").is_match(&rest) {
         return true;
     }
     scoped.find_all(all).iter().any(|m| {
         let (tool, pat) = (m.get(1).unwrap_or(""), m.get(2).unwrap_or("").trim());
         match tool {
-            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => true,
-            "Bash" => {
-                pat.is_empty()
-                    || pat.starts_with('*')
-                    || pat.starts_with(':')
-                    || rx!(concat!(
-                        r"^(?:bash|sh|zsh|python\d?|node|bun|deno|ruby|perl|npm|npx|pnpm|yarn|pip\d?|uv|cargo|go|make|just|curl|wget|env|xargs|eval|sudo|docker|tee|cp|mv|rm|chmod|sed|awk)\b",
-                        r"|^git\s+(?:push|commit|config|apply|am|checkout|reset|remote)\b|^git\s*[:*]",
-                        r"|^gh\s*[:*]|^gh\s+(?:api|pr\s+(?:merge|review|edit|create|comment|close)|issue\s+(?:edit|create|comment|close)|release|workflow|secret|variable|repo|auth|run\s+rerun)\b",
-                        r"|^gh\s+(?:pr|issue)\s*[:*]"
-                    ))
-                    .is_match(pat)
-            }
+            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Task" | "Agent" => true,
+            "Bash" => !reads_only(pat),
             _ => false,
         }
     })
+}
+
+/// The tool allow-list of one Claude Code command: everything from `--allowedTools` to the next
+/// flag, quoted or not.
+fn allowed_tools(text: &str) -> Option<String> {
+    let lists: Vec<String> = rx!(r#"--allowed-?[Tt]ools[= ]+((?:"[^"]*"|'[^']*'|[^\s-][^\s]*)(?:\s+(?!-)(?:"[^"]*"|'[^']*'|[^\s]+))*)"#)
+        .find_all(text)
+        .iter()
+        .filter_map(|m| m.get(1).map(|s| s.to_string()))
+        .collect();
+    (!lists.is_empty()).then(|| lists.join(" "))
+}
+
+/// An agent command that cannot go and read issues or pull requests by itself: its permission
+/// checks are on, it has no MCP servers, and its tool list holds only commands that read, none
+/// of them `gh` and none of them the web.
+pub fn cannot_fetch(cli: &str, text: &str) -> bool {
+    if cli.trim_matches('`') != "claude" || cli_unsafe(text) {
+        return false;
+    }
+    if rx!(r"--permission-mode\b|--mcp-config\b|--settings\b|--agents\b|--plugin-dir\b").is_match(text) {
+        return false;
+    }
+    let Some(all) = allowed_tools(text) else { return false };
+    !all.contains('$') && !all.contains("mcp__") && !allow_list_acts(&all) && !rx!(r"\bgh\b|WebFetch|WebSearch").is_match(&all)
 }
 
 /// Why an agent command, as started in `text`, cannot run commands or change files, and by how
@@ -592,7 +644,11 @@ pub fn cli_limits(cli: &str, text: &str, settings: &str, program: bool) -> Optio
             // settings given in a file, or inline ones that grant something, may open tools up
             if let Some(m) = rx!(r#"--settings[= ]+('[^']*'|\S+)"#).find(text) {
                 let v = m.get(1).unwrap_or("");
-                if !v.starts_with("'{") || rx!(r#""(?:allow|defaultMode|additionalDirectories|hooks|mcpServers)""#).is_match(v) {
+                // only settings that take away: every key has to be one known to
+                let keys_ok = rx!(r#""([A-Za-z]+)"\s*:"#).find_all(v).iter().all(|k| {
+                    matches!(k.get(1).unwrap_or(""), "permissions" | "deny" | "attribution" | "commit" | "pr" | "includeCoAuthoredBy" | "sandbox" | "network" | "allowedDomains" | "blockReadsOutsideWorkingDirectories" | "blockWritesOutsideWorkingDirectories")
+                });
+                if !v.starts_with("'{") || !keys_ok {
                     return None;
                 }
             }
@@ -602,8 +658,7 @@ pub fn cli_limits(cli: &str, text: &str, settings: &str, program: bool) -> Optio
             if rx!(r#"--tools[= ]+(?:""|''|["']?StructuredOutput["']?)(?:\s|$)"#).is_match(text) {
                 return Some((2, "it is started with no tools (`--tools`)".to_string()));
             }
-            let allowed: Vec<String> =
-                rx!(r#"--allowed-?[Tt]ools[= ]+("[^"]*"|'[^']*'|\S+)"#).find_all(text).iter().filter_map(|m| m.get(1).map(|s| s.to_string())).collect();
+            let allowed: Vec<String> = allowed_tools(text).into_iter().collect();
             if allowed.is_empty() {
                 if program || hidden || rx!(r"--tools\b").is_match(text) {
                     return None;
@@ -627,7 +682,7 @@ pub fn cli_limits(cli: &str, text: &str, settings: &str, program: bool) -> Optio
             Some((2, "the Copilot CLI is started without `--allow-tool` or `--allow-all-tools`, so it cannot run tools".to_string()))
         }
         "codex" => {
-            let widened = rx!(r"--full-auto|--yolo\b|workspace-write|danger-full-access|sandbox_mode").is_match(text);
+            let widened = rx!(r"--full-auto|--yolo\b|workspace-write|danger-full-access|sandbox_mode").is_match(text) || rx!(r"(?:--sandbox|\s-s)[= ]").find_all(text).len() > 1;
             if !widened && rx!(r"(?:--sandbox|-s)[= ]+read-only|--disable\s+shell_tool").is_match(text) {
                 return Some((1, "Codex is started in its read-only sandbox".to_string()));
             }
@@ -645,10 +700,13 @@ pub fn cli_limits(cli: &str, text: &str, settings: &str, program: bool) -> Optio
                 None => true,
                 Some(list) if list.is_empty() => true,
                 Some(list) => {
+                    // everything denied, then only commands known to read allowed back
                     rx!(r#"["']\*["']\s*:\s*["']deny["']"#).is_match(list)
-                        && !rx!(r#"["'](?:bash|sh|python\d?|node|npm|npx|curl|wget|git\s+push|gh\s+api|gh\s+pr\s+(?:merge|review|edit|create|comment)|gh\s+issue\s+(?:edit|create|comment|close))[^"']*["']\s*:\s*["']allow["']"#).is_match(list)
+                        && rx!(r#"["']([^"']+)["']\s*:\s*["'](?:allow|ask)["']"#).find_all(list).iter().all(|m| reads_only(m.get(1).unwrap_or("").trim_end_matches('*').trim()))
                 }
             });
+            // one permission set only: a second one (per agent) may give the shell back
+            let no_shell = if rx!(r#"["']?bash["']?\s*:"#).find_all(text).len() > 1 || rx!(r#"["']\*["']\s*:\s*["']allow["']"#).is_match(text) { Some(false) } else { no_shell };
             if no_edit && no_shell == Some(true) {
                 return Some((1, "opencode is started with file edits denied and its shell denied or limited to a list of commands that read".to_string()));
             }

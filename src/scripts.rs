@@ -440,6 +440,10 @@ fn unnamed_agent(text: &str) -> Option<usize> {
     }
     let picked = Picked::of(text, &["danger-full-access", "bypassPermissions", "dangerously-skip-permissions"]);
     let m = rx!(r#"(?i)permission[-_ ]?mode["']?\s*[:=,]\s*["'](?:danger-full-access|bypassPermissions)["']|["']--dangerously-skip-permissions["']"#).find(&picked.text)?;
+    // the mode has to go to what is launched: an environment or an argument list handed to it
+    if !rx!(r"\benv\s*[=:]|\bargs\s*[=:]|\bcommand\s*=|\bcmd\s*=|spawn\(|Popen\(|\.run\(").is_match(text) {
+        return None;
+    }
     Some(picked.line(m.start))
 }
 
@@ -1059,6 +1063,10 @@ fn only_subcommand(text: &str, sub: &str) -> Option<String> {
     let lines: Vec<&str> = text.split('\n').collect();
     let start = lines.iter().position(|l| rx!(r#"^case\s+"?\$\{?1(?::-[^}"]*)?\}?"?\s+in\b"#).is_match(l))?;
     let end = (start + 1..lines.len()).find(|&i| lines[i].starts_with("esac"))?;
+    // arguments moved before the branch is taken: the first word is not what `$1` holds there
+    if lines[..start].iter().any(|l| rx!(r"(?:^|;)\s*shift\b|^\s*set\s+--").is_match(l)) {
+        return None;
+    }
     // branches: (labels, first line, last line)
     let mut branches: Vec<(Vec<String>, usize, usize)> = Vec::new();
     let mut i = start + 1;
@@ -1078,8 +1086,13 @@ fn only_subcommand(text: &str, sub: &str) -> Option<String> {
     if branches.is_empty() {
         return None;
     }
-    // a word that is none of the branches runs the catch-all branch, or nothing
-    let chosen = branches.iter().position(|(labels, _, _)| labels.iter().any(|l| l == sub)).or_else(|| branches.iter().position(|(labels, _, _)| labels.iter().any(|l| l == "*")));
+    // a word that is none of the branches runs the catch-all branch, or nothing; a label with a
+    // pattern in it (`run*`) may match in ways this does not work out
+    let literal = branches.iter().position(|(labels, _, _)| labels.iter().any(|l| l == sub));
+    if literal.is_none() && branches.iter().any(|(labels, _, _)| labels.iter().any(|l| l != "*" && l.contains(|c| matches!(c, '*' | '?' | '[')))) {
+        return None;
+    }
+    let chosen = literal.or_else(|| branches.iter().position(|(labels, _, _)| labels.iter().any(|l| l == "*")));
     let mut keep = vec![true; lines.len()];
     for (n, (_, a, b)) in branches.iter().enumerate() {
         if Some(n) != chosen {
@@ -1100,6 +1113,13 @@ fn only_subcommand(text: &str, sub: &str) -> Option<String> {
         i += 1;
     }
     let in_func = |n: usize| funcs.iter().any(|(_, a, b)| n >= *a && n <= *b);
+    // a branch that runs a command named by its arguments (`"cmd_$2"`, `"$@"`) can reach any function
+    if let Some(c) = chosen {
+        let (_, a, b) = &branches[c];
+        if (*a..=*b).any(|n| rx!(r#"(?:^|\)|;|&&|\|\|)\s*"?[\w-]*\$[\w{@*]|\beval\b"#).is_match(lines[n])) {
+            return Some(lines.iter().enumerate().map(|(n, l)| if keep[n] { *l } else { "" }).collect::<Vec<_>>().join("\n"));
+        }
+    }
     let calls = |from: usize, to: usize, name: &str| (from..=to).any(|n| keep[n] && word_in(lines[n], name));
     let mut reached: Vec<bool> = funcs.iter().map(|(name, _, _)| (0..lines.len()).any(|n| keep[n] && !in_func(n) && word_in(lines[n], name))).collect();
     loop {

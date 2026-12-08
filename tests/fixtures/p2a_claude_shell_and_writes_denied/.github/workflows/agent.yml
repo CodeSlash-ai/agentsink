@@ -15,4 +15,4 @@ jobs:
       - env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
-          claude -p "Review the change in this checkout" --disallowedTools 'Bash,Write,Edit,NotebookEdit,WebFetch' > review.md
+          claude --bare -p "Review the change in this checkout" --disallowedTools 'Bash,Write,Edit,NotebookEdit,WebFetch' > review.md
