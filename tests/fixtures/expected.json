@@ -1146,5 +1146,12 @@
   "safe_run_logs_agent_scheduled_run": {
     "vulnerable": false,
     "rules": []
+  },
+  "write_verdict_script_merges_with_job_token": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
   }
 }
