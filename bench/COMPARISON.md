@@ -1,6 +1,6 @@
 # Comparison with other scanners
 
-Run on 7 December 2026 with agentsink 0.2.0 (the Rust version), ci-agent-audit 0.1.4 and agentic-actions-guard 1.10.39.
+Sections 1 to 5 were run on 7 December 2026 with agentsink 0.2.0 (the Rust version), ci-agent-audit 0.1.4 and agentic-actions-guard 1.10.39.
 Aikido's Opengrep rules were not run.
 
 > Sections 1 to 4 were run on 7 December 2026 against two other scanners with an earlier build. Sections 5 and 6
@@ -329,6 +329,26 @@ sixteen earlier false alarms, fourteen are now below high and two are not (an ag
 command, which is not a read-only tool list). Still wrong after this round: a model answer checked against a fixed
 list before it is used, a file that is only used as a filter, a permission lookup whose result is written into
 the prompt and gates nothing, and a model answer that crosses jobs as an artifact, which is not followed.
+
+**After a third round (version 0.3.0).** The "still wrong" list above was worked on: a value compared with a
+fixed list is no longer followed where the comparison held, a permission lookup counts only when it can stop
+something, files are followed through artifacts between jobs, a Python or JavaScript program is read for the one
+subcommand a job calls, and the pattern file of `grep -f` passes no text. The filter-only file inside a Python
+program is not fixed. A validator agent ran about 390 small workflows against these rules, `--baseline`,
+`--suggest` and the GitLab and Azure readers over four passes; every rule but two could hide a real path as first
+written, all were narrowed, and its last pass found nothing left to change except gaps now listed in the README.
+
+On the corpus this round changes 22 findings and leaves 70 at high or critical. One reviewer agent read the 28
+changes of the first version before any verdict was acted on. Of two findings raised from medium to high, both
+were right. Of two brand-new high findings, neither held: both came from treating an artifact's whole download
+folder as carrying the uploaded text, which was then fixed. Of seven findings that disappeared, five were right
+to go (the model's answer was checked against fixed labels) and two were not (a pull request head checked out by
+hand was no longer seen); those two are reported again. Of three new medium findings, two were right and one is a
+false alarm behind a check the scanner does not parse. The remaining changes were low, informational or guarded
+and judged right, except one allow-list holding `gh api` that still gets a discount it should not.
+
+Speed on the same corpus: the slowest scan of a full pass, re-timed on its own, takes under 0.9 seconds with
+default threads.
 
 The directions added after this review (section 5's last rows, plus AWI004, AWI005 and AWI111) were each read by
 a separate validator agent against real hits. All eleven said to keep them with changes, and several said the first
