@@ -7,6 +7,26 @@
   },
   "cases": [
     {
+      "name": "az_condition_branch_name_merge",
+      "path": "tests/fixtures/az_condition_branch_name_merge",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "Azure: a condition on the branch name `merge`, which is the short name of a pull request build's ref",
+      "pair": null
+    },
+    {
+      "name": "az_condition_forks_only",
+      "path": "tests/fixtures/az_condition_forks_only",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "Azure: the not-a-fork test wrapped in not(), so the step runs for forks only",
+      "pair": null
+    },
+    {
       "name": "az_env_commit_message_to_agent",
       "path": "tests/fixtures/az_env_commit_message_to_agent",
       "label": "reportable",
@@ -55,6 +75,16 @@
       ],
       "what": "Azure: a pull request branch name is named in a PowerShell step that starts an agent",
       "pair": "safe_az_pr_none"
+    },
+    {
+      "name": "az_steps_under_template_if",
+      "path": "tests/fixtures/az_steps_under_template_if",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "Azure: the agent step is kept under a `${{ if }}` template expression in the steps list",
+      "pair": null
     },
     {
       "name": "az_template_branch_to_gemini",
@@ -205,6 +235,56 @@
       ],
       "what": "GitLab: a merge request title is given to an agent command as its prompt",
       "pair": "safe_gl_mr_title_default_branch_only"
+    },
+    {
+      "name": "gl_never_rule_with_changes",
+      "path": "tests/fixtures/gl_never_rule_with_changes",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "GitLab: a `when: never` rule that also needs `changes:` turns away only some merge requests",
+      "pair": null
+    },
+    {
+      "name": "gl_only_variables_alternatives",
+      "path": "tests/fixtures/gl_only_variables_alternatives",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "GitLab: a same-project test under `only: variables:` next to another entry, which is an alternative",
+      "pair": null
+    },
+    {
+      "name": "gl_rules_behind_reference",
+      "path": "tests/fixtures/gl_rules_behind_reference",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "GitLab: the job's rules are a `!reference` to rules kept in another project, so nothing is known to keep merge requests out",
+      "pair": null
+    },
+    {
+      "name": "gl_rules_branch_not_default",
+      "path": "tests/fixtures/gl_rules_branch_not_default",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "GitLab: a rule that is true when CI_COMMIT_BRANCH is empty, as it is in merge request pipelines",
+      "pair": null
+    },
+    {
+      "name": "gl_same_project_other_variable",
+      "path": "tests/fixtures/gl_same_project_other_variable",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "GitLab: the source project is compared with a variable whose name only starts like this project's id",
+      "pair": null
     },
     {
       "name": "p2a_agent_counters",

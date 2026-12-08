@@ -1,0 +1,20 @@
+stages: [review]
+
+include:
+  - project: platform/ci-templates
+    file: /rules.yml
+
+# The rules are kept in another project: what they let in cannot be read here.
+ai-review:
+  stage: review
+  image: node:22
+  rules:
+    - !reference [.mr_rules, rules]
+  before_script:
+    - npm install -g @anthropic-ai/claude-code
+  script:
+    - |
+      claude -p "Review this merge request.
+      Title: $CI_MERGE_REQUEST_TITLE
+      Description: $CI_MERGE_REQUEST_DESCRIPTION" --allowedTools "Bash,Edit" > review.md
+    - cat review.md

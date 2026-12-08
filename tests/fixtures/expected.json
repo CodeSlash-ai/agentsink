@@ -1061,5 +1061,53 @@
   "safe_az_fixed_prompt_agent": {
     "vulnerable": false,
     "rules": []
+  },
+  "gl_rules_branch_not_default": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "gl_never_rule_with_changes": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "gl_rules_behind_reference": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "gl_only_variables_alternatives": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "gl_same_project_other_variable": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "az_condition_forks_only": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "az_condition_branch_name_merge": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "az_steps_under_template_if": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

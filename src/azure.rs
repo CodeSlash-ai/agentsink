@@ -143,32 +143,154 @@ fn vars_of(y: &Y, file: &str, into: &mut Vec<(String, Y, String)>) {
     }
 }
 
-/// Which builds a step runs in, from the `pr:` key and the `condition:`s around it.
+/// A condition as a tree of function calls: `and(succeeded(), eq(variables['X'], 'y'))`.
+#[derive(Debug)]
+enum Expr {
+    Call(String, Vec<Expr>),
+    /// A variable reference, a literal or anything else, lower-cased with quotes taken off.
+    Leaf(String),
+}
+
+fn parse_expr(b: &[u8], at: &mut usize) -> Expr {
+    while *at < b.len() && b[*at].is_ascii_whitespace() {
+        *at += 1;
+    }
+    let start = *at;
+    let (mut depth, mut quote) = (0usize, 0u8);
+    while *at < b.len() {
+        let c = b[*at];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'\'' || c == b'"' {
+            quote = c;
+        } else if c == b'[' {
+            depth += 1;
+        } else if c == b']' {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && matches!(c, b'(' | b',' | b')') {
+            break;
+        }
+        *at += 1;
+    }
+    let word = String::from_utf8_lossy(&b[start..*at]).trim().to_lowercase();
+    if *at < b.len() && b[*at] == b'(' {
+        *at += 1;
+        let mut args = Vec::new();
+        loop {
+            while *at < b.len() && b[*at].is_ascii_whitespace() {
+                *at += 1;
+            }
+            if *at >= b.len() {
+                break;
+            }
+            if b[*at] == b')' {
+                *at += 1;
+                break;
+            }
+            if b[*at] == b',' {
+                *at += 1;
+                continue;
+            }
+            let before = *at;
+            args.push(parse_expr(b, at));
+            if *at == before {
+                *at += 1; // never stand still on text that does not parse
+            }
+        }
+        return Expr::Call(word, args);
+    }
+    Expr::Leaf(word.trim_matches(|c| c == '\'' || c == '"').to_string())
+}
+
+/// The variable a leaf names: `variables['Build.Reason']` or `variables.Build.Reason`.
+fn variable(e: &Expr) -> Option<&str> {
+    let Expr::Leaf(text) = e else { return None };
+    let rest = text.strip_prefix("variables")?;
+    if let Some(dotted) = rest.strip_prefix('.') {
+        return Some(dotted);
+    }
+    rest.strip_prefix('[')?.strip_suffix(']').map(|v| v.trim().trim_matches(|c| c == '\'' || c == '"'))
+}
+
+/// What the conditions around a step say for certain.
+#[derive(Default, Debug)]
+struct Tests {
+    not_pr: bool,
+    is_pr: bool,
+    one_branch: bool,
+    own_repo: bool,
+}
+
+/// Tests that hold whenever the condition does: the condition itself, or an argument of `and`
+/// (at any depth of `and`s). Inside any other function (`not`, `or`, `ne`, `eq`, `in`, `iif`,
+/// `coalesce`, `xor`) a test may be turned round or optional, so nothing is taken from it.
+fn sure_tests(e: &Expr, out: &mut Tests) {
+    let Expr::Call(name, args) = e else { return };
+    if name == "and" {
+        args.iter().for_each(|a| sure_tests(a, out));
+        return;
+    }
+    if !(name == "eq" || name == "ne") || args.len() != 2 {
+        return;
+    }
+    let (var, value) = match (variable(&args[0]), variable(&args[1]), &args[0], &args[1]) {
+        (Some(v), None, _, Expr::Leaf(l)) => (v, l.as_str()),
+        (None, Some(v), Expr::Leaf(l), _) => (v, l.as_str()),
+        _ => return,
+    };
+    let eq = name == "eq";
+    match var {
+        "build.reason" if value == "pullrequest" => {
+            out.is_pr |= eq;
+            out.not_pr |= !eq;
+        }
+        "system.pullrequest.isfork" => out.own_repo |= (eq && value == "false") || (!eq && value == "true"),
+        // a pull request build's ref is refs/pull/N/merge, and its short name is `merge`: a fixed
+        // branch leaves pull requests out only when it is neither
+        "build.sourcebranch" => out.one_branch |= eq && rx!(r"^[\w./-]+$").is_match(value) && !value.starts_with("refs/pull/"),
+        "build.sourcebranchname" => out.one_branch |= eq && rx!(r"^[\w.-]+$").is_match(value) && value != "merge",
+        _ => {}
+    }
+}
+
+/// Which builds a step runs in, from the `pr:` key and the `condition:`s around it (the
+/// conditions of the stage, the job and the step all have to hold).
 fn reach_of(pr: Pr, conds: &[String]) -> Reach {
-    let all = conds.join(" ").to_lowercase();
-    // inside an `or(...)` a test does not hold on every path
-    let sure = !all.contains("or(");
-    let not_pr = sure && rx!(r#"ne\(\s*variables\[['"]build\.reason['"]\]\s*,\s*['"]pullrequest['"]\s*\)"#).is_match(&all);
-    let is_pr = rx!(r#"eq\(\s*variables\[['"]build\.reason['"]\]\s*,\s*['"]pullrequest['"]\s*\)"#).is_match(&all);
-    // a pull request build's ref is refs/pull/N/merge, so a fixed branch leaves those out too
-    let one_branch = sure && rx!(r#"eq\(\s*variables\[['"]build\.sourcebranch(?:name)?['"]\]\s*,\s*['"][\w./-]+['"]\s*\)"#).is_match(&all);
-    let own_repo = sure
-        && rx!(concat!(
-            r#"eq\(\s*variables\[['"]system\.pullrequest\.isfork['"]\]\s*,\s*['"]?false['"]?\s*\)"#,
-            r#"|ne\(\s*variables\[['"]system\.pullrequest\.isfork['"]\]\s*,\s*['"]?true['"]?\s*\)"#
-        ))
-        .is_match(&all);
-    let request = !not_pr && !one_branch;
+    let mut t = Tests::default();
+    for c in conds {
+        sure_tests(&parse_expr(c.as_bytes(), &mut 0), &mut t);
+    }
+    let request = !t.not_pr && !t.one_branch;
     let guard = if !request {
         None
-    } else if own_repo {
+    } else if t.own_repo {
         Some("the `condition:` lets in only pull requests from this repository, not from forks".to_string())
     } else if pr == Pr::None {
         Some("`pr: none`: pull requests in GitHub or Bitbucket do not start this pipeline; in Azure Repos only a branch policy can, for people in the organisation".to_string())
     } else {
         None
     };
-    Reach { request, explicit: request && (pr == Pr::Named || is_pr), branch: !(is_pr && sure), guard }
+    Reach { request, explicit: request && (pr == Pr::Named || t.is_pr), branch: !t.is_pr, guard }
+}
+
+/// The items of a `steps:`, `jobs:` or `stages:` list, with those kept under a template
+/// expression (`- ${{ if ... }}:`, `${{ else }}`, `${{ elseif ... }}`, `${{ each ... }}`) taken
+/// out of it: they are read as items of the same list, whatever the expression says.
+fn flat<'y>(list: &'y [Y], out: &mut Vec<&'y Y>, depth: usize) {
+    for item in list {
+        let inner: Vec<&'y Y> = item.as_map().map(|m| m.iter().filter(|(k, _)| k.trim_start().starts_with("${{")).map(|(_, v)| v).collect()).unwrap_or_default();
+        if inner.is_empty() || depth > 6 {
+            out.push(item);
+            continue;
+        }
+        for v in inner {
+            if let Some(more) = v.as_seq() {
+                flat(more, out, depth + 1);
+            }
+        }
+    }
 }
 
 /// The script of a step and whether a POSIX shell runs it.
@@ -326,7 +448,9 @@ impl<'a> Walk<'a> {
             scope.environment = Some(env.to_string());
         }
         for key in ["stages", "jobs"] {
-            for item in y.get(key).as_seq().map(|v| v.as_slice()).unwrap_or(&[]) {
+            let mut items = Vec::new();
+            flat(y.get(key).as_seq().map(|v| v.as_slice()).unwrap_or(&[]), &mut items, 0);
+            for item in items {
                 if item.get("template").is_str() {
                     if let Some((doc, target)) = self.template(item, path) {
                         self.node(&doc, &target, &scope, depth + 1);
@@ -407,7 +531,9 @@ impl<'a> Walk<'a> {
     }
 
     fn steps(&self, steps: &[Y], path: &Path, scope: &Scope, state: &mut JobState, depth: usize) {
-        for step in steps {
+        let mut items = Vec::new();
+        flat(steps, &mut items, 0);
+        for step in items {
             if step.get("template").is_str() {
                 if depth < MAX_TEMPLATES {
                     if let Some((doc, target)) = self.template(step, path) {
@@ -580,6 +706,39 @@ mod tests {
         assert!(!reach_of(Pr::Named, &["and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))".to_string()]).request);
         assert!(reach_of(Pr::Named, &["eq(variables['System.PullRequest.IsFork'], 'False')".to_string()]).guard.is_some());
         assert!(reach_of(Pr::Named, &["or(eq(variables['System.PullRequest.IsFork'], 'False'), eq(variables['run'], 'yes'))".to_string()]).guard.is_none());
+        let one = |c: &str| reach_of(Pr::Named, &[c.to_string()]);
+        // a test counts as the whole condition or an argument of `and`, at any depth
+        assert!(one("and(succeeded(), and(always(), eq(variables['System.PullRequest.IsFork'], 'False')))").guard.is_some());
+        assert!(one("eq('False', variables.System.PullRequest.IsFork)").guard.is_some());
+        // wrapped in anything else it may be turned round: no guard, and nothing dropped
+        for wrapped in [
+            "not(eq(variables['System.PullRequest.IsFork'], 'False'))",
+            "and(succeeded(), not(ne(variables['System.PullRequest.IsFork'], 'True')))",
+            "ne(eq(variables['System.PullRequest.IsFork'], 'False'), true)",
+            "in(eq(variables['System.PullRequest.IsFork'], 'False'), true, false)",
+            "coalesce(eq(variables['System.PullRequest.IsFork'], 'False'), true)",
+            "not(ne(variables['Build.Reason'], 'PullRequest'))",
+            "eq(ne(variables['Build.Reason'], 'PullRequest'), false)",
+            "ne(eq(variables['Build.SourceBranch'], 'refs/heads/main'), true)",
+        ] {
+            let r = one(wrapped);
+            assert!(r.request && r.guard.is_none(), "{wrapped}");
+        }
+        // a pull request build's own ref is no fixed branch
+        assert!(one("eq(variables['Build.SourceBranchName'], 'merge')").request);
+        assert!(one("eq(variables['Build.SourceBranch'], 'refs/pull/7/merge')").request);
+        assert!(!one("eq(variables['Build.SourceBranchName'], 'main')").request);
+        // conditions of the stage, the job and the step all hold
+        assert!(!reach_of(Pr::Named, &["succeeded()".to_string(), "ne(variables['Build.Reason'], 'PullRequest')".to_string()]).request);
+    }
+
+    #[test]
+    fn items_under_template_expressions_are_read() {
+        let doc = yaml::parse("steps:\n  - script: one\n  - ${{ if eq(variables['System.PullRequest.IsFork'], 'False') }}:\n    - bash: two\n    - ${{ each x in parameters.list }}:\n      - bash: three\n  - ${{ else }}:\n    - bash: four\n").unwrap();
+        let mut out = Vec::new();
+        flat(doc.get("steps").as_seq().unwrap(), &mut out, 0);
+        let said: Vec<&str> = out.iter().map(|s| if s.get("script").is_str() { s.get("script").text() } else { s.get("bash").text() }).collect();
+        assert_eq!(said, ["one", "two", "three", "four"]);
     }
 
     #[test]

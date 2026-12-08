@@ -1,0 +1,19 @@
+trigger:
+  - main
+pr:
+  - main
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - script: npm install -g @anthropic-ai/claude-code
+    displayName: Install agent
+  # not(...) turns the test round: the step runs for forks only.
+  - bash: |
+      claude -p "Review the pull request from branch $(System.PullRequest.SourceBranch) and post your findings." --allowedTools "Bash,Edit"
+    displayName: AI review
+    condition: not(eq(variables['System.PullRequest.IsFork'], 'False'))
+    env:
+      ANTHROPIC_API_KEY: $(AnthropicApiKey)
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)

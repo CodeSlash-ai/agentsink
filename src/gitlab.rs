@@ -311,32 +311,48 @@ struct Cond {
     branch: bool,
 }
 
+/// One test of a condition that is false in every merge request pipeline: a variable that is
+/// empty there (`CI_COMMIT_BRANCH`, `CI_COMMIT_TAG`) tested bare or against something that is
+/// not empty, another pipeline source, or a merge request variable required to be empty.
+/// `!=`, `== null` and `== ""` are the opposite: true exactly where the variable is empty.
+fn not_in_requests(test: &str) -> bool {
+    let t = test.trim().trim_start_matches('(').trim_end_matches(')').trim();
+    rx!(concat!(
+        r#"^\$\{?CI_COMMIT_(?:BRANCH|TAG)\}?$"#,
+        r#"|^\$\{?CI_COMMIT_(?:BRANCH|TAG)\}?\s*==\s*(?:"[^"]+"|'[^']+'|\$\{?CI_DEFAULT_BRANCH\}?)$"#,
+        r#"|^\$\{?CI_COMMIT_(?:BRANCH|TAG)\}?\s*=~\s*/.+/[a-z]*$"#,
+        r#"|^\$\{?CI_COMMIT_REF_PROTECTED\}?\s*==\s*["']true["']$"#,
+        r#"|^\$\{?CI_MERGE_REQUEST_\w+\}?\s*==\s*(?:null|""|'')$"#
+    ))
+    .is_match(t)
+        || rx!(r#"^\$\{?CI_PIPELINE_SOURCE\}?\s*(?:==\s*["']([\w-]+)["']|!=\s*["'](merge_request_event)["'])$"#)
+            .find(t)
+            .map(|m| m.get(2).is_some() || m.get(1) != Some("merge_request_event"))
+            .unwrap_or(false)
+}
+
 fn cond(text: &str) -> Cond {
-    let either = text.contains("||");
     if text.trim().is_empty() {
         return Cond { request: true, explicit: false, branch: true };
     }
-    if text.contains("merge_request_event") {
-        // `!= "merge_request_event"` is every pipeline but those
-        let not = rx!(r#"!=\s*["']merge_request_event"#).is_match(text);
-        return Cond { request: !not || either, explicit: !not, branch: not || either };
-    }
-    if text.contains("CI_MERGE_REQUEST_") {
-        return Cond { request: true, explicit: true, branch: either };
-    }
-    // variables that are only set, or only true, outside merge request pipelines
-    if rx!(r"CI_COMMIT_BRANCH|CI_COMMIT_TAG|CI_COMMIT_REF_PROTECTED|CI_DEFAULT_BRANCH|CI_PIPELINE_SOURCE\s*==").is_match(text) {
+    // with `||` any one side is enough, so nothing is ruled out
+    let either = text.contains("||");
+    if !either && text.split("&&").any(not_in_requests) {
         return Cond { request: false, explicit: false, branch: true };
     }
-    Cond { request: true, explicit: false, branch: true }
+    // a test that names merge requests, and is not turned round
+    let named = !rx!(r#"!=\s*["']merge_request_event|CI_MERGE_REQUEST_\w+\}?\s*==\s*(?:null|""|'')"#).is_match(text)
+        && (text.contains("merge_request_event") || text.contains("CI_MERGE_REQUEST_"));
+    Cond { request: true, explicit: named, branch: either || !named }
 }
 
 /// A condition that holds only for a merge request whose source branch is in this project.
 fn same_project(text: &str) -> bool {
+    // the names end where they end: `$CI_PROJECT_ID_OVERRIDE` is some other variable
     !text.contains("||")
         && rx!(concat!(
-            r"CI_MERGE_REQUEST_SOURCE_PROJECT_(?:PATH|ID)\s*==\s*\$\{?CI_(?:MERGE_REQUEST_)?PROJECT_(?:PATH|ID)",
-            r"|CI_(?:MERGE_REQUEST_)?PROJECT_(?:PATH|ID)\}?\s*==\s*\$\{?CI_MERGE_REQUEST_SOURCE_PROJECT_(?:PATH|ID)"
+            r"\$\{?CI_MERGE_REQUEST_SOURCE_PROJECT_(?:PATH|ID)\}?\s*==\s*\$\{?CI_(?:MERGE_REQUEST_)?PROJECT_(?:PATH|ID)\}?(?:\W|$)",
+            r"|\$\{?CI_(?:MERGE_REQUEST_)?PROJECT_(?:PATH|ID)\}?\s*==\s*\$\{?CI_MERGE_REQUEST_SOURCE_PROJECT_(?:PATH|ID)\}?(?:\W|$)"
         ))
         .is_match(text)
 }
@@ -348,21 +364,25 @@ fn rules_reach(rules: &Y, manual_job: bool) -> Reach {
     let mut reach = Reach::default();
     let mut guards: Vec<Option<String>> = Vec::new();
     let mut closed = false;
-    let mut items: Vec<&Y> = Vec::new();
-    for r in rules.as_seq().map(|v| v.iter().collect::<Vec<_>>()).unwrap_or_default() {
-        match r {
-            // a list inside the list is a `!reference` to rules kept elsewhere: not followed
-            Y::Seq(_, _) => {}
-            one => items.push(one),
+    for rule in rules.as_seq().map(|v| v.iter().collect::<Vec<_>>()).unwrap_or_default() {
+        // a list inside the list is a `!reference` to rules kept elsewhere. It is not followed,
+        // so what it lets in is unknown: the job may be in any pipeline, with nothing in the way
+        if matches!(rule, Y::Seq(_, _)) {
+            reach.branch = true;
+            if !closed {
+                reach.request = true;
+                guards.push(None);
+            }
+            continue;
         }
-    }
-    for rule in items {
         let (text, when) = (rule.get("if").text(), rule.get("when").text());
         let c = cond(text);
         if when == "never" {
             // `if: merge request` then `when: never`: no later rule lets one in. A narrower test
-            // (`$CI_MERGE_REQUEST_TITLE =~ /^Draft/`) only turns some of them away.
-            if rx!(r#"^\s*\(?\s*\$CI_PIPELINE_SOURCE\s*==\s*["']merge_request_event["']\s*\)?\s*$|^\s*\$CI_MERGE_REQUEST_I?ID\s*$"#).is_match(text) {
+            // (`$CI_MERGE_REQUEST_TITLE =~ /^Draft/`), or one that also needs `changes:` or
+            // `exists:` to hold, only turns some of them away.
+            let narrowed = ["changes", "exists", "variables"].iter().any(|k| !matches!(rule.get(k), Y::Null));
+            if !narrowed && rx!(r#"^\s*\(?\s*\$CI_PIPELINE_SOURCE\s*==\s*["']merge_request_event["']\s*\)?\s*$|^\s*\$CI_MERGE_REQUEST_I?ID\s*$"#).is_match(text) {
                 closed = true;
             }
             continue;
@@ -401,7 +421,8 @@ fn only_reach(only: &Y, except: &Y, manual_job: bool) -> Reach {
     let request = yes.iter().any(|r| r == "merge_requests") && !no.iter().any(|r| r == "merge_requests");
     let guard = if !request {
         None
-    } else if conds.iter().any(|c| same_project(c)) {
+    // the entries under `only: variables:` are alternatives: every one has to be the test
+    } else if !conds.is_empty() && conds.iter().all(|c| same_project(c)) {
         Some(WHY_SAME_PROJECT.to_string())
     } else if manual_job {
         Some(WHY_MANUAL.to_string())
@@ -602,6 +623,43 @@ mod tests {
         assert!(!never.request && never.branch);
         let draft = reach("job:\n  script: [x]\n  rules:\n    - if: $CI_MERGE_REQUEST_TITLE =~ /^Draft/\n      when: never\n    - if: $CI_PIPELINE_SOURCE == \"merge_request_event\"\n");
         assert!(draft.request && draft.explicit && draft.guard.is_none());
+        // tests that are true where the branch variable is empty, which is in merge request pipelines
+        for open in [
+            "$CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH",
+            "$CI_COMMIT_BRANCH == null",
+            "$CI_COMMIT_TAG == null",
+            "$CI_COMMIT_REF_PROTECTED == \"false\"",
+            "$CI_PIPELINE_SOURCE == \"push\" || $CI_PIPELINE_SOURCE =~ /^merge_request/",
+            "$CI_COMMIT_BRANCH == \"\"",
+        ] {
+            assert!(cond(open).request, "{open}");
+        }
+        for shut in [
+            "$CI_COMMIT_BRANCH",
+            "$CI_COMMIT_TAG =~ /^v/",
+            "$CI_COMMIT_BRANCH == \"main\" && $RUN_AI == \"yes\"",
+            "$CI_PIPELINE_SOURCE == \"schedule\"",
+            "$CI_PIPELINE_SOURCE != \"merge_request_event\"",
+            "$CI_MERGE_REQUEST_IID == null",
+        ] {
+            assert!(!cond(shut).request, "{shut}");
+        }
+        // a never-rule that also needs `changes:` turns away only some merge requests
+        let changes = reach("job:\n  script: [x]\n  rules:\n    - if: $CI_PIPELINE_SOURCE == \"merge_request_event\"\n      changes: [docs/**/*]\n      when: never\n    - if: $CI_MERGE_REQUEST_IID\n");
+        assert!(changes.request && changes.guard.is_none());
+        // rules behind a `!reference` are not read: nothing is concluded from them
+        let behind = reach("job:\n  script: [x]\n  rules:\n    - [.mr_rules, rules]\n");
+        assert!(behind.request && !behind.explicit && behind.guard.is_none());
+        let mixed = reach("job:\n  script: [x]\n  rules:\n    - [.mr_rules, rules]\n    - if: $CI_PIPELINE_SOURCE == \"merge_request_event\" && $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH == $CI_PROJECT_PATH\n");
+        assert!(mixed.request && mixed.guard.is_none());
+        // alternatives under `only: variables:`
+        let any = reach("job:\n  script: [x]\n  only:\n    refs: [merge_requests]\n    variables:\n      - $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH == $CI_PROJECT_PATH\n      - $CI_MERGE_REQUEST_LABELS =~ /ai-review/\n");
+        assert!(any.request && any.guard.is_none());
+        let all = reach("job:\n  script: [x]\n  only:\n    refs: [merge_requests]\n    variables:\n      - $CI_MERGE_REQUEST_SOURCE_PROJECT_PATH == $CI_PROJECT_PATH\n");
+        assert!(all.guard.is_some());
+        // variable names end at a word boundary
+        assert!(same_project("$CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID") && same_project("${CI_PROJECT_PATH} == ${CI_MERGE_REQUEST_SOURCE_PROJECT_PATH} && $X"));
+        assert!(!same_project("$CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID_OVERRIDE") && !same_project("$CI_PROJECT_ID == $CI_MERGE_REQUEST_SOURCE_PROJECT_ID_X"));
         let manual = reach("job:\n  script: [x]\n  only: [merge_requests]\n  when: manual\n");
         assert!(manual.request && manual.guard.is_some() && !manual.branch);
         let wf = reach("workflow:\n  rules:\n    - if: $CI_PIPELINE_SOURCE == \"merge_request_event\"\n    - if: $CI_COMMIT_BRANCH\njob:\n  script: [x]\n");
