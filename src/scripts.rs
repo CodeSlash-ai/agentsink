@@ -185,6 +185,9 @@ pub struct Summary {
     pub prints_stored: bool,
 }
 
+/// Bytes of a program and its imports read for what they approve, merge or push.
+const MAX_LANDING_BYTES: usize = 1024 * 1024;
+
 static LANDS_IN: Shared<PathBuf, (BTreeSet<&'static str>, Option<(PathBuf, usize)>)> = Shared::new();
 
 /// What a program and the local modules it imports approve, merge or push (see `landing`), and
@@ -196,12 +199,14 @@ fn lands_in(path: &Path, index: &Index) -> (BTreeSet<&'static str>, Option<(Path
         let mut place: Option<(PathBuf, usize, usize)> = None;
         let mut seen: Vec<PathBuf> = Vec::new();
         let mut todo = vec![key.clone()];
+        let mut bytes = 0usize;
         while let Some(p) = todo.pop() {
-            if seen.contains(&p) || seen.len() >= MAX_IMPORTS || !index.inside(&p) {
+            if seen.contains(&p) || seen.len() >= MAX_IMPORTS || bytes > MAX_LANDING_BYTES || !index.inside(&p) {
                 continue;
             }
             seen.push(p.clone());
             let Some(text) = read(&p) else { continue };
+            bytes += text.len();
             for (what, line) in landing(&p, &text) {
                 let rank = LANDS.iter().position(|w| *w == what).unwrap_or(LANDS.len());
                 if place.as_ref().map(|(_, _, r)| rank < *r).unwrap_or(true) {
@@ -227,7 +232,8 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
         return Vec::new();
     }
     let code = code_only(text, ext_of(path), Strings::Commands);
-    let line_of = |pos: usize| code[..pos].matches('\n').count() + 1;
+    let breaks: Vec<usize> = code.bytes().enumerate().filter(|(_, c)| *c == b'\n').map(|(k, _)| k).collect();
+    let line_of = |pos: usize| breaks.partition_point(|&k| k < pos) + 1;
     let mut out = Vec::new();
     // `create_review(event=verdict["event"])`: the agent may pick APPROVE
     let approve = rx!(concat!(
@@ -249,8 +255,10 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
     // `gh_pr.merge()` on a pull request object: a variable set from `get_pull(`, `pulls.get(` or
     // `PullRequest(` (not `frame.merge(` of a table)
     if at.is_none() && code.contains(".merge(") {
+        let mut asked: HashMap<&str, bool> = HashMap::new();
         for m in rx!(r"\b([A-Za-z_]\w*)\.merge\(").find_all(&code) {
-            if assigned(&code, m.get(1).unwrap_or(""), &["get_pull(", "pulls.get(", "PullRequest("]) {
+            let v = m.get(1).unwrap_or("");
+            if *asked.entry(v).or_insert_with(|| assigned(&code, v, &["get_pull(", "pulls.get(", "PullRequest("])) {
                 at = Some(line_of(m.start));
                 break;
             }
@@ -268,16 +276,30 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
     // (an HTTP client's put() near it, or any put() given the variable that holds it)
     let put_here = rx!(r#"["'\s(]PUT\b|\b(?:requests|session|httpx|axios|client|http|got)\.put\("#).is_match(&code);
     let near = |l: usize| lines[l.saturating_sub(3)..(l + 3).min(lines.len())].iter().any(|x| sent.is_match(x) && !rx!(r"\.put\(").is_match(x) || rx!(r"\b(?:requests|session|httpx|axios|client|http|got)\.put\(").is_match(x));
+    // `api.put(target)`: the receiver is an HTTP client, by its name or by what it was set to; the
+    // variables handed to such a put(), worked out once
+    let mut put_args: Option<BTreeSet<String>> = None;
     for m in merge_url.find_all(&code) {
         let l = line_of(m.start);
         let held_in = rx!(r"^\s*(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)\s*[:=]").find(lines[l - 1]).and_then(|v| v.get(1).map(str::to_string));
-        // `api.put(target)`: the receiver is an HTTP client, by its name or by what it was set to
-        let client = |r: &str| {
-            matches!(r, "api" | "client" | "session" | "http" | "s" | "gh" | "github" | "requests" | "httpx" | "axios" | "got")
-                || assigned(&code, r, &["Session", "Client", "requests", "httpx", "axios", "Octokit", "got"])
-        };
         let put_on_it = held_in.map_or(false, |v| {
-            rx!(r"\b([A-Za-z_]\w*)\.put\(\s*([A-Za-z_]\w*)").find_all(&code).iter().any(|m| m.get(2) == Some(v.as_str()) && m.get(1).map_or(false, client))
+            put_args
+                .get_or_insert_with(|| {
+                    let mut clients: HashMap<&str, bool> = HashMap::new();
+                    let mut out = BTreeSet::new();
+                    for c in rx!(r"\b([A-Za-z_]\w*)\.put\(\s*([A-Za-z_]\w*)").find_all(&code) {
+                        let r = c.get(1).unwrap_or("");
+                        let is_client = *clients.entry(r).or_insert_with(|| {
+                            matches!(r, "api" | "client" | "session" | "http" | "s" | "gh" | "github" | "requests" | "httpx" | "axios" | "got")
+                                || assigned(&code, r, &["Session", "Client", "requests", "httpx", "axios", "Octokit", "got"])
+                        });
+                        if is_client {
+                            out.insert(c.get(2).unwrap_or("").to_string());
+                        }
+                    }
+                    out
+                })
+                .contains(&v)
         });
         if put_here || near(l) || put_on_it || rx!(r"\.put\(").is_match(lines[l - 1]) {
             at = Some(at.map_or(l, |a| a.min(l)));
@@ -472,6 +494,12 @@ enum Strings {
 /// argument (`bash -c "..."`, `$( ... )`), a command variable's value (`MERGE_CMD = "..."`) or an
 /// entry of a table of commands that is later run (`ACTIONS = {"accept": "gh pr merge"}`).
 fn run_here(text: &str, at: usize, close: usize, inner: &str, seen: &mut Seen) -> bool {
+    // past a number of command strings in one file, a command where a command stands is taken as
+    // run, as it was before these checks: the work per file stays bounded
+    seen.asked += 1;
+    if seen.asked > MAX_RUN_CHECKS {
+        return true;
+    }
     // `at` is a quote and `close` is just past the closing quote, a newline or the end; read
     // through `get` all the same, so an unterminated string in odd bytes cannot stop the scan
     let after = text.get(close.min(text.len())..).unwrap_or("");
@@ -479,12 +507,17 @@ fn run_here(text: &str, at: usize, close: usize, inner: &str, seen: &mut Seen) -
     if after.starts_with(".split(") || head.ends_with('$') {
         return true;
     }
+    // up to six lines back, and no more than RUN_WINDOW bytes (on a character boundary)
+    let mut floor = at.saturating_sub(RUN_WINDOW);
+    while !head.is_char_boundary(floor) {
+        floor += 1;
+    }
     let mut from = at;
     for _ in 0..6 {
-        match head[..from].rfind('\n') {
-            Some(p) => from = p,
+        match head[floor..from].rfind('\n') {
+            Some(p) => from = floor + p,
             None => {
-                from = 0;
+                from = floor;
                 break;
             }
         }
@@ -509,11 +542,7 @@ fn run_here(text: &str, at: usize, close: usize, inner: &str, seen: &mut Seen) -
                 // a table of commands: `ACTIONS = {"accept": "gh pr merge"}`, later run by key
                 let line = &before[before[..k].rfind('\n').map_or(0, |p| p + 1)..k];
                 if let Some(v) = rx!(r"([A-Za-z_]\w*)\s*[:=]\s*$").find(line).and_then(|m| m.get(1)) {
-                    let run_by_key = *seen.tables.entry(v.to_string()).or_insert_with(|| {
-                        let used = format!("{v}[");
-                        text.lines().any(|l| l.contains(&used) && runs(l))
-                    });
-                    if run_by_key {
+                    if seen.indexed(text).contains(v) {
                         return true;
                     }
                 }
@@ -589,13 +618,34 @@ fn named_to_run(name: &str) -> bool {
 #[derive(Default)]
 struct Seen {
     helpers: Option<Helpers>,
-    /// tables of commands (`ACTIONS = {...}`): is the table indexed in a call that runs?
-    tables: HashMap<String, bool>,
+    /// names indexed (`ACTIONS[key]`) on a line that calls something that runs: a table of
+    /// commands assigned to one of them is run
+    indexed: Option<BTreeSet<String>>,
+    /// command strings looked into so far
+    asked: usize,
 }
+
+/// Command strings `run_here` looks into in one file, and how far back it reads for each.
+const MAX_RUN_CHECKS: usize = 2000;
+const RUN_WINDOW: usize = 4096;
 
 impl Seen {
     fn helpers(&mut self, text: &str) -> &Helpers {
         self.helpers.get_or_insert_with(|| Helpers::of(text))
+    }
+
+    fn indexed(&mut self, text: &str) -> &BTreeSet<String> {
+        self.indexed.get_or_insert_with(|| {
+            let mut out = BTreeSet::new();
+            for l in text.lines().filter(|l| l.contains('[') && l.contains('(')) {
+                if runs(l) {
+                    for m in rx!(r"\b([A-Za-z_]\w*)\[").find_all(l) {
+                        out.insert(m.get(1).unwrap_or("").to_string());
+                    }
+                }
+            }
+            out
+        })
     }
 }
 
@@ -791,8 +841,12 @@ impl Picked {
         for (i, l) in text.lines().enumerate() {
             let t = l.trim_start();
             // comments and docstrings describe commands; they do not run them
-            let bare = t.replace("'\"\"\"'", "").replace("\"'''\"", "");
-            let fence = bare.matches("\"\"\"").count() + bare.matches("'''").count();
+            let fence = if t.contains("'\"\"\"'") || t.contains("\"'''\"") {
+                let bare = t.replace("'\"\"\"'", "").replace("\"'''\"", "");
+                bare.matches("\"\"\"").count() + bare.matches("'''").count()
+            } else {
+                t.matches("\"\"\"").count() + t.matches("'''").count()
+            };
             let was_doc = doc;
             if fence % 2 == 1 {
                 doc = !doc;
@@ -2187,6 +2241,18 @@ mod landing_tests {
     }
 
     #[test]
+    fn long_lines_stay_quick() {
+        let one_line = format!("x = ({}\n", "1, \"git push origin\", ".repeat(20_000));
+        let t = std::time::Instant::now();
+        let _ = landing(Path::new("a.py"), &one_line);
+        let calls = format!("x = [{}]\n", "run_cmd(\"gh pr merge 1\"), ".repeat(20_000));
+        assert_eq!(landing(Path::new("a.py"), &calls).into_iter().map(|(w, _)| w).collect::<Vec<_>>(), vec![LANDS[1]]);
+        let tables: String = (0..15_000).map(|i| format!("T{i} = {{\"a\": \"gh pr merge 1\"}}\n")).collect();
+        let _ = landing(Path::new("a.py"), &tables);
+        assert!(t.elapsed().as_secs_f64() < 5.0, "{:?}", t.elapsed());
+    }
+
+    #[test]
     fn words_about_commands_do_not() {
         assert!(lands("a.py", "if verdict == \"APPROVE\":\n    label = \"ok\"\n").is_empty());
         assert!(lands("a.py", "print(note)  # then: gh pr merge\n").is_empty());
@@ -2213,3 +2279,4 @@ mod landing_tests {
         assert!(lands("a.py", "cache = {}\nstatus_url = f\"https://x/repos/o/r/pulls/{n}/merge\"\ncache.put(status_url)\n").is_empty());
     }
 }
+
