@@ -1112,7 +1112,11 @@ fn only_subcommand(text: &str, sub: &str) -> Option<String> {
         }
         i += 1;
     }
-    let in_func = |n: usize| funcs.iter().any(|(_, a, b)| n >= *a && n <= *b);
+    let mut inside = vec![false; lines.len()];
+    for (_, a, b) in &funcs {
+        inside[*a..=*b].iter_mut().for_each(|x| *x = true);
+    }
+    let in_func = |n: usize| inside[n];
     // a branch that runs a command named by its arguments (`"cmd_$2"`, `"$@"`) can reach any function
     if let Some(c) = chosen {
         let (_, a, b) = &branches[c];
@@ -1120,12 +1124,23 @@ fn only_subcommand(text: &str, sub: &str) -> Option<String> {
             return Some(lines.iter().enumerate().map(|(n, l)| if keep[n] { *l } else { "" }).collect::<Vec<_>>().join("\n"));
         }
     }
-    let calls = |from: usize, to: usize, name: &str| (from..=to).any(|n| keep[n] && word_in(lines[n], name));
-    let mut reached: Vec<bool> = funcs.iter().map(|(name, _, _)| (0..lines.len()).any(|n| keep[n] && !in_func(n) && word_in(lines[n], name))).collect();
+    // the words of the lines outside functions, and of each function, gathered once
+    let words_of = |from: usize, to: usize, outside: bool| -> std::collections::HashSet<&str> {
+        let mut set = std::collections::HashSet::new();
+        for n in from..=to {
+            if keep[n] && (!outside || !in_func(n)) {
+                set.extend(lines[n].split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | ':'))).filter(|w| !w.is_empty()));
+            }
+        }
+        set
+    };
+    let top = if lines.is_empty() { Default::default() } else { words_of(0, lines.len() - 1, true) };
+    let bodies: Vec<std::collections::HashSet<&str>> = funcs.iter().map(|(_, a, b)| words_of(*a + 1, *b, false)).collect();
+    let mut reached: Vec<bool> = funcs.iter().map(|(name, _, _)| top.contains(name.as_str())).collect();
     loop {
         let mut grew = false;
         for f in 0..funcs.len() {
-            if !reached[f] && (0..funcs.len()).any(|g| reached[g] && g != f && calls(funcs[g].1, funcs[g].2, &funcs[f].0)) {
+            if !reached[f] && (0..funcs.len()).any(|g| reached[g] && g != f && bodies[g].contains(funcs[f].0.as_str())) {
                 reached[f] = true;
                 grew = true;
             }
@@ -1142,6 +1157,8 @@ fn only_subcommand(text: &str, sub: &str) -> Option<String> {
     Some(lines.iter().enumerate().map(|(n, l)| if keep[n] { *l } else { "" }).collect::<Vec<_>>().join("\n"))
 }
 
+/// A script as one of its subcommands sees it, worked out once.
+static PRUNED: Shared<(PathBuf, String), Option<std::sync::Arc<String>>> = Shared::new();
 /// Scripts that branch on their first argument, found once per file.
 static BRANCHING: Shared<PathBuf, bool> = Shared::new();
 
@@ -1244,7 +1261,10 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
             host.script_dir = path.parent().map(|p| p.to_path_buf());
             host.stack.push(path.to_path_buf());
             let text = read(path).unwrap_or_default();
-            let text = sub.and_then(|s| only_subcommand(&text, s)).unwrap_or(text);
+            let text = match sub {
+                Some(sc) => PRUNED.get_or(&(path.to_path_buf(), sc.to_string()), || only_subcommand(&text, sc).map(std::sync::Arc::new)).map(|t| (*t).clone()).unwrap_or(text),
+                None => text,
+            };
             // only the files the script (or what it calls) can name go in: the rest cannot matter
             // to it, and hundreds of them would each be looked for on every line
             let mut named: TMap = OMap::new();

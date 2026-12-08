@@ -503,23 +503,24 @@ pub fn analyze(
             continue;
         }
         if !in_body && !in_string {
-            if rx!(r"^(?:fi|esac|done)\b|^\}").is_match(stripped) {
+            // by the first word, so that the patterns only run on lines that open a block
+            let first = stripped.split(|c: char| c.is_whitespace() || c == ';').next().unwrap_or("");
+            if matches!(first, "fi" | "esac" | "done") || stripped.starts_with('}') {
                 blocks.pop();
             }
-            if rx!(r"^(?:else|elif)\b").is_match(stripped) {
+            if matches!(first, "else" | "elif") {
                 if let Some(top) = blocks.last_mut() {
                     *top = true;
                 }
             }
+            let opens = matches!(first, "if" | "for" | "while" | "until" | "case");
+            let braces = stripped.ends_with('{') && (stripped.ends_with("|| {") || stripped.ends_with("&& {") || stripped.ends_with("||{") || stripped.ends_with("&&{"));
             // a block that closes on the line it opens is over already
-            let closes = rx!(r"(?:^|[;\s])(?:fi|esac|done)\b").is_match(stripped);
-            if !closes {
-                if rx!(r"^(?:if|for|while|until)\s").is_match(stripped) {
-                    blocks.push(false);
-                } else if rx!(r"^case\s").is_match(stripped) || rx!(r"\|\|\s*\{\s*$").is_match(stripped) {
-                    blocks.push(true);
-                } else if rx!(r"&&\s*\{\s*$").is_match(stripped) {
-                    blocks.push(false);
+            if (opens || braces) && !rx!(r"(?:^|[;\s])(?:fi|esac|done)\b").is_match(stripped) {
+                if braces {
+                    blocks.push(stripped.contains("||"));
+                } else {
+                    blocks.push(first == "case");
                 }
             }
         }
