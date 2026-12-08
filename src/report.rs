@@ -26,11 +26,17 @@ pub struct Stats {
     pub agent_steps: usize,
     pub guarded_hidden: usize,
     pub unresolved: Vec<String>,
+    /// With `--baseline`: how many findings were already in the baseline and are left out.
+    pub baseline_known: Option<usize>,
 }
 
 impl Stats {
     fn to_json(&self) -> Value {
-        json!({"files": self.files, "agent_steps": self.agent_steps, "guarded_hidden": self.guarded_hidden, "unresolved": self.unresolved})
+        let mut v = json!({"files": self.files, "agent_steps": self.agent_steps, "guarded_hidden": self.guarded_hidden, "unresolved": self.unresolved});
+        if let Some(n) = self.baseline_known {
+            v["baseline_known"] = json!(n);
+        }
+        v
     }
 }
 
@@ -90,6 +96,9 @@ pub fn as_text(findings: &[Finding], stats: &Stats) -> String {
         stats.files,
         stats.agent_steps
     ));
+    if let Some(n) = stats.baseline_known {
+        out.push(baseline_line(n));
+    }
     for u in &stats.unresolved {
         if u.starts_with("shell scripts ") {
             out.push(format!("not followed: {u}"));
@@ -98,6 +107,11 @@ pub fn as_text(findings: &[Finding], stats: &Stats) -> String {
         }
     }
     out.join("\n")
+}
+
+/// The one line that says what `--baseline` left out.
+pub fn baseline_line(known: usize) -> String {
+    format!("{known} finding(s) already in the baseline, not shown")
 }
 
 pub fn as_json(findings: &[Finding], stats: &Stats) -> String {
@@ -152,7 +166,7 @@ pub fn as_sarif(findings: &[Finding]) -> String {
                 "message": {"text": format!("{} Fix: {}{notes}", f.message, f.fix)},
                 "locations": [loc(&f.file, f.line, None)],
                 "codeFlows": [{"threadFlows": [{"locations": f.path.iter().map(|h| json!({"location": loc(&h.file, h.line, Some(&h.text))})).collect::<Vec<_>>()}]}],
-                "partialFingerprints": {"agentsink/v1": f.fingerprint()},
+                "partialFingerprints": {"agentsink/v2": f.fingerprint()},
                 "properties": {"severity": f.severity, "confidence": f.confidence, "security-severity": score(f.severity)},
             });
             if let Some(s) = &f.suppressed {

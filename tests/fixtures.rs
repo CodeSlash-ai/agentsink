@@ -26,6 +26,44 @@ fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
+/// Like `cli`, with what went to standard error as well.
+fn cli_all(args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_agentsink")).args(args).output().unwrap();
+    (out.status.code().unwrap(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+}
+
+/// An empty folder of this test's own under the temporary directory.
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("agentsink-test-{}-{tag}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// Scan a fixture to a JSON report in `dir`, the way a pull request workflow scans its base branch.
+fn baseline_of(tree: &Path, dir: &Path) -> PathBuf {
+    let file = dir.join("base.json");
+    assert_eq!(cli(&["scan", s(tree), "--format", "json", "--output", s(&file), "--fail-on", "never"]).0, 0);
+    file
+}
+
+fn json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap()
+}
+
 #[test]
 fn every_fixture_is_listed() {
     let mut dirs: Vec<String> = std::fs::read_dir(fix(""))
@@ -151,4 +189,104 @@ fn cli_formats_and_exit_codes() {
     let (_, text) = cli(&["scan", s(&fix("p2a_gemini_issue")), "--format", "github"]);
     assert!(text.starts_with("::error file=.github/workflows/main.yml,line=13,"), "{text}");
     assert_eq!(cli(&["--version"]).1.trim(), agentsink::VERSION);
+}
+
+#[test]
+fn baseline_of_the_same_tree_leaves_nothing() {
+    let dir = temp_dir("baseline-same");
+    let case = fix("p2s_cross_job");
+    assert_eq!(cli(&["scan", s(&case)]).0, 1);
+    let base = baseline_of(&case, &dir);
+    let before = json(&std::fs::read_to_string(&base).unwrap());
+    let known = before["findings"].as_array().unwrap().len();
+    assert!(known > 0);
+    assert!(before["findings"].as_array().unwrap().iter().all(|f| f["fingerprint"].as_str().unwrap().len() == 16));
+
+    let (code, out) = cli(&["scan", s(&case), "--baseline", s(&base), "--format", "json"]);
+    let doc = json(&out);
+    assert_eq!(code, 0);
+    assert!(doc["findings"].as_array().unwrap().is_empty());
+    assert_eq!(doc["stats"]["baseline_known"], known);
+
+    let (code, text) = cli(&["scan", s(&case), "--baseline", s(&base)]);
+    assert_eq!(code, 0);
+    assert!(text.starts_with("0 finding(s) in "), "{text}");
+    assert!(text.contains(&format!("{known} finding(s) already in the baseline")), "{text}");
+
+    // the other two formats stay parseable and say it on standard error
+    let (code, out, err) = cli_all(&["scan", s(&case), "--baseline", s(&base), "--format", "github"]);
+    assert_eq!((code, out.trim()), (0, ""));
+    assert!(err.contains("already in the baseline"), "{err}");
+    let (code, out, err) = cli_all(&["scan", s(&case), "--baseline", s(&base), "--format", "sarif"]);
+    assert_eq!(code, 0);
+    assert!(json(&out)["runs"][0]["results"].as_array().unwrap().is_empty());
+    assert!(err.contains("already in the baseline"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn baseline_of_a_safe_tree_leaves_new_findings() {
+    let dir = temp_dir("baseline-safe");
+    let base = baseline_of(&fix("safe_own_pr_workflow"), &dir);
+    let (code, out) = cli(&["scan", s(&fix("p2s_cross_job")), "--baseline", s(&base), "--format", "json"]);
+    let doc = json(&out);
+    assert_eq!(code, 1);
+    assert_eq!(doc["findings"][0]["rule"], "AWI002");
+    assert_eq!(doc["stats"]["baseline_known"], 0);
+    // SARIF carries the same identity as the JSON report
+    let (_, sarif) = cli(&["scan", s(&fix("p2s_cross_job")), "--format", "sarif"]);
+    assert_eq!(json(&sarif)["runs"][0]["results"][0]["partialFingerprints"]["agentsink/v2"], doc["findings"][0]["fingerprint"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn baseline_holds_when_lines_move() {
+    let dir = temp_dir("baseline-lines");
+    let base = baseline_of(&fix("p2s_cross_job"), &dir);
+    let copy = dir.join("repo");
+    copy_tree(&fix("p2s_cross_job"), &copy);
+    let workflows = copy.join(".github").join("workflows");
+    let mut moved = 0;
+    for entry in std::fs::read_dir(&workflows).unwrap() {
+        let file = entry.unwrap().path();
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("\n\n\n{text}")).unwrap();
+        moved += 1;
+    }
+    assert!(moved > 0);
+    // without the baseline the copy fails, and its findings sit three lines lower
+    let (code, out) = cli(&["scan", s(&copy), "--format", "json"]);
+    assert_eq!(code, 1);
+    let was = json(&std::fs::read_to_string(&base).unwrap());
+    assert_eq!(json(&out)["findings"][0]["line"].as_u64().unwrap(), was["findings"][0]["line"].as_u64().unwrap() + 3);
+    let (code, out) = cli(&["scan", s(&copy), "--baseline", s(&base), "--format", "json"]);
+    assert_eq!(code, 0);
+    assert!(json(&out)["findings"].as_array().unwrap().is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn baseline_that_cannot_be_used_stops_the_scan() {
+    let dir = temp_dir("baseline-bad");
+    let case = fix("p2s_cross_job");
+    assert_eq!(cli(&["scan", s(&case), "--baseline", s(&dir.join("missing.json"))]).0, 2);
+    let bad = dir.join("bad.json");
+    std::fs::write(&bad, "not a report").unwrap();
+    assert_eq!(cli(&["scan", s(&case), "--baseline", s(&bad)]).0, 2);
+    // a report from before fingerprints were written
+    std::fs::write(&bad, r#"{"findings": [{"rule": "AWI002", "severity": "critical"}]}"#).unwrap();
+    assert_eq!(cli(&["scan", s(&case), "--baseline", s(&bad)]).0, 2);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn readme_shows_the_pull_request_workflow_that_is_tested() {
+    let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md")).unwrap();
+    let workflow = std::fs::read_to_string(fix("safe_own_pr_workflow").join(".github/workflows/agentsink.yml")).unwrap();
+    assert!(readme.contains(&workflow));
+    assert!(!readme.contains("pull_request_target:"));
+    // nothing at all, the notes included
+    let (code, out) = cli(&["scan", s(&fix("safe_own_pr_workflow")), "--min-severity", "info", "--show-guarded", "--format", "json"]);
+    assert_eq!(code, 0);
+    assert!(json(&out)["findings"].as_array().unwrap().is_empty());
 }

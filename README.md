@@ -45,6 +45,7 @@ Options:
 | `--output FILE` | Write the report to a file. |
 | `--fail-on LEVEL` | Exit 1 when a finding is at least this severe. Default `high`; `never` always exits 0. |
 | `--min-severity LEVEL` | Hide findings below this level. Default `low`. |
+| `--baseline FILE` | A report written earlier with `--format json`. Findings that are in it are not shown and do not count towards the exit code. See [On pull requests](#on-pull-requests). |
 | `--show-guarded` | Also show paths that a trust check already blocks. |
 | `--no-follow-scripts` | Read only the YAML, not the script files that steps call. |
 | `--threads N` | Threads to analyse workflow files on. Default: one per CPU available to the process, at most 16. `AGENTSINK_THREADS` sets the same. |
@@ -115,6 +116,71 @@ steps:
     with:
       sarif_file: agentsink.sarif
 ```
+
+## On pull requests
+
+A repository that already has findings would fail every pull request. With `--baseline`, a scan
+fails only on what the pull request adds: scan the base branch to a JSON report, then scan the pull
+request against it.
+
+```yaml
+name: agentsink
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: head
+          persist-credentials: false
+      - name: Install agentsink
+        run: cargo install --locked --git https://github.com/CodeSlash-ai/agentsink --bin agentsink
+      - name: Scan the base branch
+        run: agentsink scan base --format json --output base.json --fail-on never
+      - name: Scan the pull request
+        run: agentsink scan head --baseline base.json --format github
+```
+
+Both scans read the whole repository, never only the changed files: an edit to a script changes
+paths through workflows that did not change. With a baseline the scan still runs in full; findings
+that are in the baseline are left out of the report and of the exit code, and one line says how many.
+
+A finding is the same finding when its rule, file, source and what the text reaches are the same.
+Line numbers are not part of that, so a line added above does not make everything new. A finding
+that is more severe than it was in the baseline counts as new, and so does a second copy of a known
+one and one whose trust check is gone. In a JSON report this identity is the `fingerprint` of each
+finding; in SARIF it is the `partialFingerprints` entry. Write the baseline with the same
+`--min-severity` and `--show-guarded` as the scan that reads it. A baseline that cannot be read, or
+that an older version wrote without fingerprints, ends the scan with exit code 2.
+
+The workflow runs on `pull_request`, where a pull request from a fork gets a read-only token and no
+secrets. That is why the results are annotations (`--format github`) and not a comment: the job
+cannot write one, and it should not be given a token that can.
+
+To send the new findings to code scanning as well, give the job `security-events: write` next to
+`contents: read` and replace the last step with:
+
+```yaml
+      - name: Scan the pull request
+        run: |
+          agentsink scan head --baseline base.json --format sarif --output agentsink.sarif --fail-on never
+          agentsink scan head --baseline base.json --format github
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: agentsink.sarif
+```
+
+The action above takes the same file as its `baseline` input.
 
 ## Rules
 

@@ -681,9 +681,9 @@ impl Analyzer {
     }
 
     pub fn keep(&self, f: Finding) {
-        let fp = f.fingerprint();
+        let fp = f.dedup_key();
         let mut all = self.findings.borrow_mut();
-        match all.iter_mut().find(|c| c.fingerprint() == fp) {
+        match all.iter_mut().find(|c| c.dedup_key() == fp) {
             None => all.push(f),
             Some(cur) => {
                 let same_kind = cur.suppressed.is_some() == f.suppressed.is_some();

@@ -948,5 +948,9 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "safe_own_pr_workflow": {
+    "vulnerable": false,
+    "rules": []
   }
 }
