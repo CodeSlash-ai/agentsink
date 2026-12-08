@@ -979,7 +979,8 @@ impl Analyzer {
         }
         // on a timer, an agent sent to read the logs of a workflow that outsiders can start
         if let (true, Some((true, wf))) = (cx.triggers.contains("schedule") && !cx.triggers.iter().any(|(k, _)| expr::is_external(k)), &cx.run_logs) {
-            if text.contains("log") && rx!(r"(?i)\blogs?\b").is_match(text) && rx!(r"(?i)\bruns?\b|\bworkflow\b").is_match(text) {
+            let sent = rx!(r"(?i)\bgh\s+run\s+(?:view|list|download)\b|\b(?:latest|last|most\s+recent|failed|failing|previous)\s+(?:workflow\s+)?runs?\b|\brun\s+logs?\b|\blogs?\s+of\s+(?:the\s+|that\s+|a\s+)?(?:\w+\s+)?(?:run|workflow)").is_match(text);
+            if text.contains("log") && rx!(r"(?i)\blogs?\b").is_match(text) && sent {
                 return Some(Taint {
                     source: RUN_LOGS.to_string(),
                     events: ["stored".to_string()].into_iter().collect(),
@@ -1490,7 +1491,12 @@ impl Analyzer {
         } else {
             let run = st.get("run").text();
             (run.contains("pr checkout") || run.contains("pull/") || run.contains("FETCH_HEAD") || (run.contains("gh") && run.contains("checkout")))
-                .then(|| rx!(r"\bgh\s+pr\s+checkout\b|\bgit\s+fetch\s+(?:-\S+\s+)*\S+\s+[\x22']?\+?(?:refs/)?pull/|\bgit\s+checkout\s+FETCH_HEAD").is_match(run))
+                .then(|| {
+                    rx!(r"\bgh\s+pr\s+checkout\b|\bgit\s+checkout\s+FETCH_HEAD").is_match(run)
+                        // a fetch into a ref of its own puts nothing in the workspace until it is checked out
+                        || (rx!(r"\bgit\s+fetch\s+(?:-\S+\s+)*\S+\s+[\x22']?\+?(?:refs/)?pull/").is_match(run)
+                            && (!rx!(r"pull/[^\s\x22':]+:\S").is_match(run) || rx!(r"\bgit\s+(?:checkout|switch|worktree\s+add|merge|reset)\b").is_match(run)))
+                })
                 .unwrap_or(false)
                 .then_some("a checkout of the pull request's branch")
         }?;

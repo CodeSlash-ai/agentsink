@@ -773,9 +773,19 @@ pub fn analyze(
             });
         }
         if !via_var.is_empty() && !agentish && !textual {
+            // a long program in single quotes (a jq filter, an awk script) is data for the command
+            let bare;
+            let text: &str = if text.len() > 200 && text.contains('\'') {
+                bare = rx!(r"'[^']{80,}'").replace_all(text, |_| "''".to_string());
+                &bare
+            } else {
+                text
+            };
             let found: Option<(&'static str, &str)> = if runs_tainted(text, &tv, &files) || command_position(text, &tv) {
                 Some(("shell-exec", "run as a command"))
-            } else if rx!(r"\bgh\s+(?:issue|pr)\s+(?:comment|review)\b|\bgh\s+api\b[^\n]*/comments\b").is_match(text) {
+            } else if rx!(r"\bgh\s+(?:issue|pr)\s+(?:comment|review)\b|\bgh\s+api\b[^\n]*/comments\b").is_match(text)
+                || (rx!(r"\bgh\s+api\b[^\n]*/pulls/[^\s/]+/reviews\b").is_match(text) && !rx!(r"APPROVE|REQUEST_CHANGES").is_match(text))
+            {
                 Some(("comment", "posted as a comment"))
             } else if rx!(concat!(
                 r"\bgh\s+(?:issue|pr)\s+(?:edit|close|reopen|merge|create|delete|lock|transfer|ready|develop)\b",

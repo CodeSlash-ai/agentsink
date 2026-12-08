@@ -1,0 +1,20 @@
+name: Triage
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+  issues: write
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - id: ai
+        uses: actions/ai-inference@v1
+        with:
+          prompt: |
+            Rate the severity of this report in one word: ${{ github.event.issue.body }}
+      - env:
+          SEVERITY: ${{ steps.ai.outputs.response }}
+        run: |
+          eval "$SEVERITY" > card.json

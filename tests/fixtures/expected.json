@@ -797,5 +797,49 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "safe_answer_as_jq_argument": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2s_answer_evaluated": {
+    "vulnerable": true,
+    "rules": [
+      "AWI002"
+    ]
+  },
+  "safe_pull_request_fetched_into_ref": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_pull_request_fetched_and_checked_out": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_run_limit_is_not_a_check": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_authorize_job_output": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_claude_reading_tools_only_in_fork_checkout": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_claude_shell_tool_in_fork_checkout": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

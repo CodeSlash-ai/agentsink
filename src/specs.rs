@@ -477,7 +477,19 @@ pub fn cli_denied(cli: &str, text: &str) -> Option<String> {
     if cli == "opencode" && text.contains("OPENCODE_DISABLE_PROJECT_CONFIG") {
         return opencode_read_only(text);
     }
-    if cli != "claude" || !text.contains("isallowed") {
+    if cli != "claude" {
+        return None;
+    }
+    // `--tools` names the only built-in tools there are: a list without the shell and the
+    // file-writing tools leaves the agent reading
+    if let Some(m) = rx!(r#"--tools[= ]+("[^"$]*"|'[^'$]*'|[\w,]+)(?:\s|$)"#).find(text) {
+        let list = m.get(1).unwrap_or("");
+        if !rx!(r"\b(?:Bash|Write|Edit|MultiEdit|NotebookEdit|Task|Agent)\b|\*").is_match(list) && !rx!(r"--mcp-config\b").is_match(text) {
+            let shown = list.trim_matches(|c| c == '"' || c == '\'');
+            return Some(if shown.is_empty() { "it is started with no tools (`--tools`)".to_string() } else { format!("the only tools it is started with ({shown}) read files") });
+        }
+    }
+    if !text.contains("isallowed") {
         return None;
     }
     let off: String = rx!(r#"--disallowed-?[Tt]ools[= ]+("[^"]*"|'[^']*'|\S+)"#).find_all(text).iter().filter_map(|m| m.get(1)).collect::<Vec<_>>().join(" ");
@@ -650,8 +662,9 @@ pub fn cli_unsafe(script: &str) -> bool {
     if !["dangerously", "yolo", "danger-full-access", "allow-all-tools"].iter().any(|w| script.contains(w)) {
         return false;
     }
-    rx!(r"--dangerously-skip-permissions|--yolo\b|--dangerously-bypass-approvals-and-sandbox|danger-full-access|--allow-all-tools|--approval-mode[= ]yolo")
-        .is_match(script)
+    let flag = rx!(r"--dangerously-skip-permissions|--yolo\b|--dangerously-bypass-approvals-and-sandbox|danger-full-access|--allow-all-tools|--approval-mode[= ]yolo");
+    // a flag named in a comment is not on the command line
+    script.lines().any(|l| !l.trim_start().starts_with('#') && flag.is_match(l))
 }
 
 #[cfg(test)]

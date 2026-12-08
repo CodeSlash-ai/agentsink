@@ -424,7 +424,11 @@ pub fn soft_gate(cond: &str) -> Option<String> {
         // a pull request that was merged went past whoever merged it
         r"|github\.event\.pull_request\.merged(?:\s*==\s*true)?(?!\s*[!=]=\s*false)"
     ))
-    .find(cond)
+    .find_all(cond)
+    .into_iter()
+    // a job or step named for counting or filtering runs (a daily limit, a debounce, a change
+    // filter) answers "should this run", not "may this person ask"
+    .find(|m| !rx!(r"(?i)(?:needs|steps)\.[\w-]*(?:limit|budget|quota|rate|debounce|throttle|cooldown|dedup|changes|changed|filter|paths|skip|schedule|cache)[\w-]*\.outputs\.").is_match(m.as_str()))
     .map(|m| m.as_str().to_string())
 }
 
