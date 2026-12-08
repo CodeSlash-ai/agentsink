@@ -1263,5 +1263,21 @@
   "safe_run_head_checkout_action_checks_actor": {
     "vulnerable": false,
     "rules": []
+  },
+  "safe_run_head_env_action_checks_actor": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_run_checkout_env_lookup_repo": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_run_head_action_reads_fetched_comments": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

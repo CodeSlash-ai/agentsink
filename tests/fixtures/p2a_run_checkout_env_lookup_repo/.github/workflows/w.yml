@@ -1,0 +1,24 @@
+name: Fix
+on:
+  workflow_run:
+    workflows: ["Build"]
+    types: [completed]
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+
+    env:
+      SOURCE_REPO: ${{ needs.locate.outputs.head_repo }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.locate.outputs.commit }}
+          persist-credentials: false
+      - name: Agent
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: claude -p "Fix the failing tests." --allowedTools "Bash,Read,Edit"

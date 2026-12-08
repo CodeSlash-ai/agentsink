@@ -65,13 +65,14 @@ pub struct JobCtx {
     pub consts: Vec<(String, String)>,
     /// Variables of the workflow's or the job's `env:` that carry a credential (see `step_creds`).
     pub creds: Vec<String>,
+    /// The workflow's and the job's `env:` as written, the job's last.
+    pub env_text: Vec<(String, String)>,
 }
 
 impl JobCtx {
     /// Secrets beyond the key the agent needs to reach its model.
     fn other_secrets(&self) -> bool {
-        let model = rx!(r"(?i)ANTHROPIC|CLAUDE|OPENAI|CODEX|OPENCODE|GEMINI|GOOGLE_API|VERTEX|MISTRAL|OPENROUTER|FIREWORKS|GROQ|TOGETHER|DEEPSEEK|XAI_|GROK|COHERE|PERPLEXITY|CEREBRAS|DASHSCOPE|QWEN|MOONSHOT|ZHIPU|BIGMODEL|LLM|MODEL");
-        self.secrets.iter().any(|s| !model.is_match(s))
+        self.secrets.iter().any(|s| !model_key(s))
     }
     pub fn privileged(&self) -> bool {
         !self.writes.is_empty() || self.implicit_perms || self.other_secrets()
@@ -1385,7 +1386,12 @@ impl Analyzer {
         }
         let mut creds = step_creds(wf);
         creds.extend(step_creds(job));
-        let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone(), text: strings.join("\n"), consts, creds };
+        let env_text: Vec<(String, String)> = [wf.get("env"), job.get("env")]
+            .iter()
+            .filter_map(|l| l.as_map())
+            .flat_map(|m| m.iter().map(|(k, v)| (k.to_string(), v.text().to_string())))
+            .collect();
+        let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone(), text: strings.join("\n"), consts, creds, env_text };
         // run logs the job reads, or sends an agent to read: which workflow's? Its name is looked
         // for where a name can stand: the command, a variable, a matrix value, the prompt (not in
         // the names of steps, which can say anything)
@@ -1692,16 +1698,26 @@ impl Analyzer {
     /// Does this step put a pull request's own files in the workspace? On a trigger that carries
     /// secrets and a write token, an agent that then reads the workspace reads the outsider's files
     /// (code comments, CLAUDE.md, AGENTS.md and the like) as if they were instructions.
-    fn untrusted_checkout(&self, st: &Y, cx: &Ctx, guard: &Option<String>, ln: usize) -> Option<Taint> {
+    fn untrusted_checkout(&self, st: &Y, cx: &Ctx, jc: &JobCtx, guard: &Option<String>, ln: usize) -> Option<Taint> {
         let uses = st.get("uses").text().to_lowercase();
         let mut after_run = false;
         let how = if uses.starts_with("actions/checkout") {
             let with = format!("{} {}", without_comparisons(st.get("with").get("ref").text()), without_comparisons(st.get("with").get("repository").text()));
-            if cx.triggers.contains("workflow_run") && rx!(r"workflow_run\.head_").is_match(&with) {
+            let after = cx.triggers.contains("workflow_run");
+            // `ref: ${{ env.HEAD_SHA }}`, the variable set from `github.event.workflow_run.head_sha`
+            let (raw_ref, raw_repo) = (without_comparisons(st.get("with").get("ref").text()), without_comparisons(st.get("with").get("repository").text()));
+            let refv = without_comparisons(&with_env(&raw_ref, st, jc));
+            let repo = without_comparisons(&with_env(&raw_repo, st, jc));
+            let own_head = rx!(r"github\.event\.workflow_run\.head_[\w.]*");
+            let rest = |t: &str| own_head.replace_all(t, |_| String::new());
+            // through a variable only the head's commit or repository counts: a branch name with no
+            // repository is a branch of this repository
+            let own = own_head.is_match(&with) || rx!(r"workflow_run\.head_(?:sha|commit|repository)").is_match(&format!("{refv} {repo}"));
+            if after && own && !run_head_named(&rest(&refv), &rest(&repo)) && !rx!(r"\b(?:needs|steps)\.").is_match(&format!("{refv} {repo}")) {
                 Some(RUN_HEAD)
             } else if rx!(r"pull_request\.head\.|refs/pull/|github\.head_ref|workflow_run\.head_|merge_commit_sha").is_match(&with) {
                 Some("actions/checkout with the pull request's ref")
-            } else if cx.triggers.contains("workflow_run") && self.run_head_checkout(st) {
+            } else if after && self.run_head_checkout(st, &format!("{raw_ref} {refv}"), &format!("{raw_repo} {repo}")) {
                 after_run = true;
                 Some("actions/checkout of the head of the run that triggered this workflow")
             } else {
@@ -1753,7 +1769,7 @@ impl Analyzer {
     /// read, not what the value was set to. A ref named for a branch, with no such repository, is
     /// a branch of this repository; any other repository expression (`vars.X`,
     /// `github.repository_owner`, the event's own repository) is not taken as a fork's.
-    fn run_head_checkout(&self, st: &Y) -> bool {
+    fn run_head_checkout(&self, st: &Y, refv: &str, repo: &str) -> bool {
         let with = st.get("with");
         let unsafe_ok = with.get("allow-unsafe-pr-checkout").text().trim().to_lowercase();
         // an opt-in written for other events (`github.event_name == 'pull_request_target'`) is off here
@@ -1761,10 +1777,7 @@ impl Analyzer {
         if !unsafe_ok.is_empty() && unsafe_ok != "false" && !other_event {
             return true;
         }
-        let repo = without_comparisons(with.get("repository").text());
-        let refv = without_comparisons(with.get("ref").text());
-        rx!(r"(?i)head[_-]?repo(?:sitory)?\b|\bpr[_-]?repo\b|\bfork").is_match(&repo)
-            || rx!(r"(?i)head[_-]?sha\b|\bpr[_-]?(?:sha|head)\b").is_match(&refv)
+        run_head_named(refv, repo) || rx!(r"workflow_run\.head_(?:sha|commit|repository)").is_match(&format!("{refv} {repo}"))
     }
 
     /// The checkout's files as an agent step sees them: the step's own gate clears them only when
@@ -1869,7 +1882,7 @@ impl Analyzer {
         };
         let first_line = [st.get("uses").line(), st.get("run").line(), st.line()].into_iter().find(|l| *l > 0).unwrap_or(0);
         self.summons(st, cx, &guard, first_line);
-        if let Some(t) = self.untrusted_checkout(st, cx, &guard, first_line) {
+        if let Some(t) = self.untrusted_checkout(st, cx, jc, &guard, first_line) {
             let sub = st.get("with").get("path").text().trim_matches(|c| c == '.' || c == '/');
             if sub.is_empty() || sub.contains('$') {
                 files.remove(SUBDIR);
@@ -2730,6 +2743,37 @@ impl<'a> shell::Host for RunHost<'a> {
     }
 }
 
+/// A secret named for a model provider's key. One named as a personal access token or a GitHub
+/// token (`CLAUDE_BOT_PAT`, `LLM_GH_TOKEN`) is not, whatever else its name says.
+fn model_key(name: &str) -> bool {
+    rx!(r"(?i)ANTHROPIC|CLAUDE|OPENAI|CODEX|OPENCODE|GEMINI|GOOGLE_API|VERTEX|MISTRAL|OPENROUTER|FIREWORKS|GROQ|TOGETHER|DEEPSEEK|XAI_|GROK|COHERE|PERPLEXITY|CEREBRAS|DASHSCOPE|QWEN|MOONSHOT|ZHIPU|BIGMODEL|LLM|MODEL").is_match(name)
+        && !rx!(r"(?i)(?:^|_)PAT(?:_|$)|(?:^|_)(?:GH|GITHUB|BOT)_TOKEN$").is_match(name)
+}
+
+/// A checkout's ref and repository name a pull request's head, its commit or a fork's repository.
+fn run_head_named(refv: &str, repo: &str) -> bool {
+    rx!(r"(?i)head[_-]?repo(?:sitory)?\b|\bpr[_-]?repo\b|\bfork").is_match(repo)
+        || rx!(r"(?i)head[_-]?sha\b|\bpr[_-]?(?:sha|head)\b").is_match(refv)
+}
+
+/// A `with:` value with each `env.X` it reads put in place by what the step, the job or the
+/// workflow sets X to (one level): `${{ env.HEAD_SHA }}` reads as
+/// `${{ ${{ github.event.workflow_run.head_sha }} }}`.
+fn with_env(text: &str, st: &Y, jc: &JobCtx) -> String {
+    if !text.contains("env.") {
+        return text.to_string();
+    }
+    rx!(r"\benv\.([A-Za-z_]\w*)").replace_all(text, |m| {
+        let name = m.get(1).unwrap_or("");
+        let own = st.get("env").get(name).text();
+        if !own.is_empty() {
+            own.to_string()
+        } else {
+            jc.env_text.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone()).unwrap_or_default()
+        }
+    })
+}
+
 /// An expression with its comparisons taken out: `a.head_repository.full_name == github.repository
 /// && github.repository || 'x/y'` names no head's repository as a value.
 fn without_comparisons(text: &str) -> String {
@@ -2751,12 +2795,10 @@ fn actor_checked(event: &str) -> bool {
 /// whatever else its name says.
 fn step_creds(st: &Y) -> Vec<String> {
     let Some(env) = st.get("env").as_map() else { return Vec::new() };
-    let model = rx!(r"(?i)ANTHROPIC|CLAUDE|OPENAI|CODEX|OPENCODE|GEMINI|GOOGLE_API|VERTEX|MISTRAL|OPENROUTER|FIREWORKS|GROQ|TOGETHER|DEEPSEEK|XAI_|GROK|COHERE|PERPLEXITY|CEREBRAS|DASHSCOPE|QWEN|MOONSHOT|ZHIPU|BIGMODEL|LLM|MODEL");
     env.iter()
         .filter(|(_, v)| {
             let v = v.text();
-            let pat = rx!(r"(?i)(?:^|_)PAT(?:_|$)|(?:^|_)(?:GH|GITHUB|BOT)_TOKEN$");
-            rx!(r"secrets\.(\w+)").find_all(v).iter().any(|m| m.get(1).map(|n| n != "GITHUB_TOKEN" && (!model.is_match(n) || pat.is_match(n))).unwrap_or(false))
+            rx!(r"secrets\.(\w+)").find_all(v).iter().any(|m| m.get(1).map(|n| n != "GITHUB_TOKEN" && !model_key(n)).unwrap_or(false))
                 || rx!(r"steps\.[\w-]+\.outputs\.(?:token|app[_-]?token)\b").is_match(v)
         })
         .map(|(k, _)| k.clone())

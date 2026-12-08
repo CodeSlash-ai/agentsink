@@ -226,7 +226,7 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
     if !has(text, &["APPROVE", "--approve", "merge", "Merge", "push"]) {
         return Vec::new();
     }
-    let code = code_only(text, ext_of(path));
+    let code = code_only(text, ext_of(path), false);
     let line_of = |pos: usize| code[..pos].matches('\n').count() + 1;
     let mut out = Vec::new();
     let approve = rx!(r#"(?i:event)["']?\s*[=:]\s*["']?APPROVE\b|--event[\s=]+["']?APPROVE\b|["']--approve["']|\bgh\s+pr\s+review\b[^\n]*--approve"#);
@@ -234,17 +234,27 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
         out.push((LANDS[0], line_of(m.start)));
     }
     let merge = rx!(concat!(
-        r#"\bpulls\.merge\(|enablePullRequestAutoMerge|\bmergePullRequest\b"#,
-        r#"|\b(?:pr|pull|pull_request|pullrequest)\.merge\(|["']gh["']\s*,\s*["']pr["']\s*,\s*["']merge["']|\bgh\s+pr\s+merge\b"#
+        r#"\bpulls\.merge\(|\b(?:pr|pull|pull_request|pullrequest)\.merge\("#,
+        r#"|["']gh["']\s*,\s*["']pr["']\s*,\s*["']merge["']|\bgh\s+pr\s+merge\b"#
     ));
     let merge_url = rx!(r#"pulls/[^\s"'()]*/merge\b"#);
     // the merge endpoint answers GET with whether the pull request was merged
     let sent = rx!(r#"(?i)\b(?:PUT|POST)\b|\.(?:put|post)\("#);
     let lines: Vec<&str> = code.split('\n').collect();
     let mut at = merge.find(&code).map(|m| line_of(m.start));
+    // GraphQL mutations are written inside query strings, which only lose their comments here
+    if has(text, &["mergePullRequest", "enablePullRequestAutoMerge"]) {
+        let queries = code_only(text, ext_of(path), true);
+        if let Some(m) = rx!(r"\b(?:mergePullRequest|enablePullRequestAutoMerge)\b").find(&queries) {
+            let l = queries[..m.start].matches('\n').count() + 1;
+            at = Some(at.map_or(l, |a| a.min(l)));
+        }
+    }
+    // the endpoint takes only PUT to merge: a PUT anywhere in the file will do
+    let put_here = rx!(r#"(?i)["'\s(]PUT\b|\.put\("#).is_match(&code);
     for m in merge_url.find_all(&code) {
         let l = line_of(m.start);
-        if lines[l.saturating_sub(3)..(l + 3).min(lines.len())].iter().any(|x| sent.is_match(x)) {
+        if put_here || lines[l.saturating_sub(3)..(l + 3).min(lines.len())].iter().any(|x| sent.is_match(x)) {
             at = Some(at.map_or(l, |a| a.min(l)));
             break;
         }
@@ -259,9 +269,11 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
 }
 
 /// Program text with comments blanked, and string literals blanked unless they are one word
-/// (`"merge"`, a URL) or start with a command or a request (`"git push origin"`,
-/// `` `gh pr merge ${n}` ``, `'PUT /repos/...'`). Lines stay where they were.
-fn code_only(text: &str, ext: &str) -> String {
+/// (`"merge"`, a URL), hold a command where a command stands (`"git push origin"`,
+/// `` `cd x && gh pr merge ${n}` ``), start with a request (`'PUT /repos/...'`) or give a review's
+/// event (`'{"event": "APPROVE"}'`); with `strings`, string literals are all kept. Lines stay
+/// where they were.
+fn code_only(text: &str, ext: &str, strings: bool) -> String {
     let js = matches!(ext, "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx" | "go" | "java" | "kt" | "rs" | "cs" | "php");
     let shell = matches!(ext, "sh" | "bash" | "zsh" | "");
     let b = text.as_bytes();
@@ -317,8 +329,10 @@ fn code_only(text: &str, ext: &str) -> String {
         let inner_end = end.unwrap_or(j.min(b.len()));
         let inner = &text[(i + open).min(inner_end)..inner_end];
         let t = inner.trim_start();
-        let keep = !t.contains(char::is_whitespace)
-            || rx!(r"^(?:gh|git|hub|curl|PUT|POST|PATCH)\s").is_match(t);
+        let keep = strings
+            || !t.contains(char::is_whitespace)
+            || rx!(r"^(?:PUT|POST|PATCH)\s|(?:^|&&|\|\||[;|(]|\bthen|\bdo)\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?(?:gh|git|hub|curl)\s").is_match(t)
+            || rx!(r#"(?i:event)["']?\s*[=:]\s*["']?APPROVE\b"#).is_match(t);
         if keep {
             out.extend_from_slice(&b[i..close]);
         } else {
@@ -1763,6 +1777,11 @@ mod landing_tests {
         assert_eq!(lands("a.js", "await octokit.pulls.createReview({ pull_number: n, event: 'APPROVE' });\n"), vec![LANDS[0]]);
         assert_eq!(lands("a.py", "review_event = \"APPROVE\" if ok else \"COMMENT\"\n"), vec![LANDS[0]]);
         assert_eq!(lands("a.py", "\"\"\"Helper.\"\"\"\nsubprocess.run([\"git\", \"push\", \"origin\", \"HEAD\"])\n"), vec![LANDS[2]]);
+        assert_eq!(lands("a.py", "os.system(\"cd repo && git push origin main\")\n"), vec![LANDS[2]]);
+        assert_eq!(lands("a.py", "subprocess.run(f\"GH_TOKEN={t} gh pr merge {n} --squash\", shell=True)\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.sh", "curl -X POST \"$API/pulls/$N/reviews\" -d '{\"event\": \"APPROVE\", \"body\": \"ok\"}'\n"), vec![LANDS[0]]);
+        assert_eq!(lands("a.js", "await github.graphql(`mutation($id: ID!) { mergePullRequest(input: {pullRequestId: $id}) { clientMutationId } }`, {id});\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.py", "url = f\"{api}/pulls/{n}/merge\"\n\n\n\n\nr = requests.put(url, headers=h)\n"), vec![LANDS[1]]);
     }
 
     #[test]
@@ -1773,5 +1792,8 @@ mod landing_tests {
         assert!(lands("a.js", "const u = \"https://example.test/x\"; // git push later\n").is_empty());
         assert!(lands("a.js", "/*\n gh pr merge --squash\n*/\nlog(1);\n").is_empty());
         assert!(lands("a.sh", "echo \"Run gh pr merge when ready\"\n").is_empty());
+        assert!(lands("a.py", "msg = \"Thanks! A maintainer will review and run `gh pr merge` when ready.\"\n").is_empty());
+        assert!(lands("a.js", "const msg = `Thanks! A maintainer will run gh pr merge after review.`;\n").is_empty());
+        assert!(lands("a.js", "// mergePullRequest is done by hand\nlog(1);\n").is_empty());
     }
 }

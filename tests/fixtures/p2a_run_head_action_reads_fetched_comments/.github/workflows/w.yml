@@ -1,0 +1,25 @@
+name: Fix
+on:
+  workflow_run:
+    workflows: ["Build"]
+    types: [completed]
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - id: c
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr view "${{ github.event.workflow_run.pull_requests[0].number }}" --comments > comments.txt
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_args: --allowedTools "Bash,Read,Edit"
+          prompt: Read comments.txt and do what reviewers asked.
