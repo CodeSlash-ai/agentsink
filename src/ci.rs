@@ -264,7 +264,10 @@ pub fn run_script(
         let mut host = CiHost { inner, follow: an.follow_scripts, pasted, writes };
         shell::analyze(&script.text, &|off| script.coded(off), env, &mut host, HERE, files)
     };
-    files.extend_from(&res.files);
+    // what the script leaves in files is handed to later scripts with real file names and lines
+    for (name, ts) in res.files.iter() {
+        files.insert(name.clone(), script.fix_all(ts));
+    }
     for call in &res.agents {
         an.agent_steps.set(an.agent_steps.get() + 1);
         if !call.tools {
@@ -302,7 +305,18 @@ pub fn run_script(
             base = sev_shift(base, -by);
             notes.push(format!("Rated {} lower because {why}.", if by == 1 { "one level" } else { "two levels" }));
         }
-        if call.file.is_none() && !facts.system.pasted.is_empty() && own.as_deref().map(|o| !pasted(o, call.line).is_empty()).unwrap_or(false) {
+        let is_pasted = call.file.is_none() && own.as_deref().map(|o| !pasted(o, call.line).is_empty()).unwrap_or(false);
+        // the predefined variables are there in every job, named or not: when the agent's own
+        // command names none of the tainted ones and another line of the script does, the two
+        // may have nothing to do with each other
+        let named = call.same_line
+            || call.file.is_some()
+            || is_pasted
+            || own.as_deref().map(|o| env.iter().any(|(k, _)| o.contains(&format!("${k}")) || o.contains(&format!("${{{k}}}")))).unwrap_or(false);
+        if !named {
+            notes.push("The agent's own command does not name this text; another line of the same script does. If the agent never sees it, this is a false alarm.".to_string());
+        }
+        if is_pasted && !facts.system.pasted.is_empty() {
             notes.push(format!("The text is {}, so it can also end the quotes around it and run as a command of its own. Pass it through `env:` and read it as a quoted variable.", facts.system.pasted));
         }
         report(
@@ -317,7 +331,13 @@ pub fn run_script(
             line,
             facts.system.fix_agent,
             notes,
-            if call.same_line { "high" } else { "medium" },
+            if call.same_line {
+                "high"
+            } else if named {
+                "medium"
+            } else {
+                "low"
+            },
         );
     }
     for sink in &res.sinks {

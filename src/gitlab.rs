@@ -42,7 +42,10 @@
 //! to the pipeline". A job with no `rules:` "runs in all cases except merge requests"; with the
 //! deprecated keywords the default is `only: [branches, tags]`, and `merge_requests` is one of
 //! the values of `only:` / `except:` (https://docs.gitlab.com/ci/yaml/deprecated_keywords/).
-//! `workflow: rules` decides the same for the whole pipeline.
+//! `workflow: rules` decides which pipelines exist at all, and is enough by itself to get merge
+//! request pipelines: the file "must include job rules or workflow rules that match"
+//! `CI_PIPELINE_SOURCE == "merge_request_event"` (merge request pipelines page, prerequisites).
+//! So a job with no rules of its own is read as being in every pipeline the workflow rules make.
 //!
 //! The job token (https://docs.gitlab.com/ci/jobs/ci_job_token/): `CI_JOB_TOKEN` "receives the
 //! same access level as the user that triggered the pipeline, but has access to fewer resources
@@ -357,8 +360,9 @@ fn rules_reach(rules: &Y, manual_job: bool) -> Reach {
         let (text, when) = (rule.get("if").text(), rule.get("when").text());
         let c = cond(text);
         if when == "never" {
-            // `if: merge request` then `when: never`: no later rule lets one in
-            if c.request && c.explicit && !text.contains("&&") {
+            // `if: merge request` then `when: never`: no later rule lets one in. A narrower test
+            // (`$CI_MERGE_REQUEST_TITLE =~ /^Draft/`) only turns some of them away.
+            if rx!(r#"^\s*\(?\s*\$CI_PIPELINE_SOURCE\s*==\s*["']merge_request_event["']\s*\)?\s*$|^\s*\$CI_MERGE_REQUEST_I?ID\s*$"#).is_match(text) {
                 closed = true;
             }
             continue;
@@ -596,6 +600,8 @@ mod tests {
         assert!(own.request && own.guard.is_some());
         let never = reach("job:\n  script: [x]\n  rules:\n    - if: $CI_PIPELINE_SOURCE == \"merge_request_event\"\n      when: never\n    - when: always\n");
         assert!(!never.request && never.branch);
+        let draft = reach("job:\n  script: [x]\n  rules:\n    - if: $CI_MERGE_REQUEST_TITLE =~ /^Draft/\n      when: never\n    - if: $CI_PIPELINE_SOURCE == \"merge_request_event\"\n");
+        assert!(draft.request && draft.explicit && draft.guard.is_none());
         let manual = reach("job:\n  script: [x]\n  only: [merge_requests]\n  when: manual\n");
         assert!(manual.request && manual.guard.is_some() && !manual.branch);
         let wf = reach("workflow:\n  rules:\n    - if: $CI_PIPELINE_SOURCE == \"merge_request_event\"\n    - if: $CI_COMMIT_BRANCH\njob:\n  script: [x]\n");

@@ -255,6 +255,11 @@ What is not there yet:
   listed as "not followed".
 - Text fetched while the job runs (`glab mr view`, an API call for the merge request's notes) is
   not a source yet, and neither is what a trigger token or webhook sends (`TRIGGER_PAYLOAD`).
+- The predefined variables exist in every job. An agent whose own command names none of them, in
+  a script where another line does (`git push origin "HEAD:$CI_COMMIT_REF_NAME"`), is still
+  reported, with low confidence and a note.
+- `CI_COMMIT_MESSAGE` is taken as the author's text in every merge request pipeline. What it
+  holds in a merged results pipeline, which runs on a commit GitLab makes, was not confirmed.
 - Between jobs nothing is followed: no artifacts, dotenv reports or output variables.
 - `glab` and `az` write commands inside a called script file are not recognised (`git`, `curl`
   and `eval` are). The configuration rules (AWI1xx) do not look at these files.
