@@ -1341,5 +1341,51 @@
       "AWI001",
       "AWI003"
     ]
+  },
+  "write_verdict_helper_runs_merge": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "write_verdict_private_helper_pushes": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "write_verdict_split_command_merge": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "write_verdict_command_table_merge": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "write_verdict_table_merge_not_pr": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "write_verdict_print_helper_names_merge": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "write_verdict_help_text_names_push": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

@@ -270,9 +270,11 @@ The action above takes the same file as its `baseline` input.
   credential of its own that it reads, a secret other than `GITHUB_TOKEN` and model keys (a name
   marked as a personal access token, `..._PAT`, counts whatever else it says) or a token a step
   minted; one in `GH_TOKEN` or `GITHUB_TOKEN` counts unread, since `gh` reads it itself. Comments
-  and messages are left out: a command in a string counts only where it is run (handed to
-  `subprocess`, `os.system`, `execSync`, `bash -c`, or held in a variable named for a command),
-  not in `print("git push failed")`. An approval counts only as a review's event
+  and messages are left out: a command in a string counts only where it is run (handed to a call
+  named for running one, such as `subprocess.run`, `os.system`, `execSync` or a helper `run_cmd`
+  whose body runs it; split into arguments; given to zx or `bash -c`; held in a command variable
+  or a table of commands that is run), not in `print("git push failed")`. A `.merge(` counts on a
+  pull request object (`pr`, or a variable set from `get_pull(`), not on a data table. An approval counts only as a review's event
   (`event="APPROVE"`, `gh pr review --approve`, or an event the program does not fix), the merge
   endpoint only when sent with PUT, and a GraphQL merge only in a string that says `mutation`.
 - Agent frameworks that are handed tools (agno, CrewAI, AutoGen, smolagents, LangGraph and similar),

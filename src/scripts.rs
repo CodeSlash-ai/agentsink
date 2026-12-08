@@ -238,7 +238,7 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
         out.push((LANDS[0], line_of(m.start)));
     }
     let merge = rx!(concat!(
-        r#"\bpulls\.merge\(|\b(?:[A-Za-z]\w*_)?(?:pr|pull|pull_request|pullrequest)(?:_\w+)?\.merge\(|\bget_pull\([^)]*\)\.merge\("#,
+        r#"\bpulls\.merge\(|\b(?:pr|pull|pull_request|pullrequest)\.merge\(|\bget_pull\([^)]*\)\.merge\("#,
         r#"|["']gh["']\s*,\s*["']pr["']\s*,\s*["']merge["']|\bgh\s+pr\s+merge\b"#
     ));
     let merge_url = rx!(r#"pulls/[^\s"'()]*/merge\b"#);
@@ -246,6 +246,16 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
     let sent = rx!(r#"(?i:method)\s*[=:]\s*["'](?i:put)["']|\bPUT\b|\.put\("#);
     let lines: Vec<&str> = code.split('\n').collect();
     let mut at = merge.find(&code).map(|m| line_of(m.start));
+    // `gh_pr.merge()` on a pull request object: a variable set from `get_pull(`, `pulls.get(` or
+    // `PullRequest(` (not `frame.merge(` of a table)
+    if at.is_none() && code.contains(".merge(") {
+        for m in rx!(r"\b([A-Za-z_]\w*)\.merge\(").find_all(&code) {
+            if assigned(&code, m.get(1).unwrap_or(""), &["get_pull(", "pulls.get(", "PullRequest("]) {
+                at = Some(line_of(m.start));
+                break;
+            }
+        }
+    }
     // GraphQL mutations are written inside query strings: those that say `mutation` are kept
     if has(text, &["mergePullRequest", "enablePullRequestAutoMerge"]) {
         let queries = code_only(text, ext_of(path), Strings::Queries);
@@ -261,7 +271,14 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
     for m in merge_url.find_all(&code) {
         let l = line_of(m.start);
         let held_in = rx!(r"^\s*(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)\s*[:=]").find(lines[l - 1]).and_then(|v| v.get(1).map(str::to_string));
-        let put_on_it = held_in.map_or(false, |v| lines.iter().any(|x| x.contains(".put(") && x.split(".put(").skip(1).any(|a| a.trim_start().starts_with(v.as_str()) && !a.trim_start()[v.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_'))));
+        // `api.put(target)`: the receiver is an HTTP client, by its name or by what it was set to
+        let client = |r: &str| {
+            matches!(r, "api" | "client" | "session" | "http" | "s" | "gh" | "github" | "requests" | "httpx" | "axios" | "got")
+                || assigned(&code, r, &["Session", "Client", "requests", "httpx", "axios", "Octokit", "got"])
+        };
+        let put_on_it = held_in.map_or(false, |v| {
+            rx!(r"\b([A-Za-z_]\w*)\.put\(\s*([A-Za-z_]\w*)").find_all(&code).iter().any(|m| m.get(2) == Some(v.as_str()) && m.get(1).map_or(false, client))
+        });
         if put_here || near(l) || put_on_it || rx!(r"\.put\(").is_match(lines[l - 1]) {
             at = Some(at.map_or(l, |a| a.min(l)));
             break;
@@ -378,7 +395,7 @@ fn code_only(text: &str, ext: &str, strings: Strings) -> String {
                 !t.contains(char::is_whitespace)
                     || rx!(r"^(?:PUT|PATCH)\s").is_match(t)
                     || rx!(r#"(?i:event)["']?\s*[=:]\s*["']?APPROVE\b"#).is_match(t)
-                    || (rx!(r"(?:^|&&|\|\||[;|(]|\bthen|\bdo)\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?(?:gh|git|hub|curl)\s").is_match(t) && run_here(text, i))
+                    || (rx!(r"(?:^|&&|\|\||[;|(]|\bthen|\bdo)\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?(?:gh|git|hub|curl)\s").is_match(t) && run_here(text, i, close))
             }
         };
         if keep {
@@ -447,20 +464,128 @@ enum Strings {
     Queries,
 }
 
-/// Is a string that starts at `at` handed to something that runs it? Read from the start of the
-/// line before: an exec-like call opened there, a shell that runs its argument, or a variable
-/// named for a command.
-fn run_here(text: &str, at: usize) -> bool {
-    let line = text[..at].rfind('\n').unwrap_or(0);
-    let from = text[..line].rfind('\n').map_or(0, |p| p + 1);
+/// Is a string that starts at `at` (and ends before `close`) handed to something that runs it?
+/// The call it is an argument of, found back across a few lines, is named for running something
+/// (`subprocess.run(`, `os.system(`, `execSync(`, a helper `run_cmd(` or `_sh(` whose own body runs
+/// something); or it is split into arguments (`"gh pr merge".split()`), a zx `` $`...` ``, a shell's
+/// argument (`bash -c "..."`, `$( ... )`), a command variable's value (`MERGE_CMD = "..."`) or an
+/// entry of a table of commands that is later run (`ACTIONS = {"accept": "gh pr merge"}`).
+fn run_here(text: &str, at: usize, close: usize) -> bool {
+    let after = &text[close.min(text.len())..];
+    if after.starts_with(".split(") || text[..at].ends_with('$') {
+        return true;
+    }
+    let mut from = at;
+    for _ in 0..6 {
+        match text[..from].rfind('\n') {
+            Some(p) => from = p,
+            None => {
+                from = 0;
+                break;
+            }
+        }
+    }
     let before = &text[from..at];
-    rx!(concat!(
-        r"\b(?:subprocess\.\w+|os\.(?:system|popen|exec\w*|spawn\w*)|check_output|check_call|Popen|getoutput|getstatusoutput",
-        r"|exec|execSync|execFile|execFileSync|spawn|spawnSync|execa|execaCommand|execCommand|sh|run|call|system|popen|shell_exec)\s*\(",
-        r"|\$\(|\b(?:eval|bash|zsh|ssh|sudo|xargs|nohup)\b|\bsh\s+-c\b",
-        r"|\b\w*(?:CMD|COMMAND|[Cc]md|[Cc]ommand)\w*\s*[:=]\s*[\[(]?\s*$"
-    ))
-    .is_match(before)
+    if rx!(r"\$\(|\b(?:eval|bash|zsh|ssh|sudo|xargs|nohup)\s|\bsh\s+-c\b").is_match(&before[before.rfind('\n').map_or(0, |p| p + 1)..]) {
+        return true;
+    }
+    // the innermost bracket still open before the string
+    let b = before.as_bytes();
+    let mut depth = 0i32;
+    let mut open: Option<(usize, u8)> = None;
+    for k in (0..b.len()).rev() {
+        match b[k] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' if depth > 0 => depth -= 1,
+            b'(' | b'{' => {
+                open = Some((k, b[k]));
+                if b[k] == b'(' {
+                    break;
+                }
+                // a table of commands: `ACTIONS = {"accept": "gh pr merge"}`, later run by key
+                let line = &before[before[..k].rfind('\n').map_or(0, |p| p + 1)..k];
+                if let Some(v) = rx!(r"([A-Za-z_]\w*)\s*[:=]\s*$").find(line).and_then(|m| m.get(1)) {
+                    let used = format!("{v}[");
+                    if text.lines().any(|l| l.contains(&used) && runs(l)) {
+                        return true;
+                    }
+                }
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some((k, b'(')) = open {
+        let callee = rx!(r"([A-Za-z_$][\w$.]*)\s*$").find(&before[..k]).and_then(|m| m.get(1)).unwrap_or("");
+        return named_to_run(callee) && defined_to_run(text, callee.rsplit('.').next().unwrap_or(""));
+    }
+    // a command variable: `MERGE_CMD = "gh pr merge --squash"`, not `HELP_COMMAND = "git push is ..."`
+    let line = &before[before.rfind('\n').map_or(0, |p| p + 1)..];
+    let inner = &text[at + 1..close.saturating_sub(1).max(at + 1)];
+    rx!(r"\b\w*(?:CMD|COMMAND|[Cc]md|[Cc]ommand)\w*\s*[:=]\s*[\[(]?\s*$").is_match(line)
+        && !rx!(r"\b(?:is|are|was|be|must|should|will|never|not|by|the|here|done|happens|when)\b").is_match(inner)
+}
+
+/// Is `var` set somewhere (`var = ...`, `const var = ...`) to a value that mentions one of `what`?
+fn assigned(code: &str, var: &str, what: &[&str]) -> bool {
+    !var.is_empty()
+        && code.lines().any(|l| {
+            let t = l.trim_start();
+            let t = ["const ", "let ", "var "].iter().find_map(|k| t.strip_prefix(k)).unwrap_or(t);
+            t.strip_prefix(var).map_or(false, |r| {
+                let r = r.trim_start();
+                r.starts_with('=') && !r.starts_with("==") && what.iter().any(|w| r.contains(w))
+            })
+        })
+}
+
+/// A line that calls something named for running a command.
+fn runs(line: &str) -> bool {
+    rx!(r"([A-Za-z_$][\w$.]*)\s*\(").find_all(line).iter().any(|m| m.get(1).map_or(false, named_to_run))
+}
+
+/// `subprocess.run`, `os.system`, `execSync`, `run_cmd`, `_sh`, `shell`, `runCommand`, `Popen`.
+fn named_to_run(name: &str) -> bool {
+    if name == "$" {
+        return true;
+    }
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for ch in name.chars() {
+        if ch == '_' || ch == '.' || ch == '$' || (ch.is_ascii_uppercase() && prev_lower) {
+            if !cur.is_empty() {
+                words.push(cur.to_lowercase());
+            }
+            cur.clear();
+        }
+        if ch != '_' && ch != '.' && ch != '$' {
+            cur.push(ch);
+        }
+        prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    if !cur.is_empty() {
+        words.push(cur.to_lowercase());
+    }
+    words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "run" | "exec" | "execa" | "shell" | "sh" | "cmd" | "command" | "call" | "popen" | "spawn" | "subprocess" | "getoutput" | "getstatusoutput" | "zx"
+        )
+    }) || name == "system" || name.ends_with("os.system")
+}
+
+/// A helper the file defines itself must run something in its body: `def run(msg): print(msg)`
+/// only prints. A helper defined elsewhere is taken by its name.
+fn defined_to_run(text: &str, name: &str) -> bool {
+    if name.is_empty() || !rx!(r"^[A-Za-z_$][\w$]*$").is_match(name) {
+        return true;
+    }
+    let defs = [format!("def {name}("), format!("function {name}("), format!("const {name} ="), format!("let {name} ="), format!("var {name} =")];
+    let Some(pos) = defs.iter().filter_map(|d| text.find(d.as_str())).min() else { return true };
+    let body: String = text[pos..].lines().skip(0).take(8).collect::<Vec<_>>().join("\n");
+    let body = body.split_once('(').map_or(body.as_str(), |(_, r)| r);
+    rx!(r"\b(?:subprocess\.\w+|os\.(?:system|popen|exec\w*|spawn\w*)|check_output|check_call|Popen|getoutput|execSync|execFileSync|execFile|exec|spawnSync|spawn|execa|child_process)\s*\(|\$`").is_match(body)
 }
 
 fn local_imports(path: &Path, text: &str) -> Vec<PathBuf> {
@@ -1903,7 +2028,13 @@ mod landing_tests {
         assert_eq!(lands("a.py", "target = f\"/repos/o/r/pulls/{n}/merge\"\n\n\n\n\napi.put(target)\n"), vec![LANDS[1]]);
         assert_eq!(lands("a.py", "os.system(\"GH_TOKEN=\" + t + \" gh pr merge \" + n)\n"), vec![LANDS[1]]);
         assert_eq!(lands("a.py", "MERGE_CMD = \"gh pr merge --squash --auto\"\n"), vec![LANDS[1]]);
-        assert_eq!(lands("a.py", "pull_obj.merge(merge_method=\"squash\")\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.py", "pull_obj = repo.get_pull(n)\npull_obj.merge(merge_method=\"squash\")\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.py", "def run_cmd(c):\n    return subprocess.run(c, shell=True)\nrun_cmd(f\"gh pr merge {n} --squash\")\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.py", "from helpers import _run\n_run(\"git push origin HEAD:main\")\n"), vec![LANDS[2]]);
+        assert_eq!(lands("a.py", "merge_args = \"gh pr merge --squash\".split()\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.js", "await $`gh pr merge ${n} --squash`;\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.py", "subprocess.run(\n    [\n        \"bash\", \"-lc\",\n        \"gh pr merge \" + n,\n    ],\n)\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.py", "ACTIONS = {\"accept\": \"gh pr merge --squash\", \"decline\": \"gh pr close\"}\nsubprocess.run(ACTIONS[d] + \" \" + n, shell=True)\n"), vec![LANDS[1]]);
         assert_eq!(lands("a.py", "pr.create_review(body=v[\"note\"], event=v[\"event\"])\n"), vec![LANDS[0]]);
         assert_eq!(lands("a.js", "const m = `a ${v.replace(/`/g, \"\")} b`;\nexecSync(\"gh pr merge 1\");\n"), vec![LANDS[1]]);
         assert_eq!(lands("a.js", "const r = v.score / 2; const u = \"https://x/repos/o/r/pulls/1/merge\";\nawait fetch(u, { method: \"PUT\" });\n"), vec![LANDS[1]]);
@@ -1927,5 +2058,10 @@ mod landing_tests {
         assert!(lands("a.py", "\"\"\"Merging (mergePullRequest) is left to a maintainer.\"\"\"\nprint(1)\n").is_empty());
         assert!(lands("a.py", "p.add_argument(\"--mode\", choices=[\"comment\", \"--approve\"])\n").is_empty());
         assert!(lands("a.py", "q = queue.Queue(); q.put(v)\ns = requests.get(f\"https://x/repos/o/r/pulls/{n}/merge\")\n").is_empty());
+        assert!(lands("a.py", "pr_stats = pd.DataFrame(rows)\npr_frame = pr_stats.merge(pd.DataFrame(), how=\"left\")\n").is_empty());
+        assert!(lands("a.py", "def run(msg):\n    print(msg)\nrun(\"gh pr merge must be done by a maintainer\")\n").is_empty());
+        assert!(lands("a.py", "HELP_COMMAND = \"git push is never run here; a maintainer does it\"\n").is_empty());
+        assert!(lands("a.js", "execSync(\"git log -1\"); console.log(\"git push happens in the release job\");\n").is_empty());
+        assert!(lands("a.py", "cache = {}\nstatus_url = f\"https://x/repos/o/r/pulls/{n}/merge\"\ncache.put(status_url)\n").is_empty());
     }
 }
