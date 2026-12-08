@@ -7,9 +7,22 @@ permissions:
   contents: write
   pull-requests: write
 jobs:
-  fix:
+  locate:
     runs-on: ubuntu-latest
-
+    outputs:
+      head_repo: ${{ steps.find.outputs.head_repo }}
+      commit: ${{ steps.find.outputs.commit }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" \
+            --jq '"head_repo=\(.head_repository.full_name)", "commit=\(.head_sha)"' >> "$GITHUB_OUTPUT"
+  fix:
+    needs: locate
+    runs-on: ubuntu-latest
     env:
       SOURCE_REPO: ${{ needs.locate.outputs.head_repo }}
     steps:

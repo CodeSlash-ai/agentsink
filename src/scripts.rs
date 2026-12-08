@@ -239,7 +239,7 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
     ));
     let merge_url = rx!(r#"pulls/[^\s"'()]*/merge\b"#);
     // the merge endpoint answers GET with whether the pull request was merged
-    let sent = rx!(r#"(?i)\b(?:PUT|POST)\b|\.(?:put|post)\("#);
+    let sent = rx!(r#"(?i:method)\s*[=:]\s*["'](?i:put|post)["']|\b(?:PUT|POST)\b|\b(?:requests|session|httpx|axios|client|http|got)\.(?:put|post)\("#);
     let lines: Vec<&str> = code.split('\n').collect();
     let mut at = merge.find(&code).map(|m| line_of(m.start));
     // GraphQL mutations are written inside query strings, which only lose their comments here
@@ -251,7 +251,7 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
         }
     }
     // the endpoint takes only PUT to merge: a PUT anywhere in the file will do
-    let put_here = rx!(r#"(?i)["'\s(]PUT\b|\.put\("#).is_match(&code);
+    let put_here = rx!(r#"["'\s(]PUT\b|\b(?:requests|session|httpx|axios|client|http|got)\.put\("#).is_match(&code);
     for m in merge_url.find_all(&code) {
         let l = line_of(m.start);
         if put_here || lines[l.saturating_sub(3)..(l + 3).min(lines.len())].iter().any(|x| sent.is_match(x)) {
@@ -1792,6 +1792,7 @@ mod landing_tests {
         assert!(lands("a.js", "const u = \"https://example.test/x\"; // git push later\n").is_empty());
         assert!(lands("a.js", "/*\n gh pr merge --squash\n*/\nlog(1);\n").is_empty());
         assert!(lands("a.sh", "echo \"Run gh pr merge when ready\"\n").is_empty());
+        assert!(lands("a.py", "q.put(x)\nr = Request(f\"https://api.github.com/repos/o/r/pulls/{n}/merge\", headers=h)\n").is_empty());
         assert!(lands("a.py", "msg = \"Thanks! A maintainer will review and run `gh pr merge` when ready.\"\n").is_empty());
         assert!(lands("a.js", "const msg = `Thanks! A maintainer will run gh pr merge after review.`;\n").is_empty());
         assert!(lands("a.js", "// mergePullRequest is done by hand\nlog(1);\n").is_empty());

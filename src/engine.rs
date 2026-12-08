@@ -1713,7 +1713,11 @@ impl Analyzer {
             // through a variable only the head's commit or repository counts: a branch name with no
             // repository is a branch of this repository
             let own = own_head.is_match(&with) || rx!(r"workflow_run\.head_(?:sha|commit|repository)").is_match(&format!("{refv} {repo}"));
-            if after && own && !run_head_named(&rest(&refv), &rest(&repo)) && !rx!(r"\b(?:needs|steps)\.").is_match(&format!("{refv} {repo}")) {
+            // and nothing else picks the checkout: what is left is written out or this repository
+            let other = rx!(r"\b(?:[A-Za-z_][\w-]*\.)+[\w-]+|\b\w+\(").find_all(&format!("{} {}", rest(&refv), rest(&repo))).iter().any(|m| {
+                !rx!(r"^(?:github\.(?:repository|repository_owner|event\.repository\.[\w.]+|event\.workflow_run\.repository\.[\w.]+)|format\()$").is_match(m.as_str())
+            });
+            if after && own && !run_head_named(&rest(&refv), &rest(&repo)) && !other {
                 Some(RUN_HEAD)
             } else if rx!(r"pull_request\.head\.|refs/pull/|github\.head_ref|workflow_run\.head_|merge_commit_sha").is_match(&with) {
                 Some("actions/checkout with the pull request's ref")
@@ -2086,11 +2090,14 @@ impl Analyzer {
         // claude-code-action checks the person on issue, pull request, comment and review events
         // and, on `workflow_run`, also whoever started the earlier run, but not on a dispatch;
         // opencode only on issue, comment and review events. (The action's own read of the
-        // triggering item is left as it was.)
+        // triggering item is left as it was.) On `workflow_run` the check covers whoever started
+        // the earlier run, so what that run carries (its event fields, artifacts and logs) but not
+        // issue or pull request text looked up through it, which may be someone else's.
         if guard.is_none() {
             if let Some(own) = spec.gate(with) {
-                let unchecked = |e: &str| match spec.kind {
-                    specs::Kind::Claude => !actor_checked(e) && e != "workflow_run",
+                let left_behind = |t: &Taint| [TOLD, POINTED, FETCHED].contains(&t.source.as_str());
+                let unchecked = |e: &str, t: &Taint| match spec.kind {
+                    specs::Kind::Claude => !actor_checked(e) && (e != "workflow_run" || left_behind(t)),
                     specs::Kind::OpenCode => !actor_checked(e),
                     _ => false,
                 };
@@ -2098,7 +2105,7 @@ impl Analyzer {
                     if t.guard.as_deref() == Some(own.as_str())
                         && (t.source != READ_BY_ACTION || t.events.iter().all(|e| e == "stored"))
                         && !t.events.is_empty()
-                        && t.events.iter().all(|e| e == "stored" || unchecked(e))
+                        && t.events.iter().all(|e| e == "stored" || unchecked(e, t))
                     {
                         t.guard = None;
                     }
@@ -2769,7 +2776,8 @@ fn with_env(text: &str, st: &Y, jc: &JobCtx) -> String {
         if !own.is_empty() {
             own.to_string()
         } else {
-            jc.env_text.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone()).unwrap_or_default()
+            // a variable set at run time (`$GITHUB_ENV`) keeps its name
+            jc.env_text.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone()).unwrap_or_else(|| m.as_str().to_string())
         }
     })
 }

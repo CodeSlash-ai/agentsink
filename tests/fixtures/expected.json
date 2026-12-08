@@ -1279,5 +1279,15 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "p2a_run_head_sha_repo_from_github_env": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_run_artifact_action_checks_actor": {
+    "vulnerable": false,
+    "rules": []
   }
 }
