@@ -1387,5 +1387,39 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "write_verdict_unterminated_multibyte_eof": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "write_verdict_helper_calls_helper": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "write_verdict_long_helper_runs_merge": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "write_verdict_js_long_helper_runs_merge": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "write_verdict_imported_show_command": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

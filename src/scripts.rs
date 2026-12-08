@@ -395,7 +395,7 @@ fn code_only(text: &str, ext: &str, strings: Strings) -> String {
                 !t.contains(char::is_whitespace)
                     || rx!(r"^(?:PUT|PATCH)\s").is_match(t)
                     || rx!(r#"(?i:event)["']?\s*[=:]\s*["']?APPROVE\b"#).is_match(t)
-                    || (rx!(r"(?:^|&&|\|\||[;|(]|\bthen|\bdo)\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?(?:gh|git|hub|curl)\s").is_match(t) && run_here(text, i, close))
+                    || (rx!(r"(?:^|&&|\|\||[;|(]|\bthen|\bdo)\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?(?:gh|git|hub|curl)\s").is_match(t) && run_here(text, i, close, inner))
             }
         };
         if keep {
@@ -470,14 +470,17 @@ enum Strings {
 /// something); or it is split into arguments (`"gh pr merge".split()`), a zx `` $`...` ``, a shell's
 /// argument (`bash -c "..."`, `$( ... )`), a command variable's value (`MERGE_CMD = "..."`) or an
 /// entry of a table of commands that is later run (`ACTIONS = {"accept": "gh pr merge"}`).
-fn run_here(text: &str, at: usize, close: usize) -> bool {
-    let after = &text[close.min(text.len())..];
-    if after.starts_with(".split(") || text[..at].ends_with('$') {
+fn run_here(text: &str, at: usize, close: usize, inner: &str) -> bool {
+    // `at` is a quote and `close` is just past the closing quote, a newline or the end; read
+    // through `get` all the same, so an unterminated string in odd bytes cannot stop the scan
+    let after = text.get(close.min(text.len())..).unwrap_or("");
+    let Some(head) = text.get(..at) else { return false };
+    if after.starts_with(".split(") || head.ends_with('$') {
         return true;
     }
     let mut from = at;
     for _ in 0..6 {
-        match text[..from].rfind('\n') {
+        match head[..from].rfind('\n') {
             Some(p) => from = p,
             None => {
                 from = 0;
@@ -485,7 +488,7 @@ fn run_here(text: &str, at: usize, close: usize) -> bool {
             }
         }
     }
-    let before = &text[from..at];
+    let before = &head[from..];
     if rx!(r"\$\(|\b(?:eval|bash|zsh|ssh|sudo|xargs|nohup)\s|\bsh\s+-c\b").is_match(&before[before.rfind('\n').map_or(0, |p| p + 1)..]) {
         return true;
     }
@@ -521,7 +524,6 @@ fn run_here(text: &str, at: usize, close: usize) -> bool {
     }
     // a command variable: `MERGE_CMD = "gh pr merge --squash"`, not `HELP_COMMAND = "git push is ..."`
     let line = &before[before.rfind('\n').map_or(0, |p| p + 1)..];
-    let inner = &text[at + 1..close.saturating_sub(1).max(at + 1)];
     rx!(r"\b\w*(?:CMD|COMMAND|[Cc]md|[Cc]ommand)\w*\s*[:=]\s*[\[(]?\s*$").is_match(line)
         && !rx!(r"\b(?:is|are|was|be|must|should|will|never|not|by|the|here|done|happens|when)\b").is_match(inner)
 }
@@ -567,6 +569,10 @@ fn named_to_run(name: &str) -> bool {
     if !cur.is_empty() {
         words.push(cur.to_lowercase());
     }
+    // `show_command(...)`, `print_cmd(...)`, `log_command(...)` display a command
+    if words.iter().any(|w| matches!(w.as_str(), "show" | "print" | "log" | "echo" | "display" | "format" | "describe" | "render" | "help" | "usage")) {
+        return false;
+    }
     words.iter().any(|w| {
         matches!(
             w.as_str(),
@@ -576,16 +582,69 @@ fn named_to_run(name: &str) -> bool {
 }
 
 /// A helper the file defines itself must run something in its body: `def run(msg): print(msg)`
-/// only prints. A helper defined elsewhere is taken by its name.
+/// only prints. The whole body is read (to the next line indented no deeper than the `def`, or to
+/// the brace that closes a JavaScript function), and a call in it to another helper of the file
+/// that runs something counts too (one level down). A helper defined elsewhere is taken by its
+/// name.
 fn defined_to_run(text: &str, name: &str) -> bool {
-    if name.is_empty() || !rx!(r"^[A-Za-z_$][\w$]*$").is_match(name) {
+    match helper_body(text, name) {
+        None => true,
+        Some(body) => body_runs(text, &body, name, 1),
+    }
+}
+
+fn body_runs(text: &str, body: &str, name: &str, depth: usize) -> bool {
+    if rx!(r"\b(?:subprocess\.\w+|os\.(?:system|popen|exec\w*|spawn\w*)|check_output|check_call|Popen|getoutput|execSync|execFileSync|execFile|exec|spawnSync|spawn|execa|child_process)\s*\(|\$`").is_match(body) {
         return true;
     }
+    depth > 0
+        && rx!(r"\b([A-Za-z_$][\w$]*)\s*\(").find_all(body).iter().filter_map(|m| m.get(1)).any(|callee| {
+            callee != name && named_to_run(callee) && helper_body(text, callee).map_or(false, |b| body_runs(text, &b, callee, depth - 1))
+        })
+}
+
+/// The body of a function the file defines (`def name(`, `function name(`, `const name = (...) =>`),
+/// or None when it defines none by that name.
+fn helper_body(text: &str, name: &str) -> Option<String> {
+    if name.is_empty() || !rx!(r"^[A-Za-z_$][\w$]*$").is_match(name) {
+        return None;
+    }
     let defs = [format!("def {name}("), format!("function {name}("), format!("const {name} ="), format!("let {name} ="), format!("var {name} =")];
-    let Some(pos) = defs.iter().filter_map(|d| text.find(d.as_str())).min() else { return true };
-    let body: String = text[pos..].lines().skip(0).take(8).collect::<Vec<_>>().join("\n");
-    let body = body.split_once('(').map_or(body.as_str(), |(_, r)| r);
-    rx!(r"\b(?:subprocess\.\w+|os\.(?:system|popen|exec\w*|spawn\w*)|check_output|check_call|Popen|getoutput|execSync|execFileSync|execFile|exec|spawnSync|spawn|execa|child_process)\s*\(|\$`").is_match(body)
+    let pos = defs.iter().filter_map(|d| text.find(d.as_str())).min()?;
+    let line_start = text[..pos].rfind('\n').map_or(0, |p| p + 1);
+    let rest = &text[pos..];
+    if rest.starts_with("def ") {
+        // Python: the lines after the `def` indented deeper than it
+        let indent = pos - line_start;
+        let mut body = String::new();
+        for (k, l) in rest.lines().enumerate() {
+            if k > 0 && !l.trim().is_empty() && l.len() - l.trim_start().len() <= indent {
+                break;
+            }
+            body.push_str(l);
+            body.push('\n');
+        }
+        return Some(body);
+    }
+    // JavaScript: to the brace that closes the first one opened, or the arrow's one expression
+    let open = rest.find(['{', '\n'])?;
+    if rest.as_bytes()[open] == b'\n' || (rest[..open].contains("=>") && !rest[rest.find("=>")? + 2..].trim_start().starts_with('{')) {
+        return Some(rest.lines().next().unwrap_or("").to_string());
+    }
+    let mut depth = 0usize;
+    for (k, ch) in rest[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(rest[..open + k + 1].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(rest.to_string())
 }
 
 fn local_imports(path: &Path, text: &str) -> Vec<PathBuf> {
@@ -2032,12 +2091,37 @@ mod landing_tests {
         assert_eq!(lands("a.py", "def run_cmd(c):\n    return subprocess.run(c, shell=True)\nrun_cmd(f\"gh pr merge {n} --squash\")\n"), vec![LANDS[1]]);
         assert_eq!(lands("a.py", "from helpers import _run\n_run(\"git push origin HEAD:main\")\n"), vec![LANDS[2]]);
         assert_eq!(lands("a.py", "merge_args = \"gh pr merge --squash\".split()\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.py", "def _exec(c):\n    return subprocess.run(c, shell=True)\ndef run_cmd(c):\n    logging.info(\"running %s\", c)\n    return _exec(c)\nrun_cmd(f\"gh pr merge {n}\")\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.py", "def run_cmd(cmd):\n    \"\"\"Run it.\n\n    More.\n    \"\"\"\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n    return subprocess.run(cmd, shell=True)\nrun_cmd(f\"gh pr merge {n}\")\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.js", "function sh(cmd) {\n  const a = 1;\n  const b = 2;\n  const c = 3;\n  const d = 4;\n  const e = 5;\n  const f = { x: `${a}` };\n  return execSync(cmd, f);\n}\nsh(`gh pr merge ${n} --squash`);\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.py", "class Git:\n    def run(self, cmd):\n        return subprocess.run(cmd, shell=True)\ng = Git()\ng.run(\"git push origin HEAD:main\")\n"), vec![LANDS[2]]);
         assert_eq!(lands("a.js", "await $`gh pr merge ${n} --squash`;\n"), vec![LANDS[1]]);
         assert_eq!(lands("a.py", "subprocess.run(\n    [\n        \"bash\", \"-lc\",\n        \"gh pr merge \" + n,\n    ],\n)\n"), vec![LANDS[1]]);
         assert_eq!(lands("a.py", "ACTIONS = {\"accept\": \"gh pr merge --squash\", \"decline\": \"gh pr close\"}\nsubprocess.run(ACTIONS[d] + \" \" + n, shell=True)\n"), vec![LANDS[1]]);
         assert_eq!(lands("a.py", "pr.create_review(body=v[\"note\"], event=v[\"event\"])\n"), vec![LANDS[0]]);
         assert_eq!(lands("a.js", "const m = `a ${v.replace(/`/g, \"\")} b`;\nexecSync(\"gh pr merge 1\");\n"), vec![LANDS[1]]);
         assert_eq!(lands("a.js", "const r = v.score / 2; const u = \"https://x/repos/o/r/pulls/1/merge\";\nawait fetch(u, { method: \"PUT\" });\n"), vec![LANDS[1]]);
+    }
+
+    #[test]
+    fn odd_text_does_not_stop_the_scan() {
+        let tails = [
+            "MERGE_CMD = \"git push caf\u{e9}",
+            "subprocess.run(\"git push caf\u{e9}",
+            "x = \"gh pr merge \u{65e5}\\\u{65e5}",
+            "y = '''git push \u{20ac}",
+            "y = \"\"\"gh pr merge \u{20ac}\\",
+            "run(`gh pr merge \u{e9}",
+            "z = \"\\",
+            "a = `${b.replace(/`\u{e9}",
+        ];
+        for tail in tails {
+            for ext in ["a.py", "a.js", "a.sh", "a"] {
+                for end in ["", "\n", "\nprint(1)\n"] {
+                    let _ = landing(Path::new(ext), &format!("import os\n{tail}{end}"));
+                }
+            }
+        }
     }
 
     #[test]
@@ -2058,6 +2142,8 @@ mod landing_tests {
         assert!(lands("a.py", "\"\"\"Merging (mergePullRequest) is left to a maintainer.\"\"\"\nprint(1)\n").is_empty());
         assert!(lands("a.py", "p.add_argument(\"--mode\", choices=[\"comment\", \"--approve\"])\n").is_empty());
         assert!(lands("a.py", "q = queue.Queue(); q.put(v)\ns = requests.get(f\"https://x/repos/o/r/pulls/{n}/merge\")\n").is_empty());
+        assert!(lands("a.py", "from helpers import show_command\nshow_command(\"git push origin main\")\n").is_empty());
+        assert!(lands("a.py", "def run(msg):\n    x = 1\n    y = 2\n    z = 3\n    w = 4\n    v = 5\n    u = 6\n    t = 7\n    print(msg)\nrun(\"gh pr merge must be done by a maintainer\")\n").is_empty());
         assert!(lands("a.py", "pr_stats = pd.DataFrame(rows)\npr_frame = pr_stats.merge(pd.DataFrame(), how=\"left\")\n").is_empty());
         assert!(lands("a.py", "def run(msg):\n    print(msg)\nrun(\"gh pr merge must be done by a maintainer\")\n").is_empty());
         assert!(lands("a.py", "HELP_COMMAND = \"git push is never run here; a maintainer does it\"\n").is_empty());
