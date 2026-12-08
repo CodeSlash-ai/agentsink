@@ -362,19 +362,46 @@ pub fn checks_person(text: &str) -> bool {
         .is_match(text)
 }
 
-/// Does the condition insist that the needed job `job` succeeded?
+/// Does the condition insist that the needed job `job` succeeded? Only a requirement of its own
+/// counts (`... && needs.job.result == 'success'`): inside an `||` another branch can let the
+/// job run without it.
 pub fn requires_success(cond: &str, job: &str) -> bool {
-    cond.contains(".result") && rx!(r"needs\.([\w-]+)\.result\s*==\s*'success'").find_all(cond).iter().any(|m| m.get(1).map(|j| j.eq_ignore_ascii_case(job)).unwrap_or(false))
+    if !cond.contains(".result") {
+        return false;
+    }
+    let b = body(cond);
+    split_top(strip_parens(&b), "&&").iter().any(|part| {
+        rx!(r"^needs\.([\w-]+)\.result\s*==\s*'success'$").find(strip_parens(part)).and_then(|m| m.get(1)).map(|j| j.eq_ignore_ascii_case(job)).unwrap_or(false)
+    })
 }
 
-/// Does it also go on when that job was skipped?
-pub fn accepts_skipped(cond: &str, job: &str) -> bool {
-    rx!(r"needs\.([\w-]+)\.result\s*==\s*'skipped'").find_all(cond).iter().any(|m| m.get(1).map(|j| j.eq_ignore_ascii_case(job)).unwrap_or(false))
+/// Does the condition make the job wait for `job` alone to finish, whether it succeeded or was
+/// skipped (`... && (needs.job.result == 'success' || needs.job.result == 'skipped')`)? Enough
+/// to pass on an approval that `job` waits for, since `job` is skipped only for people who need none.
+pub fn waits_for(cond: &str, job: &str) -> bool {
+    if !cond.contains(".result") {
+        return false;
+    }
+    let b = body(cond);
+    split_top(strip_parens(&b), "&&").iter().any(|part| {
+        let ors = split_top(strip_parens(part), "||");
+        let mut success = false;
+        let all = ors.iter().all(|o| match rx!(r"^needs\.([\w-]+)\.result\s*==\s*'(success|skipped)'$").find(strip_parens(o)) {
+            Some(m) if m.get(1).map(|j| j.eq_ignore_ascii_case(job)).unwrap_or(false) => {
+                success |= m.get(2) == Some("success");
+                true
+            }
+            _ => false,
+        });
+        all && success
+    })
 }
 
-/// The name of an environment that, by its name, is there to hold runs for a reviewer's approval
-/// (`external-contributor`, `manual-approval`, `codex-review`). The name may sit in an expression.
-pub fn approval_environment(value: &str) -> Option<String> {
+/// The name of an environment that is there to hold runs for a reviewer's approval: one named for
+/// that (`external-contributor`, `manual-approval`), or any environment of a job that is itself
+/// named for approving. The name may sit in an expression. An environment named after what the
+/// job does (`pr-review`, `preview`) says nothing about approval.
+pub fn approval_environment(value: &str, job: &str) -> Option<String> {
     if value.is_empty() {
         return None;
     }
@@ -383,7 +410,12 @@ pub fn approval_environment(value: &str) -> Option<String> {
     } else {
         vec![value.trim().to_string()]
     };
-    names.into_iter().find(|n| !is_external(n) && rx!(r"(?i)extern|approv|review|fork|contributor|untrusted|manual|gate").is_match(n) && rx!(r"^[\w .-]+$").is_match(n))
+    let approving_job = rx!(r"(?i)(?:^|[_-])approv").is_match(job);
+    names.into_iter().find(|n| {
+        !is_external(n)
+            && rx!(r"^[\w .-]+$").is_match(n)
+            && (approving_job || rx!(r"(?i)(?:^|[\s_.-])(?:external|approv\w*|forks?|contributors?|untrusted|manual)(?:$|[\s_.-])").is_match(n))
+    })
 }
 
 pub fn soft_gate(cond: &str) -> Option<String> {

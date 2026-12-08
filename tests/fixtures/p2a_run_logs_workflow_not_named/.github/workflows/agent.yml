@@ -1,0 +1,20 @@
+name: Look at the last failure
+on:
+  schedule:
+    - cron: "0 6 * * *"
+permissions:
+  contents: write
+  issues: write
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          run_id=$(gh run list --status failure --limit 1 --json databaseId --jq '.[0].databaseId')
+          gh run view "$run_id" --log-failed > failed.log
+          claude -p "Find out why it failed. The log is in failed.log" --allowedTools "Bash,Read,Edit"

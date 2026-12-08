@@ -763,5 +763,39 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "p2a_needs_either_job_succeeded": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_environment_named_for_the_job": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_approval_job_before_agent": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_script_subcommands_hand_off": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_script_subcommand_without_hand_off": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_run_logs_workflow_not_named": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

@@ -167,7 +167,6 @@ pub struct Analyzer {
     pub origin: Cell<usize>,
     pub index: scripts::Index,
     pub follow_scripts: bool,
-    wf_names: RefCell<Option<std::rc::Rc<Vec<(String, String, bool)>>>>,
 }
 
 fn canon(p: &Path) -> PathBuf {
@@ -333,7 +332,6 @@ impl Analyzer {
             origin: Cell::new(0),
             index: scripts::Index::new(roots),
             follow_scripts: true,
-            wf_names: RefCell::new(None),
         }
     }
 
@@ -556,20 +554,34 @@ impl Analyzer {
 
     /// Workflows of this repository: display name, file name, and whether someone without write
     /// access can start one (by opening an issue or a pull request, or commenting).
-    fn workflow_names(&self) -> std::rc::Rc<Vec<(String, String, bool)>> {
-        if let Some(hit) = self.wf_names.borrow().as_ref() {
-            return hit.clone();
-        }
-        let mut out = Vec::new();
-        for path in self.workflow_files() {
-            let Some(wf) = load_shared(&path) else { continue };
-            let open = triggers_of(&wf).iter().any(|(k, _)| expr::is_external(k) && k != "workflow_run" && k != "repository_dispatch");
-            let file = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-            out.push((wf.get("name").text().trim().to_string(), file, open));
-        }
-        let out = std::rc::Rc::new(out);
-        *self.wf_names.borrow_mut() = Some(out.clone());
-        out
+    fn workflow_names(&self) -> std::sync::Arc<Vec<(String, String, bool)>> {
+        static NAMES: crate::cache::Shared<PathBuf, std::sync::Arc<Vec<(String, String, bool)>>> = crate::cache::Shared::new();
+        NAMES.get_or(&self.root, || {
+            let mut out = Vec::new();
+            for path in self.workflow_files() {
+                // read as text: the name and the triggers sit at the top level of the file
+                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                let name = rx!(r#"(?m)^name:\s*["']?([^"'\n#]+?)["']?\s*(?:#.*)?$"#).find(&text).and_then(|m| m.get(1)).unwrap_or("").trim().to_string();
+                let mut on = String::new();
+                let mut inside = false;
+                for line in text.lines() {
+                    if rx!(r#"^["']?on["']?\s*:"#).is_match(line) {
+                        inside = true;
+                        on.push_str(line);
+                    } else if inside {
+                        if !line.is_empty() && !line.starts_with(char::is_whitespace) && !line.starts_with('#') {
+                            break;
+                        }
+                        on.push('\n');
+                        on.push_str(line);
+                    }
+                }
+                let open = rx!(r"\b(?:issues|issue_comment|pull_request|pull_request_target|pull_request_review|pull_request_review_comment|discussion|discussion_comment)\b").is_match(&on);
+                let file = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                out.push((name, file, open));
+            }
+            std::sync::Arc::new(out)
+        })
     }
 
     /// The workflow whose runs a job reads the logs of, when the job names it: `Some((open, name))`,
@@ -1275,8 +1287,28 @@ impl Analyzer {
             secrets.extend(cs.iter().cloned());
         }
         let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone(), text: strings.join("\n") };
-        let reads_runs = strings.iter().any(|s| (s.contains("run") || s.contains("log")) && rx!(r"(?i)\bgh\s+run\s+(?:view|list|download)\b|actions/runs\b|\blogs?\b").is_match(s));
-        let run_logs = if reads_runs { self.named_runs(&strings) } else { None };
+        // run logs the job reads, or sends an agent to read: which workflow's? Its name is looked
+        // for where a name can stand: the command, a variable, a matrix value, the prompt (not in
+        // the names of steps, which can say anything)
+        let reads_runs = strings.iter().any(|s| {
+            (s.contains("gh run") && rx!(r"\bgh\s+run\s+(?:view|list|download)\b").is_match(s))
+                || s.contains("actions/runs")
+                || (s.contains("log") && s.contains("workflow") && rx!(r"(?i)\blogs?\b").is_match(s) && rx!(r"(?i)\bruns?\b").is_match(s))
+        });
+        let run_logs = if reads_runs {
+            let mut places: Vec<&str> = Vec::new();
+            wf.get("env").strings(&mut places);
+            job.get("env").strings(&mut places);
+            job.get("strategy").strings(&mut places);
+            for st in job.get("steps").as_seq().map(|l| l.iter().collect::<Vec<_>>()).unwrap_or_default() {
+                for key in ["env", "with", "run"] {
+                    st.get(key).strings(&mut places);
+                }
+            }
+            self.named_runs(&places)
+        } else {
+            None
+        };
         let cond = job.get("if").text();
         let tset = trigger_set(&base.triggers);
         let mut gated = base.gated.clone();
@@ -1286,7 +1318,7 @@ impl Analyzer {
         let runs_anyway = rx!(r"always\(\)|cancelled\(\)|failure\(\)").is_match(cond);
         let insists = |n: &str| expr::requires_success(cond, n);
         for n in needs_of(job) {
-            if !runs_anyway || (insists(&n) && !expr::accepts_skipped(cond, &n)) {
+            if !runs_anyway || insists(&n) {
                 if let Some(g) = st.job_gates.get(&n.to_lowercase()) {
                     gated.extend(g.iter().cloned());
                 }
@@ -1330,11 +1362,11 @@ impl Analyzer {
             // the environment is set up that way (its rules are not in the repository)
             let env = job.get("environment");
             let name = if env.as_map().is_some() { env.get("name").text() } else { env.text() };
-            cx.soft = expr::approval_environment(name).map(|n| format!("environment `{n}`"));
+            cx.soft = expr::approval_environment(name, jid).map(|n| format!("environment `{n}`"));
         }
         if cx.soft.is_none() {
             // a job this one needs went past such a check, and this one is skipped when that one is
-            cx.soft = needs_of(job).into_iter().filter(|n| !runs_anyway || insists(n)).find_map(|n| st.job_soft.get(&n.to_lowercase()).cloned());
+            cx.soft = needs_of(job).into_iter().filter(|n| !runs_anyway || insists(n) || expr::waits_for(cond, n)).find_map(|n| st.job_soft.get(&n.to_lowercase()).cloned());
         }
         if let Some(soft) = &cx.soft {
             st.job_soft.insert(jid.to_lowercase(), soft.clone());

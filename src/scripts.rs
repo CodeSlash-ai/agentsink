@@ -1054,7 +1054,7 @@ fn script_local(name: &str) -> bool {
 /// from its first argument (`case "$1" in prepare) ...;; publish) ...;; esac`) is several
 /// programs in one file, and a job that calls `script.sh publish` runs none of what `prepare`
 /// does. The other branches, and the functions only they reach, are blanked out line for line.
-/// None when the script does not branch on its first argument or `sub` is not one of its branches.
+/// None when the script does not branch on its first argument.
 fn only_subcommand(text: &str, sub: &str) -> Option<String> {
     let lines: Vec<&str> = text.split('\n').collect();
     let start = lines.iter().position(|l| rx!(r#"^case\s+"?\$\{?1(?::-[^}"]*)?\}?"?\s+in\b"#).is_match(l))?;
@@ -1075,10 +1075,14 @@ fn only_subcommand(text: &str, sub: &str) -> Option<String> {
         branches.push((labels, i, j.min(end - 1)));
         i = j + 1;
     }
-    let chosen = branches.iter().position(|(labels, _, _)| labels.iter().any(|l| l == sub))?;
+    if branches.is_empty() {
+        return None;
+    }
+    // a word that is none of the branches runs the catch-all branch, or nothing
+    let chosen = branches.iter().position(|(labels, _, _)| labels.iter().any(|l| l == sub)).or_else(|| branches.iter().position(|(labels, _, _)| labels.iter().any(|l| l == "*")));
     let mut keep = vec![true; lines.len()];
     for (n, (_, a, b)) in branches.iter().enumerate() {
-        if n != chosen {
+        if Some(n) != chosen {
             keep[*a..=*b].iter_mut().for_each(|k| *k = false);
         }
     }
@@ -1145,9 +1149,14 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
     // The same script called again from the same job with the same tainted inputs gives the same
     // answer: build workflows call one helper dozens of times. Only the inputs it can name count.
     let reach = reach_of(path, &host.an.index);
+    // Files one subcommand left for the next (`script.sh prepare`, then `script.sh run` in the
+    // same job): named by the script's own variables, so they mean something only to it.
+    let mine = format!("\u{1}{rel}\u{1}");
+    let handed: Vec<(String, Vec<Taint>)> =
+        if sub.is_some() { files.iter().filter(|(k, _)| k.starts_with(&mine)).map(|(k, v)| (k[mine.len()..].to_string(), v.clone())).collect() } else { Vec::new() };
     // A script that did nothing worth reporting when nothing it can name was tainted, and that
     // never asked what started the job, does nothing in any other job either.
-    let quiet_in = env.iter().chain(files.iter()).all(|(k, ts)| ts.is_empty() || !reach.names(k));
+    let quiet_in = handed.is_empty() && env.iter().chain(files.iter()).all(|(k, ts)| ts.is_empty() || !reach.names(k));
     let quiet_key = (path.to_path_buf(), format!("{}|{}|{:?}|{}", host.stack.len(), host.workdir, host.cx.action_dir, sub.unwrap_or("")));
     // What following costs is counted per workflow, the same whether the answer is worked out
     // here or remembered (a remembered answer carries its cost), so that where the budget runs
@@ -1180,7 +1189,8 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
     let key = (
         path.to_path_buf(),
         format!(
-            "{}|{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}",
+            "{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}",
+            handed.iter().map(|(k, v)| format!("{k}={}", one_signature(v))).collect::<Vec<_>>().join(";"),
             sub.unwrap_or(""),
             host.cx.triggers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
             host.cx.unknown_caller,
@@ -1221,13 +1231,19 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
             for (k, v) in files.iter().filter(|(k, _)| reach.names(k) && !script_local(k)) {
                 named.insert(k.clone(), v.clone());
             }
+            for (k, v) in &handed {
+                named.insert(k.clone(), v.clone());
+            }
             let before: Vec<(String, String)> = named.iter().map(|(k, v)| (k.clone(), one_signature(v))).collect();
             let mut res = shell::analyze(&text, &|off| off + 1, &env, host, rel, &named);
             // keep only the files this run wrote or changed: the rest belong to this caller alone
             let mut wrote: TMap = OMap::new();
             for (k, v) in res.files.iter() {
-                if !script_local(k) && !before.iter().any(|(bk, bs)| bk == k && *bs == one_signature(v)) {
+                let changed = !before.iter().any(|(bk, bs)| bk == k && *bs == one_signature(v));
+                if !script_local(k) && changed {
                     wrote.insert(k.clone(), v.clone());
+                } else if sub.is_some() && changed && !k.starts_with('-') && !k.starts_with('\u{0}') && !k.starts_with('\u{1}') {
+                    wrote.insert(format!("{mine}{k}"), v.clone());
                 }
             }
             res.files = wrote;
