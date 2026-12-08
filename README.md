@@ -423,10 +423,11 @@ What is not there yet:
   claude-code-action checks on issue, pull request, comment and review events and, on
   `workflow_run`, also whoever started the earlier run, but not on `repository_dispatch`; opencode
   checks on issue, pull request, comment and review events only. On `workflow_run` that check
-  vouches for what the earlier run itself carries: its event fields, logs and artifacts, and a
-  checkout of its own head (`github.event.workflow_run.head_*`, directly or through an `env:`
-  variable set to it). A pull request found another way (a number in an artifact, `gh pr view`, a
-  lookup job's output) and text fetched from it, such as comments, stay open.
+  vouches for what the earlier run itself carries: its event fields, its artifacts, logs the
+  action is told to read, and a checkout of its own head (`github.event.workflow_run.head_*`,
+  directly or through an `env:` variable set to it). Text a step fetches (comments, logs downloaded
+  with `gh run view`) and a pull request found another way (a number in an artifact, `gh pr view`,
+  a lookup job's output) stay open.
 - A condition on an output of another job that checks who is asking (an allow-list, a permission
   lookup) is treated like a home-made authorisation job.
 - An agent whose tools are limited to an allow-list, or that runs read-only, drops one level.
