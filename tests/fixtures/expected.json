@@ -1122,5 +1122,29 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "p2a_run_head_checkout_agent": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_run_head_checkout_same_repo": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_run_logs_agent_no_repo_check": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_run_logs_agent_same_repo": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_run_logs_agent_scheduled_run": {
+    "vulnerable": false,
+    "rules": []
   }
 }

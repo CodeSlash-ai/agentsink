@@ -1,0 +1,36 @@
+name: Mend bot branches
+
+on:
+  workflow_run:
+    workflows: ["Checks"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  mend:
+    # trusts the branch name alone: a fork can name its branch the same way
+    if: >-
+      github.event.workflow_run.conclusion == 'failure'
+      && startsWith(github.event.workflow_run.head_branch, 'bot/task-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.MEND_BOT_PAT }}
+      - name: Save the failed logs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: gh run view "$RUN" --log-failed > /tmp/failed.log
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_args: |
+            --allowedTools Bash,Read,Edit,Write
+          prompt: |
+            The checks failed. The failed logs are in /tmp/failed.log. Fix the cause.

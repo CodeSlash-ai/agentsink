@@ -251,6 +251,9 @@ The action above takes the same file as its `baseline` input.
 - A pull request's own files. After `gh pr checkout`, or `actions/checkout` with the pull request's
   ref, on a trigger that carries secrets, an agent working in that folder reads files the pull
   request's author wrote (code, `AGENTS.md`, `CLAUDE.md`, prompt files) as if they were instructions.
+  On `workflow_run`, a checkout of the triggering run's head counts too when it is worked out at run
+  time: a `repository:` chosen by an expression, a ref or repository named for a head
+  (`HEAD_SHA`, `head_repo`), or `allow-unsafe-pr-checkout` switched on.
 - Scripts a step calls (`./scripts/triage.sh "$TITLE"`, `python3 .github/scripts/review.py`,
   `node scripts/ask.mjs`, `python -m tools.review`). Shell scripts are read like a `run:` block, with
   the arguments and environment they are given. Python and JavaScript are summarised: does the file,
@@ -258,6 +261,10 @@ The action above takes the same file as its `baseline` input.
   arguments, standard input or event data does it read. The finding points into the script.
 - What a called program does with a model's answer: writes it to a step output (followed onward), or
   interpolates it into a shell command (`execSync`, `os.system`, `subprocess` with a shell).
+- A program that starts no agent but reads an agent's answer (an environment variable, its
+  arguments, standard input) and approves or merges a pull request or pushes commits: the answer
+  decides what it does (AWI003). High when the step hands the program a credential of its own that
+  it reads, a secret other than `GITHUB_TOKEN` and model keys or a token a step minted.
 - Agent frameworks that are handed tools (agno, CrewAI, AutoGen, smolagents, LangGraph and similar),
   and models called over HTTP from a `run:` step or a script, including providers such as Groq,
   DeepSeek, Mistral, OpenRouter and GitHub Models.
@@ -400,7 +407,13 @@ What is not there yet:
 - A check on the commenter does not clear a pull request's files, which its author wrote: the
   finding drops one level and says so. A check on the pull request's author clears it.
 - A same-repository check on `workflow_run` (`workflow_run.head_repository.full_name ==
-  github.repository`) counts as a not-a-fork check.
+  github.repository`, or `== github.event.workflow_run.repository.full_name`) counts as a
+  not-a-fork check, and so does `workflow_run.event` being `push`, `schedule` or `workflow_dispatch`.
+  A check on the branch name alone (`startsWith(workflow_run.head_branch, 'bot/')`) does not: a fork
+  can name its branch the same way.
+- claude-code-action and opencode check who started the run only on issue, pull request, comment
+  and review events. On `workflow_run` and `repository_dispatch` that check is not counted, and a
+  path into the agent is not lowered as "only for a commenter with write access".
 - A condition on an output of another job that checks who is asking (an allow-list, a permission
   lookup) is treated like a home-made authorisation job.
 - An agent whose tools are limited to an allow-list, or that runs read-only, drops one level.
@@ -456,6 +469,8 @@ that copies the author's association into an output or the prompt and names no r
   script, a Makefile target, a path built at run time, a JavaScript action's `dist/index.js`) is not read.
 - Python and JavaScript are summarised, not traced: when a program starts an agent and also reads a
   tainted input, the scanner assumes the two are connected and marks the finding medium confidence.
+  Likewise a program that reads an agent's answer and somewhere approves, merges or pushes is
+  assumed to let the answer decide that, also when it only uses the answer for a comment.
 - A called shell script is given every tainted variable of the calling step, exported or not.
 - Shell reading is line-based. It does not understand functions or loops over data.
 - Issues listed from another repository (`--repo "$OTHER"`) are not assumed to be open to outsiders.

@@ -32,6 +32,7 @@ const RUN_LOGS: &str = "logs of earlier workflow runs";
 const RUN_LOGS_OPEN: &str = "logs of workflow runs an outsider can start";
 const TOLD: &str = "issue or pull request text the agent fetches itself";
 const POINTED: &str = "issue or pull request the agent is pointed at by number";
+const READ_BY_ACTION: &str = "issue, pull request or comment text read by the action";
 
 const FIX_AGENT: &str = "Keep outsiders away from this agent: gate the job on `author_association` being OWNER, MEMBER or COLLABORATOR, or remove the agent's tools, secrets and write permissions and treat what it returns as untrusted.";
 const FIX_CODE: &str = "Never execute model output. Pass it through `env:` and use it as a quoted \"$VAR\" argument, and check it against a fixed allow-list first.";
@@ -1687,9 +1688,17 @@ impl Analyzer {
     /// (code comments, CLAUDE.md, AGENTS.md and the like) as if they were instructions.
     fn untrusted_checkout(&self, st: &Y, cx: &Ctx, guard: &Option<String>, ln: usize) -> Option<Taint> {
         let uses = st.get("uses").text().to_lowercase();
+        let mut after_run = false;
         let how = if uses.starts_with("actions/checkout") {
             let with = format!("{} {}", st.get("with").get("ref").text(), st.get("with").get("repository").text());
-            rx!(r"pull_request\.head\.|refs/pull/|github\.head_ref|workflow_run\.head_|merge_commit_sha").is_match(&with).then_some("actions/checkout with the pull request's ref")
+            if rx!(r"pull_request\.head\.|refs/pull/|github\.head_ref|workflow_run\.head_|merge_commit_sha").is_match(&with) {
+                Some("actions/checkout with the pull request's ref")
+            } else if cx.triggers.contains("workflow_run") && self.run_head_checkout(st) {
+                after_run = true;
+                Some("actions/checkout of the head of the run that triggered this workflow")
+            } else {
+                None
+            }
         } else {
             let run = st.get("run").text();
             (run.contains("pr checkout") || run.contains("pull/") || run.contains("FETCH_HEAD") || (run.contains("gh") && run.contains("checkout")) || (run.contains("git fetch") && run.contains("HEAD_")) || run.contains("PR_SHA") || run.contains("PR_REF") || run.contains("PR_HEAD"))
@@ -1709,7 +1718,11 @@ impl Analyzer {
         if !cx.unknown_caller && cx.triggers.iter().all(|(k, _)| !expr::is_external(k) || expr::FORK_LIMITED.contains(&k.as_str())) {
             return None;
         }
-        let text = format!("{how} puts files written by the pull request's author in the workspace");
+        let text = if after_run {
+            format!("{how}, which a pull request from a fork can start, puts files written by that pull request's author in the workspace")
+        } else {
+            format!("{how} puts files written by the pull request's author in the workspace")
+        };
         // a check on who commented says nothing about who wrote the files
         let mut as_author = cx.clone();
         as_author.gated = cx.gated_author.clone();
@@ -1719,8 +1732,34 @@ impl Analyzer {
         }
         let guard = if vouched { guard.clone() } else { None };
         let mut t = self.event_taint(PR_FILES, text, &as_author, &guard, &cx.file, ln)?;
-        t.events.retain(|e| !expr::FORK_LIMITED.contains(&e.as_str()));
+        t.events.retain(|e| !expr::FORK_LIMITED.contains(&e.as_str()) && (!after_run || e == "workflow_run"));
         (!t.events.is_empty()).then_some(t)
+    }
+
+    /// In a `workflow_run` workflow, does this checkout take the head of the run that triggered it,
+    /// worked out at run time rather than written as `github.event.workflow_run.head_*`? Signs: the
+    /// repository is chosen at run time (only a fork's head lives in another repository); the ref
+    /// or the repository is a value named for a pull request's head (`env.HEAD_SHA`,
+    /// `needs.x.outputs.head_repo`: the name is read, not what the variable was set to); or the
+    /// step opts into checking out a fork's pull request (`allow-unsafe-pr-checkout`, which
+    /// actions/checkout otherwise refuses).
+    fn run_head_checkout(&self, st: &Y) -> bool {
+        let with = st.get("with");
+        let unsafe_ok = with.get("allow-unsafe-pr-checkout").text().trim().to_lowercase();
+        // an opt-in written for other events (`github.event_name == 'pull_request_target'`) is off here
+        let other_event = unsafe_ok.contains("event_name") && !unsafe_ok.contains("workflow_run");
+        if !unsafe_ok.is_empty() && unsafe_ok != "false" && !other_event {
+            return true;
+        }
+        let headish = rx!(r"(?i)head[_-]?(?:repo|repository|sha|ref|branch)\b|\bpr[_-]?(?:repo|sha|ref|head|branch)\b|\bfork");
+        let repo = with.get("repository").text();
+        let refv = with.get("ref").text();
+        if headish.is_match(repo) || headish.is_match(refv) {
+            return true;
+        }
+        // `repository: ${{ env.X }}` or `${{ needs.a.outputs.b }}`: anything but this repository
+        let fixed = rx!(r"^\s*\$\{\{\s*github\.repository\s*\}\}\s*$|^[\w.-]+/[\w.-]+$");
+        !repo.trim().is_empty() && repo.contains("${{") && !fixed.is_match(repo)
     }
 
     /// The checkout's files as an agent step sees them: the step's own gate clears them only when
@@ -2007,7 +2046,7 @@ impl Analyzer {
         }
         if spec.implicit_context {
             let text = format!("{} reads the triggering issue, pull request or comment itself", spec.name);
-            if let Some(t) = self.event_taint("issue, pull request or comment text read by the action", text, cx, &gate, &cx.file, ln) {
+            if let Some(t) = self.event_taint(READ_BY_ACTION, text, cx, &gate, &cx.file, ln) {
                 fed.push(vec![t]);
             }
         }
@@ -2025,10 +2064,20 @@ impl Analyzer {
         }
         // The action's own check is on whoever started the run. Issues read off a list were written
         // by whoever opened them, and a run on a timer has nobody to check.
+        // So does a run another workflow's run or a dispatch started: claude-code-action and
+        // opencode check the person only on issue, pull request, comment and review events, and
+        // on `workflow_run` the files and logs it is handed are the earlier run's, whoever started
+        // it. (Such a run has no triggering item for the action to read by itself: that way in is
+        // left as it was.)
         if guard.is_none() {
             if let Some(own) = spec.gate(with) {
+                let event_only = matches!(spec.kind, specs::Kind::Claude | specs::Kind::OpenCode);
                 for t in taints.iter_mut() {
-                    if t.guard.as_deref() == Some(own.as_str()) && !t.events.is_empty() && t.events.iter().all(|e| e == "stored") {
+                    if t.guard.as_deref() == Some(own.as_str())
+                        && (t.source != READ_BY_ACTION || t.events.iter().all(|e| e == "stored"))
+                        && !t.events.is_empty()
+                        && t.events.iter().all(|e| e == "stored" || (event_only && !actor_checked(e)))
+                    {
                         t.guard = None;
                     }
                 }
@@ -2045,10 +2094,11 @@ impl Analyzer {
                     t.guard = Some(own.clone());
                 }
             }
-            // what is left open is the author's text on runs a checked commenter started
-            let open: Vec<&Taint> = taints.iter().filter(|t| t.guard.is_none()).collect();
+            // what is left open is the author's text on runs a checked commenter started (text a
+            // dispatch carries, which takes a write token to send, is graded down on its own)
+            let open: Vec<&Taint> = taints.iter().filter(|t| t.guard.is_none() && !t.events.iter().all(|e| e == "repository_dispatch")).collect();
             behind_commenter = !open.is_empty()
-                && open.iter().all(|t| (t.source == FETCHED || t.source == PR_FILES) && !t.events.is_empty() && !t.events.is_subset(&cx.gated) && t.events.iter().all(|e| e != "stored"));
+                && open.iter().all(|t| (t.source == FETCHED || t.source == PR_FILES) && !t.events.is_empty() && !t.events.is_subset(&cx.gated) && t.events.iter().all(|e| e != "stored" && e != "workflow_run"));
         }
         if tools {
             let mut notes = jc.notes();
@@ -2661,6 +2711,12 @@ impl<'a> shell::Host for RunHost<'a> {
         }
         scripts::follow(self, text, line, vars, files, here)
     }
+}
+
+/// Is this an event on which an agent action's check of who started the run means anything? Not
+/// on a run that another run, a dispatch or a timer started (`stored`: read later by such a job).
+fn actor_checked(event: &str) -> bool {
+    !matches!(event, "workflow_run" | "repository_dispatch" | "stored" | "schedule" | "push" | "workflow_dispatch")
 }
 
 /// Variables of a step's `env:` that carry a credential of the repository's own: a secret that is

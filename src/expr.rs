@@ -185,7 +185,12 @@ fn atom_trusted(atom: &str, commenters: bool) -> bool {
         return true;
     }
     // the run that finished came from a branch of this repository, not from a fork
-    if rx!(r"workflow_run\.head_repository\.full_name\s*==\s*github\.repository|github\.repository\s*==\s*github\.event\.workflow_run\.head_repository\.full_name")
+    // (the repository the run belongs to, `github.event.workflow_run.repository.full_name` or
+    // `github.event.repository.full_name`, is this one too)
+    if rx!(concat!(
+        r"workflow_run\.head_repository\.full_name\s*==\s*github\.(?:event\.(?:workflow_run\.)?repository\.full_name|repository)\b",
+        r"|github\.(?:event\.(?:workflow_run\.)?repository\.full_name|repository)\s*==\s*github\.event\.workflow_run\.head_repository\.full_name"
+    ))
         .is_match(&low)
     {
         return true;
@@ -195,8 +200,9 @@ fn atom_trusted(atom: &str, commenters: bool) -> bool {
     {
         return true;
     }
-    // a private repository has no outsiders; a run that a push started was not started from a fork
-    if rx!(r"^github\.event\.repository\.private(?:\s*==\s*true)?$|workflow_run\.event\s*==\s*'push'").is_match(&low) {
+    // a private repository has no outsiders; a run that a push, a timer or a maintainer's dispatch
+    // started was not started from a fork
+    if rx!(r"^github\.event\.repository\.private(?:\s*==\s*true)?$|workflow_run\.event\s*==\s*'(?:push|schedule|workflow_dispatch)'").is_match(&low) {
         return true;
     }
     rx!(r"head\.repo\.fork\s*==\s*false").is_match(&low)
