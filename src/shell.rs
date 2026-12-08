@@ -277,9 +277,13 @@ fn redirect_targets(text: &str) -> Vec<String> {
     if !text.contains('>') && !text.contains("tee") {
         return Vec::new();
     }
-    rx!(r#"(?<![0-9&>])>{1,2}\s*"?([\w./${}-]+)"?|\|\s*tee\s+(?:-a\s+)?"?([\w./${}-]+)"?"#)
+    // `2>file`, `>&2` and the second `>` of `>>` are not the start of a redirect to a file; checked
+    // by hand, because a look-behind would put every line through the slower matcher
+    let b = text.as_bytes();
+    rx!(r#">{1,2}\s*"?([\w./${}-]+)"?|\|\s*tee\s+(?:-a\s+)?"?([\w./${}-]+)"?"#)
         .find_all(text)
         .iter()
+        .filter(|m| !(b[m.start] == b'>' && m.start > 0 && (b[m.start - 1].is_ascii_digit() || b[m.start - 1] == b'&' || b[m.start - 1] == b'>')))
         .filter_map(|m| m.first_group().map(|s| s.to_string()))
         .collect()
 }

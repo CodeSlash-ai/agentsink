@@ -508,11 +508,9 @@ fn file_words(path: &Path) -> Arc<FileWords> {
 
 fn file_words_uncached(path: &Path) -> Arc<FileWords> {
     let text = read(path).unwrap_or_default();
-    let words = text
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_string())
-        .collect();
+    // each distinct word is copied once: most words in a script repeat many times
+    let distinct: std::collections::HashSet<&str> = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+    let words = distinct.into_iter().map(|w| w.to_string()).collect();
     let mut names: Vec<String> = script_tokens(&text).iter().map(|(_, _, t)| t.rsplit('/').next().unwrap_or(t).to_string()).collect();
     names.sort();
     names.dedup();
@@ -631,6 +629,9 @@ fn held_vars(text: &str) -> Vec<String> {
     for _ in 0..4 {
         let before = held.len();
         for l in &lines {
+            if !l.contains('=') {
+                continue;
+            }
             let Some(m) = assign.find(l) else { continue };
             let name = m.get(1).unwrap_or("").to_string();
             if held.contains(&name) {
@@ -694,8 +695,12 @@ fn answer_executed(text: &str) -> Option<(usize, String)> {
         r"|\bsubprocess\.(?:run|call|Popen|check_output|check_call|getoutput)\(|\bcommands\.getoutput\("
     ));
     let lines: Vec<&str> = text.lines().collect();
-    let held = held_vars(text);
+    let mut held: Option<Vec<String>> = None;
     for (i, l) in lines.iter().enumerate() {
+        // every way of running a command the pattern knows contains one of these words
+        if !["exec", "spawn", "system(", "popen(", "eval(", "Function(", "subprocess.", "getoutput("].iter().any(|w| l.contains(w)) {
+            continue;
+        }
         let Some(m) = runs.find(l) else { continue };
         let call = m.as_str().trim_end_matches('(').to_string();
         let args = &l[m.end..];
@@ -707,6 +712,7 @@ fn answer_executed(text: &str) -> Option<(usize, String)> {
             continue;
         }
         let code = outside_literals(args);
+        let held = held.get_or_insert_with(|| held_vars(text));
         if reply.is_match(&code) || held.iter().any(|h| word_in(&code, h)) {
             return Some((i + 1, call));
         }
