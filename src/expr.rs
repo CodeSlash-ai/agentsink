@@ -362,6 +362,30 @@ pub fn checks_person(text: &str) -> bool {
         .is_match(text)
 }
 
+/// Does the condition insist that the needed job `job` succeeded?
+pub fn requires_success(cond: &str, job: &str) -> bool {
+    cond.contains(".result") && rx!(r"needs\.([\w-]+)\.result\s*==\s*'success'").find_all(cond).iter().any(|m| m.get(1).map(|j| j.eq_ignore_ascii_case(job)).unwrap_or(false))
+}
+
+/// Does it also go on when that job was skipped?
+pub fn accepts_skipped(cond: &str, job: &str) -> bool {
+    rx!(r"needs\.([\w-]+)\.result\s*==\s*'skipped'").find_all(cond).iter().any(|m| m.get(1).map(|j| j.eq_ignore_ascii_case(job)).unwrap_or(false))
+}
+
+/// The name of an environment that, by its name, is there to hold runs for a reviewer's approval
+/// (`external-contributor`, `manual-approval`, `codex-review`). The name may sit in an expression.
+pub fn approval_environment(value: &str) -> Option<String> {
+    if value.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = if value.contains("${{") {
+        rx!(r"'([^']+)'").find_all(value).iter().filter_map(|m| m.get(1).map(|s| s.to_string())).collect()
+    } else {
+        vec![value.trim().to_string()]
+    };
+    names.into_iter().find(|n| !is_external(n) && rx!(r"(?i)extern|approv|review|fork|contributor|untrusted|manual|gate").is_match(n) && rx!(r"^[\w .-]+$").is_match(n))
+}
+
 pub fn soft_gate(cond: &str) -> Option<String> {
     rx!(concat!(
         r"(?i)(?:needs|steps)\.[\w-]+\.outputs\.[\w-]*(?:authoriz|allowed|permitted|trusted|is_maintainer|is_member|is_collaborator|has_permission|has_write|has_access|approved|should_run|qualified|eligible|can_run|safe_to_run|ok_to_test)[\w-]*",

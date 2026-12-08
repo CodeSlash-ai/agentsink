@@ -1,0 +1,17 @@
+name: Label new issues
+on:
+  issues:
+    types: [opened, edited]
+permissions:
+  contents: write
+  issues: write
+env:
+  ISSUE_NUMBER: ${{ github.event.issue.number }}
+jobs:
+  label:
+    if: contains(fromJSON('["OWNER","MEMBER"]'), github.event.issue.author_association)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          goose run --with-builtin "developer" --with-extension "GITHUB_PERSONAL_ACCESS_TOKEN=${{ secrets.BOT_PAT }} npx -y @modelcontextprotocol/server-github" --instructions "$HOME/bot/label.md"

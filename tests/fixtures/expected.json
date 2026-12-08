@@ -552,5 +552,216 @@
   "safe_fetch_then_action_on_issue": {
     "vulnerable": false,
     "rules": []
+  },
+  "safe_needs_success_of_checked_job": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_needs_skipped_also_runs": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_environment_for_approval": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_environment_plain": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_label_wanted_after_label_refused": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_label_refused_only": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_step_checks_same_repository": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_step_checks_nothing": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_claude_shell_and_writes_denied": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_claude_only_web_denied": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_claude_read_commands_only": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_claude_api_command_allowed": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_opencode_edits_and_shell_denied": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_opencode_shell_denied_only": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_codex_profile_reads_only": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_codex_profile_writes": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_program_codex_read_only": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_program_codex_workspace_write": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_scheduled_agent_without_gh": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_scheduled_agent_with_gh": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "p2a_script_subcommand_in_read_job": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_script_subcommand_in_write_job": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_run_logs_of_timer_workflow": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_run_logs_of_pull_request_workflow": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_group_redirect_around_json": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_group_redirect_without_text": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_event_file_jq_program": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_event_file_jq_numbers": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_api_text_in_file_for_agent": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_api_text_in_file_checked_agent": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_dependency_bot_picked_in_earlier_job": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "p2a_agent_with_github_mcp_server": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_agent_with_github_mcp_server_checked": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_program_unnamed_agent": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_program_runs_linter": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_own_agent_reads_discussions": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_own_agent_reads_changelog": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_checked_two_jobs_back": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

@@ -25,6 +25,8 @@ const COMMITS: &str = "commit messages of merged changes";
 const STORED: &str = "issues and pull requests anyone can open, read later by this job";
 const STORED_TITLES: &str = "titles of issues and pull requests anyone can open, listed by the agent";
 const ARTIFACT: &str = "artifacts of the run that triggered this workflow";
+const RUN_LOGS: &str = "logs of earlier workflow runs";
+const RUN_LOGS_OPEN: &str = "logs of workflow runs an outsider can start";
 const TOLD: &str = "issue or pull request text the agent fetches itself";
 const POINTED: &str = "issue or pull request the agent is pointed at by number";
 
@@ -51,6 +53,8 @@ pub struct JobCtx {
     pub writes: Vec<String>,
     pub implicit_perms: bool,
     pub secrets: BTreeSet<String>,
+    /// Everything the job's steps say, for finding the prompt files they render or point at.
+    pub text: String,
 }
 
 impl JobCtx {
@@ -111,6 +115,9 @@ pub struct Ctx {
     /// A label whose presence the job tests while its author can still change what is read
     /// (new commits, an edited body): the approval outlives what was approved.
     pub sticky_label: Option<String>,
+    /// The workflow whose run logs this job reads, when it names one, and whether an outsider
+    /// can start that workflow.
+    pub run_logs: Option<(bool, String)>,
 }
 
 /// What changes as steps run.
@@ -138,6 +145,8 @@ struct WfState {
     job_gates: HashMap<String, BTreeSet<String>>,
     /// Jobs whose own steps check who is asking.
     checkers: BTreeSet<String>,
+    /// Jobs that only run past a check the scanner cannot fully read, and what that check is.
+    job_soft: HashMap<String, String>,
 }
 
 pub struct Analyzer {
@@ -158,6 +167,7 @@ pub struct Analyzer {
     pub origin: Cell<usize>,
     pub index: scripts::Index,
     pub follow_scripts: bool,
+    wf_names: RefCell<Option<std::rc::Rc<Vec<(String, String, bool)>>>>,
 }
 
 fn canon(p: &Path) -> PathBuf {
@@ -323,6 +333,7 @@ impl Analyzer {
             origin: Cell::new(0),
             index: scripts::Index::new(roots),
             follow_scripts: true,
+            wf_names: RefCell::new(None),
         }
     }
 
@@ -526,6 +537,63 @@ impl Analyzer {
             }
         }
         out
+    }
+
+    /// Is the Codex permission profile `name` defined, in a configuration file kept in this
+    /// repository, as read-only with no network?
+    fn codex_profile(&self, name: &str) -> bool {
+        if !rx!(r"^[\w-]+$").is_match(name) {
+            return false;
+        }
+        [".github", ".codex", ".github/codex", ".github/workflows"].iter().any(|dir| {
+            let Ok(rd) = std::fs::read_dir(self.root.join(dir)) else { return false };
+            rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("toml")).take(20).any(|p| {
+                std::fs::metadata(&p).map(|m| m.len() < 100_000).unwrap_or(false)
+                    && std::fs::read_to_string(&p).map(|t| specs::codex_profile_read_only(&t, name)).unwrap_or(false)
+            })
+        })
+    }
+
+    /// Workflows of this repository: display name, file name, and whether someone without write
+    /// access can start one (by opening an issue or a pull request, or commenting).
+    fn workflow_names(&self) -> std::rc::Rc<Vec<(String, String, bool)>> {
+        if let Some(hit) = self.wf_names.borrow().as_ref() {
+            return hit.clone();
+        }
+        let mut out = Vec::new();
+        for path in self.workflow_files() {
+            let Some(wf) = load_shared(&path) else { continue };
+            let open = triggers_of(&wf).iter().any(|(k, _)| expr::is_external(k) && k != "workflow_run" && k != "repository_dispatch");
+            let file = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+            out.push((wf.get("name").text().trim().to_string(), file, open));
+        }
+        let out = std::rc::Rc::new(out);
+        *self.wf_names.borrow_mut() = Some(out.clone());
+        out
+    }
+
+    /// The workflow whose runs a job reads the logs of, when the job names it: `Some((open, name))`,
+    /// `open` when an outsider can start that workflow. None when no workflow is named.
+    fn named_runs(&self, strings: &[&str]) -> Option<(bool, String)> {
+        let names = self.workflow_names();
+        let mut hit: Option<(bool, String)> = None;
+        for s in strings {
+            for piece in s.split(|c| matches!(c, ',' | '\n' | '/' | '"' | '\'')) {
+                let piece = piece.trim();
+                if piece.len() < 2 || piece.len() > 80 {
+                    continue;
+                }
+                for (name, file, open) in names.iter() {
+                    if (piece == name && !name.is_empty()) || piece == file {
+                        if *open {
+                            return Some((true, name.clone()));
+                        }
+                        hit.get_or_insert((false, name.clone()));
+                    }
+                }
+            }
+        }
+        hit
     }
 
     pub fn over_budget(&self) -> bool {
@@ -785,7 +853,26 @@ impl Analyzer {
             let t = self.event_taint(FETCHED, how, &as_author, if vouched { guard } else { &None }, file, ln);
             // on a timer nobody triggers the job, but the item it reads was still written by anyone
             if t.is_none() && cx.triggers.contains("schedule") {
-                stored = Some(what);
+                if what == "gh run view --log" {
+                    // whose runs? Logs of a workflow only a timer or a maintainer starts hold no
+                    // outsider's text; logs of one a pull request or an issue starts do
+                    let (source, how) = match &cx.run_logs {
+                        Some((false, _)) => (None, String::new()),
+                        Some((true, name)) => (Some(RUN_LOGS_OPEN), format!("`{what}` reads the logs of `{name}` runs, which an outsider can start and fill")),
+                        None => (Some(RUN_LOGS), format!("`{what}` reads the logs of earlier runs, which hold whatever those runs printed")),
+                    };
+                    if let Some(source) = source {
+                        groups.push(vec![Taint {
+                            source: source.to_string(),
+                            events: ["stored".to_string()].into_iter().collect(),
+                            hops: vec![Hop { text: how, file: file.to_string(), line: ln }],
+                            via_agent: false,
+                            guard: None,
+                        }]);
+                    }
+                } else {
+                    stored = Some(what);
+                }
             }
             groups.extend(t.map(|t| vec![t]));
         }
@@ -839,6 +926,8 @@ impl Analyzer {
                 r"|mcp__github__(?:get_issue|get_issue_comments|issue_read|get_pull_request|pull_request_read|list_issues|search_issues)"
             ))
             .is_match(text);
+        // an agent started with a GitHub MCP server holds the same tools without the workflow naming them
+        let told = told || ((text.contains("server-github") || text.contains("github-mcp-server")) && rx!(r"@modelcontextprotocol/server-github\b|\bgithub-mcp-server\b|ghcr\.io/github/github-mcp-server").is_match(text));
         if told {
             let how = format!("{name} is told, or given the tools, to read the issue or pull request itself");
             let t = self.event_taint(TOLD, how, cx, gate, &cx.file, ln);
@@ -875,6 +964,22 @@ impl Analyzer {
                 via_agent: false,
                 guard: gate.clone(),
             });
+        }
+        // on a timer, an agent sent to read the logs of a workflow that outsiders can start
+        if let (true, Some((true, wf))) = (cx.triggers.contains("schedule") && !cx.triggers.iter().any(|(k, _)| expr::is_external(k)), &cx.run_logs) {
+            if text.contains("log") && rx!(r"(?i)\blogs?\b").is_match(text) && rx!(r"(?i)\bruns?\b|\bworkflow\b").is_match(text) {
+                return Some(Taint {
+                    source: RUN_LOGS.to_string(),
+                    events: ["stored".to_string()].into_iter().collect(),
+                    hops: vec![Hop {
+                        text: format!("{name} is sent to read the logs of `{wf}` runs, a workflow that an outsider can start and whose logs they can fill"),
+                        file: cx.file.clone(),
+                        line: ln,
+                    }],
+                    via_agent: false,
+                    guard: gate.clone(),
+                });
+            }
         }
         let pointed = text.contains("github.event")
             && rx!(r"github\.event\.(?:issue|pull_request)\.(?:number|html_url)|github\.event\.issue\.pull_request\.url|github\.event\.(?:comment|review)\.html_url").is_match(text);
@@ -953,6 +1058,10 @@ impl Analyzer {
         if t.source == FETCHED && !t.events.is_empty() && t.events.is_subset(&cx.gated) && sev == "high" && matches!(base, "critical") {
             sev = "medium";
         }
+        if t.source == RUN_LOGS {
+            sev = sev_shift(sev, -1);
+            notes.push("The text is the logs of earlier workflow runs: an outsider's words are in them only when one of those runs was started by a pull request or an issue and printed them.".to_string());
+        }
         if t.source == COMMITS {
             sev = sev_shift(sev, -2);
             notes.push("The text is commit messages of changes a maintainer merged: an outsider's words get in only through an accepted contribution.".to_string());
@@ -1009,7 +1118,11 @@ impl Analyzer {
                 sev = sev_shift(sev, -1);
             }
             confidence = "medium";
-            notes.push(format!("The job only runs when `{soft}` allows it. That looks like a home-made authorisation check; the scanner cannot tell who it lets through, so read it before trusting this result."));
+            if soft.starts_with("environment `") {
+                notes.push(format!("The job, or one it waits for, runs in the {soft}. If that environment requires reviewers, a maintainer approves each run before it starts; its protection rules are not in the repository, so check them."));
+            } else {
+                notes.push(format!("The job only runs when `{soft}` allows it. That looks like a home-made authorisation check; the scanner cannot tell who it lets through, so read it before trusting this result."));
+            }
         }
         if cx.unknown_caller {
             sev = sev_shift(sev, -1);
@@ -1070,7 +1183,7 @@ impl Analyzer {
             None => (own, None, BTreeSet::new(), BTreeSet::new(), OMap::new(), None, None),
         };
         let unknown = !is_call && !triggers.is_empty() && triggers.iter().all(|(k, _)| k == "workflow_call");
-        let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new(), checkers: BTreeSet::new() };
+        let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new(), checkers: BTreeSet::new(), job_soft: HashMap::new() };
         for (id, job) in wf.get("jobs").as_map().map(|m| m.iter().collect::<Vec<_>>()).unwrap_or_default() {
             let mut text = Vec::new();
             job.strings(&mut text);
@@ -1091,6 +1204,7 @@ impl Analyzer {
             action_dir: None,
             needs_label: None,
             sticky_label: None,
+            run_logs: None,
         };
         let mut wf_level = Level::default();
         self.env_into(wf.get("env"), &base, &Level::default(), &mut wf_level.env, &None);
@@ -1148,7 +1262,7 @@ impl Analyzer {
         let mut strings = Vec::new();
         job.strings(&mut strings);
         let mut secrets: BTreeSet<String> = BTreeSet::new();
-        for s in strings {
+        for s in strings.iter() {
             if !s.contains("secrets.") {
                 continue;
             }
@@ -1160,14 +1274,19 @@ impl Analyzer {
         if let Some(cs) = call_secrets {
             secrets.extend(cs.iter().cloned());
         }
-        let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone() };
+        let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone(), text: strings.join("\n") };
+        let reads_runs = strings.iter().any(|s| (s.contains("run") || s.contains("log")) && rx!(r"(?i)\bgh\s+run\s+(?:view|list|download)\b|actions/runs\b|\blogs?\b").is_match(s));
+        let run_logs = if reads_runs { self.named_runs(&strings) } else { None };
         let cond = job.get("if").text();
         let tset = trigger_set(&base.triggers);
         let mut gated = base.gated.clone();
         gated.extend(expr::gated_events(cond, &tset));
-        if !rx!(r"always\(\)|cancelled\(\)|failure\(\)").is_match(cond) {
-            for n in needs_of(job) {
-                // a skipped job skips the jobs that need it
+        // a skipped job skips the jobs that need it, unless they say `always()`; and a job that
+        // says `always()` but insists the needed job succeeded is skipped with it all the same
+        let runs_anyway = rx!(r"always\(\)|cancelled\(\)|failure\(\)").is_match(cond);
+        let insists = |n: &str| expr::requires_success(cond, n);
+        for n in needs_of(job) {
+            if !runs_anyway || (insists(&n) && !expr::accepts_skipped(cond, &n)) {
                 if let Some(g) = st.job_gates.get(&n.to_lowercase()) {
                     gated.extend(g.iter().cloned());
                 }
@@ -1206,11 +1325,28 @@ impl Analyzer {
                 .find(|j| st.checkers.contains(j))
                 .map(|j| format!("needs.{j}.outputs"));
         }
+        if cx.soft.is_none() {
+            // an environment named for approvals holds the job until a reviewer lets it go, when
+            // the environment is set up that way (its rules are not in the repository)
+            let env = job.get("environment");
+            let name = if env.as_map().is_some() { env.get("name").text() } else { env.text() };
+            cx.soft = expr::approval_environment(name).map(|n| format!("environment `{n}`"));
+        }
+        if cx.soft.is_none() {
+            // a job this one needs went past such a check, and this one is skipped when that one is
+            cx.soft = needs_of(job).into_iter().filter(|n| !runs_anyway || insists(n)).find_map(|n| st.job_soft.get(&n.to_lowercase()).cloned());
+        }
+        if let Some(soft) = &cx.soft {
+            st.job_soft.insert(jid.to_lowercase(), soft.clone());
+        }
+        cx.run_logs = run_logs;
         cx.needs_label = base.needs_label.clone();
         cx.sticky_label = base.sticky_label.clone();
         if cx.needs_label.is_none() && cx.sticky_label.is_none() {
-            let found = rx!(r"contains\(\s*(?:toJSON\()?github\.event\.(?:issue|pull_request)\.labels\.\*\.name\)?\s*,\s*'([^']+)'\s*\)|github\.event\.label\.name\s*==\s*'([^']+)'")
-                .find(cond);
+            let all = rx!(r"contains\(\s*(?:toJSON\()?github\.event\.(?:issue|pull_request)\.labels\.\*\.name\)?\s*,\s*'([^']+)'\s*\)|github\.event\.label\.name\s*==\s*'([^']+)'")
+                .find_all(cond);
+            // a label the job refuses (`!contains(...)`) is not one it waits for
+            let found = all.iter().find(|m| !cond[..m.start].trim_end().trim_end_matches('(').trim_end().ends_with('!'));
             if let Some(m) = found {
                 let label = m.first_group().unwrap_or("").to_string();
                 // The label being present is not the label being added: where the job also runs
@@ -1322,7 +1458,7 @@ impl Analyzer {
         } else {
             let run = st.get("run").text();
             (run.contains("pr checkout") || run.contains("pull/") || run.contains("FETCH_HEAD") || (run.contains("gh") && run.contains("checkout")))
-                .then(|| rx!(r"\bgh\s+pr\s+checkout\b|\bgit\s+fetch\s+\S+\s+\+?(?:refs/)?pull/|\bgit\s+checkout\s+FETCH_HEAD").is_match(run))
+                .then(|| rx!(r"\bgh\s+pr\s+checkout\b|\bgit\s+fetch\s+(?:-\S+\s+)*\S+\s+[\x22']?\+?(?:refs/)?pull/|\bgit\s+checkout\s+FETCH_HEAD").is_match(run))
                 .unwrap_or(false)
                 .then_some("a checkout of the pull request's branch")
         }?;
@@ -1401,7 +1537,13 @@ impl Analyzer {
             let asks = text.iter().any(|t| {
                 rx!(r"getCollaboratorPermissionLevel|collaborators/[^\s\x22']+/permission|checkCollaborator\b|author_association|check-approval").is_match(t)
             });
-            if own_gate || leans_on.is_some() || asks {
+            // or the step works out whether the pull request comes from this repository
+            let same_repo = text.iter().any(|t| {
+                (t.contains("github.repository") || t.contains("GITHUB_REPOSITORY"))
+                    && rx!(r"head\.repo\.full_name|headRepository\b|head_repository\b|isCrossRepository").is_match(t)
+                    && rx!(r#"(?:!=|==|-ne\b|-eq\b)\s*"?\$\{\{\s*github\.repository\s*\}\}|(?:!=|==)\s*"?\$\{?GITHUB_REPOSITORY|isCrossRepository"#).is_match(t)
+            });
+            if own_gate || leans_on.is_some() || asks || same_repo {
                 lv.checked.insert(sid);
             }
         }
@@ -1470,7 +1612,7 @@ impl Analyzer {
             } else if self.local(uses).is_some() {
                 self.composite(uses, with, &sid, &env, cx, lv, files, jc, &guard, depth);
             } else if uses.to_lowercase().starts_with("actions/github-script") {
-                self.github_script(with, &sid, &env, cx, lv, jc, &guard);
+                self.github_script(with, &sid, &env, cx, lv, files, jc, &guard);
             } else if let Some((_, kind)) = SINK_ACTIONS.iter().find(|(a, _)| uses.to_lowercase().starts_with(a)) {
                 if let Some(w) = with {
                     for (k, v) in w.iter() {
@@ -1529,6 +1671,34 @@ impl Analyzer {
                             .map(|t| t.then(format!("{} is pointed at that file by its `{k}` input", spec.name), &cx.file, at(v)))
                             .collect(),
                     );
+                }
+            }
+        }
+        // the prompt file itself, or a prompt file the job renders it from, tells the agent to read
+        // a file that holds an outsider's text
+        if !files.is_empty() && files.iter().any(|(f, _)| f != WORKSPACE) {
+            let named: String = ["prompt-file", "prompt_file"].iter().map(|k| get(k).text()).collect::<Vec<_>>().join("\n");
+            let mut pointed = String::new();
+            for n in named.split_whitespace().take(4) {
+                let p = self.root.join(n.trim_start_matches("./"));
+                if p.starts_with(&self.root) && std::fs::metadata(&p).map(|m| m.is_file() && m.len() < 200_000).unwrap_or(false) {
+                    pointed.push_str(&std::fs::read_to_string(&p).unwrap_or_default());
+                    pointed.push('\n');
+                }
+            }
+            if !named.trim().is_empty() || keys.iter().any(|k| !get(k).text().is_empty()) {
+                pointed.push_str(&self.prompt_files(&jc.text));
+            }
+            if !pointed.is_empty() {
+                for (fname, ts) in files.iter() {
+                    if fname != WORKSPACE && prompt_mentions(&pointed, fname) {
+                        fed.push(
+                            guarded(ts.clone(), &gate)
+                                .iter()
+                                .map(|t| t.then(format!("{} is told to read that file by its prompt file", spec.name), &cx.file, ln))
+                                .collect(),
+                        );
+                    }
                 }
             }
         }
@@ -1613,7 +1783,12 @@ impl Analyzer {
                 base = sev_shift(base, -1);
                 notes.push("The action only runs for a commenter or reviewer with write access; the issue or pull request it is then handed was still written by its author.".to_string());
             }
-            if let Some(locked) = spec.restricted(with) {
+            let profile = with.and_then(|m| m.get("permission-profile")).map(|v| v.text()).unwrap_or("");
+            let locked = spec.restricted(with).or_else(|| {
+                (spec.name == "OpenAI Codex Action" && !profile.is_empty() && !profile.starts_with(':') && self.codex_profile(profile))
+                    .then(|| format!("it runs in the Codex permission profile `{profile}`, which this repository defines as reading files only, with no network"))
+            });
+            if let Some(locked) = locked {
                 base = sev_shift(base, -1);
                 notes.push(format!("Rated one level lower because {locked}. Check that each allowed tool is safe when the agent passes it hostile arguments."));
             }
@@ -1688,7 +1863,10 @@ impl Analyzer {
                 .map(|ws| ws.iter().map(|t| t.then(format!("`{}` works in that checkout and reads its files", call.cli), &cx.file, call.line)).collect())
                 .unwrap_or_default();
             let mut call_taints = merge2(&call.taints, &from_tree);
-            if call_taints.is_empty() && call.file.is_none() {
+            // a tool allow-list that leaves out `gh` and the GitHub tools: the agent cannot fetch
+            let allow: String = rx!(r#"--allowed-?[Tt]ools[= ]+("[^"]*"|'[^']*'|\S+)"#).find_all(&run.s).iter().filter_map(|m| m.get(1)).collect::<Vec<_>>().join(" ");
+            let cannot_fetch = !allow.is_empty() && !allow.contains('$') && !rx!(r"\bBash(?!\()|Bash\(\*|Bash\(:\*|Bash\(gh\b|mcp__github|WebFetch").is_match(&allow);
+            if call_taints.is_empty() && call.file.is_none() && !cannot_fetch {
                 // nothing flows in through the script: is the agent sent to fetch it?
                 let mut said = step_text.join("\n");
                 let pointed_at = self.prompt_files(&said);
@@ -1702,14 +1880,33 @@ impl Analyzer {
             let file = call.file.as_deref().unwrap_or(&cx.file);
             let what = call.what.clone().unwrap_or_else(|| format!("the `{}` command", call.cli));
             let mut base = if jc.privileged() { "high" } else { "medium" };
-            // how the command is started: in this step, or in the script file that holds it
+            // how the command is started: in this step (its script and the variables it sets), or
+            // in the script file that holds it
             let started = match &call.file {
-                None => Some(run.s.clone()),
+                None => {
+                    let mut text = run.s.clone();
+                    if let Some(envs) = st.get("env").as_map() {
+                        for (k, v) in envs.iter().filter(|(k, _)| k.contains("PERMISSION") || k.contains("CONFIG")) {
+                            text.push_str(&format!("\n{k}: {}", v.text()));
+                        }
+                    }
+                    Some(text)
+                }
                 Some(f) => std::fs::read_to_string(self.root.join(f)).ok(),
             };
-            // files of an outsider's branch can carry agent settings of their own
-            let started = if from_tree.is_empty() { started } else { None };
-            if let Some((by, why)) = started.and_then(|text| specs::cli_limits(&call.cli, &text, &self.agent_settings())) {
+            let program = call.file.as_deref().map(|f| !f.ends_with(".sh") && !f.ends_with(".bash")).unwrap_or(false);
+            // files of an outsider's branch can carry agent settings of their own, which only a
+            // denial on the command line overrides
+            let limit = match &started {
+                Some(text) if from_tree.is_empty() => specs::cli_limits(&call.cli, text, &self.agent_settings(), program),
+                Some(text) => specs::cli_denied(&call.cli, text).map(|why| (1, why)),
+                None => None,
+            };
+            if !specs::known_cli(&call.cli) {
+                base = sev_shift(base, -1);
+                notes.push(format!("Rated one level lower because `{}` is a program of this project's own: it is started the way agents are (a model, then a prompt), but the scanner does not know what tools it has.", call.cli));
+            }
+            if let Some((by, why)) = limit {
                 base = sev_shift(base, -by);
                 notes.push(format!("Rated {} lower because {why}.", if by == 1 { "one level" } else { "two levels" }));
             }
@@ -1754,7 +1951,7 @@ impl Analyzer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn github_script(&self, with: Option<&YMap>, sid: &str, env: &TMap, cx: &Ctx, lv: &mut Level, jc: &JobCtx, guard: &Option<String>) {
+    fn github_script(&self, with: Option<&YMap>, sid: &str, env: &TMap, cx: &Ctx, lv: &mut Level, files: &mut TMap, jc: &JobCtx, guard: &Option<String>) {
         let Some(script) = with.and_then(|m| m.get("script")) else { return };
         let s = script.text();
         if s.is_empty() {
@@ -1802,6 +1999,33 @@ impl Analyzer {
                 "github-write"
             };
             self.report_sink(kind, "passed to a GitHub API call in actions/github-script", &used, cx, jc, &cx.file, script.line());
+        }
+        // the issue or pull request read through the API (or out of the event) and written to a
+        // file: the file holds its author's text for whatever reads it next
+        if s.contains("writeFile") && rx!(r"\b(?:body|title)\b").is_match(s) {
+            let mut text: Vec<Taint> = Vec::new();
+            if let Some(m) = rx!(r"\b(?:issues|pulls)\.(?:get|listComments|listReviews|listReviewComments|listForRepo|list)\b\s*[(,]").find(s) {
+                let ln = script.as_ystr().map(|y| y.line_of(s[..m.start].matches('\n').count())).unwrap_or(script.line());
+                text = self.fetched_taints("gh issue view 0 --json body", ln, cx, lv, guard, &cx.file);
+                for t in text.iter_mut() {
+                    if let Some(h) = t.hops.first_mut() {
+                        h.text = "actions/github-script reads the issue or pull request back through the API: text its author wrote".to_string();
+                    }
+                }
+            }
+            if s.contains("payload") {
+                let from_event = self.payload_taints(s, rx!(r"context\??\.payload\??\.((?:(?:issue|pull_request|comment|review|discussion)\??\.)(?:body|title))\b"), "read here from the event payload", cx, lv, &cx.file, script.line());
+                text = merge2(&text, &guarded(from_event, guard));
+            }
+            if !text.is_empty() {
+                for m in rx!(r#"writeFile(?:Sync)?\(\s*['"`]([\w./-]+)['"`]"#).find_all(s) {
+                    let target = m.get(1).unwrap_or("").trim_start_matches("./").to_string();
+                    let ln = script.as_ystr().map(|y| y.line_of(s[..m.start].matches('\n').count())).unwrap_or(script.line());
+                    let written: Vec<Taint> = text.iter().map(|t| t.then(format!("written to file {target}"), &cx.file, ln)).collect();
+                    let cur = files.get(&target).cloned().unwrap_or_default();
+                    files.insert(target, merge2(&cur, &written));
+                }
+            }
         }
         if !sid.is_empty() {
             let flowing = merge2(&direct, &used);

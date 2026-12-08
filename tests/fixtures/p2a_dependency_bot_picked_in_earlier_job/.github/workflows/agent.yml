@@ -1,0 +1,46 @@
+name: Judge dependency updates
+on:
+  schedule:
+    - cron: "15 8 * * 1-5"
+permissions: {}
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      prs: ${{ steps.list.outputs.prs }}
+    steps:
+      - id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prs=$(gh pr list --author 'app/renovate' --state open --json number --jq '[.[].number]')
+          echo "prs=$prs" >> "$GITHUB_OUTPUT"
+  judge:
+    needs: collect
+    if: needs.collect.outputs.prs != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    strategy:
+      matrix:
+        pr: ${{ fromJSON(needs.collect.outputs.prs) }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: agent
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            Decide whether update #${{ matrix.pr }} is safe. Read its body and the release notes it quotes
+            with `gh pr view`, and end with a line "VERDICT: approve" or "VERDICT: needs-human".
+          claude_args: --allowedTools "Bash(gh pr view:*),Bash(gh pr diff:*),Read"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ steps.agent.outputs.execution_file }}
+        run: |
+          if grep -q '^VERDICT: approve' "$RESULT"; then
+            gh pr review "${{ matrix.pr }}" --approve
+          fi

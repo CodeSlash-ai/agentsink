@@ -180,6 +180,9 @@ pub struct Summary {
     pub framework: bool,
     /// Code here can run commands, write files or change the repository.
     pub acts: bool,
+    /// Lists discussions, issues or pull requests with their text through the GraphQL API and
+    /// prints what it found: its output is what anyone wrote there.
+    pub prints_stored: bool,
 }
 
 fn local_imports(path: &Path, text: &str) -> Vec<PathBuf> {
@@ -397,16 +400,24 @@ fn summary_of_text(path: &Path, text: String) -> (Summary, Vec<PathBuf>) {
         let name = m.first_group().unwrap_or("agent");
         s.agent = Some(format!("`{name}`"));
         // the Copilot CLI runs no tools unless the program passes it an allow flag
-        s.tools = !(name == "copilot" && matches!(crate::specs::cli_limits(name, &text, ""), Some((2, _))));
+        s.tools = !(name == "copilot" && matches!(crate::specs::cli_limits(name, &text, "", false), Some((2, _))));
         s.line = cli_lines.line(m.start);
     } else if let Some(m) = sdk {
         s.agent = Some("an agent SDK".to_string());
         s.tools = true;
         s.line = sdk_from.line(m.start);
+    } else if let Some(line) = unnamed_agent(&text) {
+        s.agent = Some("an agent command started with its permission checks off".to_string());
+        s.tools = true;
+        s.line = line;
     } else if let Some(m) = model {
         s.agent = Some("a model API".to_string());
         s.line = model_lines.line(m.start);
     }
+    s.prints_stored = text.contains("graphql")
+        && has(&text, &["print(", "console.log", "sys.stdout", "process.stdout"])
+        && rx!(r"\b(?:discussions|issues|pullRequests)\s*\(").is_match(&text)
+        && rx!(r"\b(?:body|bodyText|title)\b").is_match(&text);
     if s.agent.is_some() {
         s.agent_file = Some(path.clone());
         if let Some((line, call)) = answer_executed(&text) {
@@ -418,6 +429,18 @@ fn summary_of_text(path: &Path, text: String) -> (Summary, Vec<PathBuf>) {
     }
 
     (s, local_imports(&path, &text))
+}
+
+/// A program that starts some agent the scanner has no name for: it launches a command and sets
+/// that command's permission mode to one that only agent tools have (`danger-full-access`,
+/// `bypassPermissions`). The line where the mode is set, or None.
+fn unnamed_agent(text: &str) -> Option<usize> {
+    if !has(text, &["danger-full-access", "bypassPermissions", "dangerously-skip-permissions"]) || !has(text, &["subprocess", "spawn", "exec", "Popen"]) {
+        return None;
+    }
+    let picked = Picked::of(text, &["danger-full-access", "bypassPermissions", "dangerously-skip-permissions"]);
+    let m = rx!(r#"(?i)permission[-_ ]?mode["']?\s*[:=,]\s*["'](?:danger-full-access|bypassPermissions)["']|["']--dangerously-skip-permissions["']"#).find(&picked.text)?;
+    Some(picked.line(m.start))
 }
 
 pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary {
@@ -443,6 +466,7 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
         s.writes_output |= sub.writes_output;
         s.unsafe_flags |= sub.unsafe_flags;
         s.reads_event |= sub.reads_event;
+        s.prints_stored |= sub.prints_stored;
         s.acts |= sub.acts;
         s.framework |= sub.framework && sub.agent.is_some();
         if s.exec_sink.is_none() {
@@ -992,7 +1016,8 @@ pub fn follow(host: &mut RunHost, text: &str, line: usize, vars: &TMap, files: &
         let caller = host.in_script.clone().unwrap_or_else(|| host.cx.file.clone());
         let passed = arg_taints(host, &args, line, vars, files, &rel, &caller);
         if SHELL_EXT.contains(&ext_of(&path)) {
-            shell_script(host, &path, &rel, vars, files, &passed, &mut out);
+            let first = words(&args).into_iter().next();
+            shell_script(host, &path, &rel, vars, files, &passed, first.as_deref(), &mut out);
         } else {
             program(host, &path, &rel, line, vars, &passed, if stdin { here } else { &[] }, &caller, &mut out);
         }
@@ -1025,8 +1050,84 @@ fn script_local(name: &str) -> bool {
     false
 }
 
-fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: &mut TMap, passed: &[Vec<Taint>], out: &mut Nested) {
+/// The script with only what one subcommand runs left in it. A script that picks what to do
+/// from its first argument (`case "$1" in prepare) ...;; publish) ...;; esac`) is several
+/// programs in one file, and a job that calls `script.sh publish` runs none of what `prepare`
+/// does. The other branches, and the functions only they reach, are blanked out line for line.
+/// None when the script does not branch on its first argument or `sub` is not one of its branches.
+fn only_subcommand(text: &str, sub: &str) -> Option<String> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let start = lines.iter().position(|l| rx!(r#"^case\s+"?\$\{?1(?::-[^}"]*)?\}?"?\s+in\b"#).is_match(l))?;
+    let end = (start + 1..lines.len()).find(|&i| lines[i].starts_with("esac"))?;
+    // branches: (labels, first line, last line)
+    let mut branches: Vec<(Vec<String>, usize, usize)> = Vec::new();
+    let mut i = start + 1;
+    while i < end {
+        let Some(m) = rx!(r#"^\s*\(?([\w"'*|./: -]+)\)(.*)$"#).find(lines[i]) else {
+            i += 1;
+            continue;
+        };
+        let labels = m.get(1).unwrap_or("").split('|').map(|l| l.trim().trim_matches(|c| c == '"' || c == '\'').to_string()).collect();
+        let mut j = i;
+        while j < end && !lines[j].contains(";;") {
+            j += 1;
+        }
+        branches.push((labels, i, j.min(end - 1)));
+        i = j + 1;
+    }
+    let chosen = branches.iter().position(|(labels, _, _)| labels.iter().any(|l| l == sub))?;
+    let mut keep = vec![true; lines.len()];
+    for (n, (_, a, b)) in branches.iter().enumerate() {
+        if n != chosen {
+            keep[*a..=*b].iter_mut().for_each(|k| *k = false);
+        }
+    }
+    // functions: name -> (first line, last line)
+    let mut funcs: Vec<(String, usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some(m) = rx!(r"^(?:function\s+)?([A-Za-z_][\w:-]*)\s*(?:\(\))?\s*\{\s*$").find(lines[i]) {
+            if let Some(j) = (i + 1..lines.len()).find(|&j| lines[j].starts_with('}')) {
+                funcs.push((m.get(1).unwrap_or("").to_string(), i, j));
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let in_func = |n: usize| funcs.iter().any(|(_, a, b)| n >= *a && n <= *b);
+    let calls = |from: usize, to: usize, name: &str| (from..=to).any(|n| keep[n] && word_in(lines[n], name));
+    let mut reached: Vec<bool> = funcs.iter().map(|(name, _, _)| (0..lines.len()).any(|n| keep[n] && !in_func(n) && word_in(lines[n], name))).collect();
+    loop {
+        let mut grew = false;
+        for f in 0..funcs.len() {
+            if !reached[f] && (0..funcs.len()).any(|g| reached[g] && g != f && calls(funcs[g].1, funcs[g].2, &funcs[f].0)) {
+                reached[f] = true;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    for (f, (_, a, b)) in funcs.iter().enumerate() {
+        if !reached[f] {
+            keep[*a..=*b].iter_mut().for_each(|k| *k = false);
+        }
+    }
+    Some(lines.iter().enumerate().map(|(n, l)| if keep[n] { *l } else { "" }).collect::<Vec<_>>().join("\n"))
+}
+
+/// Scripts that branch on their first argument, found once per file.
+static BRANCHING: Shared<PathBuf, bool> = Shared::new();
+
+#[allow(clippy::too_many_arguments)]
+fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: &mut TMap, passed: &[Vec<Taint>], sub: Option<&str>, out: &mut Nested) {
     host.an.note_script(rel);
+    // which subcommand, when the script is several programs in one file
+    let sub = sub.filter(|s| rx!(r"^[A-Za-z][\w-]*$").is_match(s)).filter(|_| {
+        BRANCHING.get_or(&path.to_path_buf(), || read(path).map(|t| t.contains("case ") && rx!(r#"(?m)^case\s+"?\$\{?1(?::-[^}"]*)?\}?"?\s+in\b"#).is_match(&t)).unwrap_or(false))
+    });
     let mut env: TMap = OMap::new();
     for (k, v) in vars.iter() {
         if !rx!(r"^[0-9@*]$").is_match(k) {
@@ -1047,7 +1148,7 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
     // A script that did nothing worth reporting when nothing it can name was tainted, and that
     // never asked what started the job, does nothing in any other job either.
     let quiet_in = env.iter().chain(files.iter()).all(|(k, ts)| ts.is_empty() || !reach.names(k));
-    let quiet_key = (path.to_path_buf(), format!("{}|{}|{:?}", host.stack.len(), host.workdir, host.cx.action_dir));
+    let quiet_key = (path.to_path_buf(), format!("{}|{}|{:?}|{}", host.stack.len(), host.workdir, host.cx.action_dir, sub.unwrap_or("")));
     // What following costs is counted per workflow, the same whether the answer is worked out
     // here or remembered (a remembered answer carries its cost), so that where the budget runs
     // out does not depend on which thread got to a script first. Once it has run out, a script
@@ -1079,7 +1180,8 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
     let key = (
         path.to_path_buf(),
         format!(
-            "{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}",
+            "{}|{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}",
+            sub.unwrap_or(""),
             host.cx.triggers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
             host.cx.unknown_caller,
             host.cx.gated,
@@ -1112,6 +1214,7 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
             host.script_dir = path.parent().map(|p| p.to_path_buf());
             host.stack.push(path.to_path_buf());
             let text = read(path).unwrap_or_default();
+            let text = sub.and_then(|s| only_subcommand(&text, s)).unwrap_or(text);
             // only the files the script (or what it calls) can name go in: the rest cannot matter
             // to it, and hundreds of them would each be looked for on every line
             let mut named: TMap = OMap::new();
@@ -1216,6 +1319,16 @@ fn program(
 ) {
     let s = summary_of(path, &host.an.index);
     if s.agent.is_none() {
+        if s.prints_stored {
+            let an = host.an;
+            let mut ts = an.fetched_taints("gh api graphql -f query='discussions { title body }'", line, host.cx, host.lv, host.guard, caller);
+            for t in ts.iter_mut() {
+                if let Some(h) = t.hops.first_mut() {
+                    h.text = format!("{rel} lists discussions, issues or pull requests through the API and prints their text, which anyone may have written");
+                }
+            }
+            out.printed = merge([&out.printed[..], &ts[..]]);
+        }
         return;
     }
     host.an.note_script(rel);

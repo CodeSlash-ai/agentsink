@@ -1,0 +1,10 @@
+approval_policy = "never"
+
+[permissions.review.filesystem]
+":root" = "deny"
+
+[permissions.review.filesystem.":workspace_roots"]
+"." = "write"
+
+[permissions.review.network]
+enabled = false

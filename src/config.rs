@@ -73,7 +73,8 @@ fn upstream_text(an: &Analyzer, job: &Y, wf: &Y, cx: &Ctx, found: &[Site]) {
     let mut parts = Vec::new();
     job.strings(&mut parts);
     let text = parts.join("\n");
-    if !(text.contains("dependabot") || text.contains("renovate")) {
+    let has_needs = !job.get("needs").text().is_empty() || job.get("needs").as_seq().is_some();
+    if !(text.contains("dependabot") || text.contains("renovate")) && !has_needs {
         return;
     }
     // the bot has to be what the job is for, and the approve or merge has to be a command, not a
@@ -99,6 +100,12 @@ fn upstream_text(an: &Analyzer, job: &Y, wf: &Y, cx: &Ctx, found: &[Site]) {
         None
     };
     let acts = acts.or(later);
+    // the job that picks the bot's pull requests may be an earlier one that this job needs
+    let bot = bot.or_else(|| {
+        has_needs
+            .then(|| rx!(r"--author[= ]+['\x22]?app/(?:dependabot|renovate)[\w-]*|==\s*'(?:dependabot|renovate)\[bot\]'").find(&whole))
+            .flatten()
+    });
     let (Some(bot), Some(acts)) = (bot, acts) else { return };
     let Some(site) = found.first() else { return };
     if site.line == 0 {

@@ -1,0 +1,18 @@
+name: Triage
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+  issues: write
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          OPENCODE_PERMISSION: '{"bash": {"*": "deny", "gh issue view*": "allow"}, "edit": "deny", "write": "deny"}'
+          BODY: ${{ github.event.issue.body }}
+        run: |
+          opencode run "Summarise this issue: $BODY"

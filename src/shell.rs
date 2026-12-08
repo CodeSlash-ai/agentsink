@@ -50,6 +50,8 @@ pub struct Nested {
     pub env_writes: TMap,
     /// Text an agent inside the script produced under the attacker's influence (its stdout).
     pub produced: Vec<Taint>,
+    /// Outsider text a called program fetched and printed, with no agent in between.
+    pub printed: Vec<Taint>,
 }
 
 /// Everything `analyze` needs from its caller.
@@ -84,13 +86,67 @@ fn logical_lines(script: &str) -> Vec<(usize, String)> {
             buf.push(' ');
             continue;
         }
-        out.push((start, format!("{buf}{raw}")));
+        let whole = format!("{buf}{raw}");
+        // a jq or yq program in single quotes that runs on over the next lines is one command
+        if open_program(&whole) {
+            buf = whole;
+            buf.push(' ');
+            continue;
+        }
+        out.push((start, whole));
         buf.clear();
     }
     if !buf.is_empty() {
         out.push((start, buf));
     }
     out
+}
+
+/// Does the text start a `jq` or `yq` program in single quotes and not finish it? Double-quoted
+/// stretches are skipped, so an apostrophe inside one does not count. Bounded, so that a miscount
+/// cannot swallow the rest of a script.
+fn open_program(text: &str) -> bool {
+    if !(text.contains("jq") || text.contains("yq")) || !text.contains('\'') || text.len() > 6000 || text.contains("<<") {
+        return false;
+    }
+    if !rx!(r"(?:^|[\s|;&(])(?:jq|yq)\s").is_match(text) {
+        return false;
+    }
+    let (mut single, mut double, mut skip) = (false, false, false);
+    for c in text.chars() {
+        if skip {
+            skip = false;
+        } else if single {
+            single = c != '\'';
+        } else if c == '\\' {
+            skip = true;
+        } else if c == '"' {
+            double = !double;
+        } else if c == '\'' && !double {
+            single = true;
+        }
+    }
+    single
+}
+
+/// Line that opens the `{ ... }` or `( ... )` group which the line at `idx` closes, counting the
+/// groups opened and closed in between (a JSON object in a `jq` program has braces of its own).
+fn group_start(lines: &[(usize, String)], idx: usize, opener: char, reach: usize) -> Option<usize> {
+    let closer = if opener == '{' { '}' } else { ')' };
+    let mut depth = 0usize;
+    for j in (0..idx).rev().take(reach) {
+        let t = lines[j].1.trim();
+        if t.starts_with(closer) {
+            depth += 1;
+        }
+        if t.ends_with(opener) && (t.len() == 1 || t.ends_with(&format!(" {opener}")) || t.ends_with(&format!("'{opener}")) || t.ends_with(&format!("\"{opener}"))) {
+            if depth == 0 {
+                return Some(j);
+            }
+            depth -= 1;
+        }
+    }
+    None
 }
 
 /// Program code on this line or in the heredoc it opens, with the language's file extension:
@@ -410,6 +466,10 @@ pub fn analyze(
     // A double-quoted string opened on an earlier line is still open.
     let mut in_string = false;
     let mut string_lines = 0usize;
+    // The variable a string left open on an earlier line is being assigned to.
+    let mut open_var: Option<String> = None;
+    // How many `if`, `case` or `{ }` blocks the line being read sits inside.
+    let mut nesting = 0usize;
 
     for (idx, (offset, text)) in lines.iter().enumerate() {
         let stripped = text.trim();
@@ -428,6 +488,14 @@ pub fn analyze(
         }
         if stripped.is_empty() || stripped.starts_with('#') {
             continue;
+        }
+        if !in_body && !in_string {
+            if rx!(r"^(?:fi|esac|\}|done)\b|^\}").is_match(stripped) {
+                nesting = nesting.saturating_sub(1);
+            }
+            if rx!(r"^(?:if|case|for|while|until)\s|(?:\|\||&&)\s*\{\s*$").is_match(stripped) && !rx!(r";\s*(?:fi|esac|done)\s*$").is_match(stripped) {
+                nesting += 1;
+            }
         }
         let ln = line_of(*offset);
         let (direct, via_var) = line_taints(host, text, ln, &tv, &files, &mut look, file);
@@ -457,7 +525,19 @@ pub fn analyze(
 
         // a line that begins inside a string opened on an earlier line is text, not a command
         let textual = in_body || in_string;
+        let was_in_string = in_string;
         in_string = quote_open_after(text, in_string);
+        // lines of a string being assigned to a variable (`prompt="...` over several lines):
+        // what they mention is part of that variable
+        if was_in_string && !in_body {
+            if let (Some(var), false) = (&open_var, here.is_empty()) {
+                let cur = tv.get(var).cloned().unwrap_or_default();
+                tv.insert(var.clone(), merge2(&cur, &here));
+            }
+            if !in_string {
+                open_var = None;
+            }
+        }
         // a string that stays open for this long is more likely a miscount than a string
         string_lines = if in_string { string_lines + 1 } else { 0 };
         if string_lines > 80 {
@@ -466,6 +546,7 @@ pub fn analyze(
         }
         let cli = if textual { None } else { specs::cli_in(text) };
         let mut produced: Vec<Taint> = Vec::new();
+        let mut printed: Vec<Taint> = Vec::new();
         let mut agentish = false;
         if let Some(cli) = &cli {
             let fed = if here.is_empty() { merge2(&anywhere, &fetched) } else { here.clone() };
@@ -522,6 +603,7 @@ pub fn analyze(
                 produced = nested.produced;
                 agentish = true;
             }
+            printed = nested.printed;
         }
         if agentish {
             let mut targets = redirect_targets(text);
@@ -556,15 +638,24 @@ pub fn analyze(
             }
         }
 
+        // `tool --input raw.json --output clean.json`: what is made from tainted text still holds it
+        if !agentish && !via_var.is_empty() && text.contains("--out") {
+            for m in rx!(r#"--out(?:put)?(?:-file)?[= ]"?([\w./${}-]+)"?"#).find_all(text) {
+                let target = m.get(1).unwrap_or("").to_string();
+                if ordinary_file(&target) && !mentions_file(&text[..m.start], &target) {
+                    let written: Vec<Taint> = via_var.iter().map(|t| t.then(format!("written to file {target}"), file, ln)).collect();
+                    let cur = files.get(&target).cloned().unwrap_or_default();
+                    files.insert(target, merge2(&cur, &written));
+                }
+            }
+        }
+
         // `{ echo "$TITLE"; cat notes.md; } > prompt.md`: what the group prints lands in the file
         if !agentish && (stripped.starts_with('}') || stripped.starts_with(')')) && text.contains('>') {
             let targets: Vec<String> = redirect_targets(text).into_iter().filter(|t| ordinary_file(t)).collect();
             if !targets.is_empty() {
                 let opener = if stripped.starts_with('}') { '{' } else { '(' };
-                let open = (0..idx).rev().take(120).find(|&j| {
-                    let t = lines[j].1.trim();
-                    t.len() == 1 && t.starts_with(opener) || t.ends_with(&format!(" {opener}"))
-                });
+                let open = group_start(&lines, idx, opener, 120);
                 let mut inner: Vec<Taint> = Vec::new();
                 for (_, l) in lines.iter().take(idx).skip(open.map(|j| j + 1).unwrap_or(idx)) {
                     let (d2, v2) = line_taints(host, l, ln, &tv, &files, &mut look, file);
@@ -586,15 +677,25 @@ pub fn analyze(
             .flatten()
         {
             let (var, rhs) = (m.get(1).unwrap_or(""), m.get(2).unwrap_or(""));
+            if !was_in_string && in_string && !in_body {
+                open_var = Some(var.to_string());
+            }
             if !command_only(rhs) {
                 if agentish {
                     tv.insert(var, produced.clone());
+                } else if !printed.is_empty() {
+                    tv.insert(var, printed.clone());
                 } else {
                     let (rd, rv) = line_taints(host, rhs, ln, &tv, &files, &mut look, file);
                     // a command that answers with its own data drops the taint, unless it is the fetch itself
                     let rhs_t = if passes_text(rhs) { merge2(&rd, &rv) } else { host.runtime_taints(rhs, ln) };
+                    // a fixed value given in one branch (`else BODY="nothing today"`) leaves the
+                    // other branch's text in place: one of the two is what the variable holds
+                    let fallback = nesting > 0 && !rhs.contains("$(") && !rhs.contains('`') && tv.contains(var);
                     if rhs_t.is_empty() {
-                        tv.remove(var);
+                        if !fallback {
+                            tv.remove(var);
+                        }
                     } else {
                         tv.insert(var, rhs_t);
                     }
@@ -628,10 +729,7 @@ pub fn analyze(
             let mut entries: Vec<(String, Vec<Taint>)> = entry.into_iter().collect();
             // `{ echo "name<<EOF"; echo "$VALUE"; echo "EOF"; } >> "$GITHUB_OUTPUT"`: the names are inside the group
             if stripped.starts_with('}') {
-                let open = (0..idx).rev().take(60).find(|&j| {
-                    let t = lines[j].1.trim();
-                    t == "{" || t.ends_with(" {")
-                });
+                let open = group_start(&lines, idx, '{', 60);
                 let mut name: Option<(String, bool)> = None;
                 for (_, inner) in lines.iter().take(idx).skip(open.map(|j| j + 1).unwrap_or(idx)) {
                     let (d2, v2) = line_taints(host, inner, ln, &tv, &files, &mut look, file);

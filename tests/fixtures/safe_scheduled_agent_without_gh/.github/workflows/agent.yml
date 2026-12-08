@@ -1,0 +1,20 @@
+name: Nightly review
+on:
+  schedule:
+    - cron: "0 3 * * *"
+permissions:
+  contents: read
+  issues: write
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          open=$(gh issue list --state open --json number --jq length)
+          echo "open issues: $open"
+          claude -p "Go through the open issues with gh issue list and gh issue view, and summarise them" --allowedTools "Bash(git diff:*),Bash(git log:*)" > review.md
+          gh issue comment 1 --body-file review.md

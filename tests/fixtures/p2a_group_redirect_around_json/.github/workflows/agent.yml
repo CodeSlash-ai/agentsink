@@ -1,0 +1,32 @@
+name: Triage
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+  issues: write
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          BODY: ${{ github.event.issue.body }}
+          NUMBER: ${{ github.event.issue.number }}
+        run: |
+          cp .github/prompt.md /tmp/prompt.md
+          {
+            printf '\n<payload>\n'
+            jq -n \
+              --arg body "$BODY" \
+              '{
+                body: $body,
+                meta: {
+                  kind: "issue"
+                }
+              }'
+            printf '\n</payload>\n'
+          } >> /tmp/prompt.md
+      - env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: codex exec --sandbox danger-full-access - < /tmp/prompt.md

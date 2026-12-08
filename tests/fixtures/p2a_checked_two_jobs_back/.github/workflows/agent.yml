@@ -1,0 +1,38 @@
+name: Fix on request
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  authorize:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+    steps:
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          permission=$(gh api "repos/${{ github.repository }}/collaborators/${{ github.actor }}/permission" --jq .permission)
+          case "$permission" in admin|write) echo "should_run=true" >> "$GITHUB_OUTPUT" ;; esac
+  first:
+    needs: authorize
+    if: needs.authorize.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      outcome: ${{ steps.note.outputs.outcome }}
+    steps:
+      - id: note
+        run: echo "outcome=retry" >> "$GITHUB_OUTPUT"
+  second:
+    needs: [authorize, first]
+    if: needs.first.result == 'success' && needs.first.outputs.outcome == 'retry'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          REQUEST: ${{ github.event.comment.body }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: claude -p "$REQUEST" --allowedTools "Bash,Read,Edit"

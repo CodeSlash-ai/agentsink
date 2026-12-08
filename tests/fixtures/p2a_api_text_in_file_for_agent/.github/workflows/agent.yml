@@ -1,0 +1,26 @@
+name: Triage
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+  issues: write
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const {data: issue} = await github.rest.issues.get({...context.repo, issue_number: context.issue.number});
+            fs.writeFileSync(
+              '.github/agent/context-raw.json',
+              JSON.stringify({title: issue.title, body: issue.body}));
+      - run: python3 scripts/trim.py --input .github/agent/context-raw.json --output .github/agent/context.json
+      - uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          allow-users: "*"
+          prompt-file: .github/agent/triage.md

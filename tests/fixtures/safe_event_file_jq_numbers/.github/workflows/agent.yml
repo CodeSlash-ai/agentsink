@@ -1,0 +1,24 @@
+name: Triage
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+  issues: write
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          jq '{
+            number: .issue.number,
+            author: .issue.user.login
+          }' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/issue.json"
+      - env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          prompt="$(cat .github/triage-prompt.md)
+
+          Issue file: $RUNNER_TEMP/issue.json"
+          claude -p "$prompt" --allowed-tools "Read Grep Write" --permission-mode acceptEdits > out.json

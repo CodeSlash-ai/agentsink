@@ -1,0 +1,25 @@
+name: Review on request
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  authorize:
+    runs-on: ubuntu-latest
+    outputs:
+      authorized: ${{ steps.check.outputs.authorized }}
+    steps:
+      - id: check
+        run: echo "authorized=true" >> "$GITHUB_OUTPUT"
+  review:
+    needs: authorize
+    if: needs.authorize.outputs.authorized == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          REVIEW_KEY: ${{ secrets.REVIEW_KEY }}
+          REVIEW_CMD: ${{ vars.REVIEW_CMD }}
+        run: python3 scripts/review.py
