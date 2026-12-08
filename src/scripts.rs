@@ -11,7 +11,7 @@ use crate::omap::OMap;
 use crate::rx;
 use crate::shell::{self, AgentCall, Host, Nested, Sink, TMap};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use crate::cache::Shared;
@@ -301,6 +301,7 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
 /// command; `print("git push failed")` is a message. With `Strings::Queries` only strings that
 /// say `mutation` are kept. Lines stay where they were.
 fn code_only(text: &str, ext: &str, strings: Strings) -> String {
+    let mut seen = Seen::default();
     let js = matches!(ext, "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx" | "go" | "java" | "kt" | "rs" | "cs" | "php");
     let shell = matches!(ext, "sh" | "bash" | "zsh" | "");
     let b = text.as_bytes();
@@ -395,7 +396,7 @@ fn code_only(text: &str, ext: &str, strings: Strings) -> String {
                 !t.contains(char::is_whitespace)
                     || rx!(r"^(?:PUT|PATCH)\s").is_match(t)
                     || rx!(r#"(?i:event)["']?\s*[=:]\s*["']?APPROVE\b"#).is_match(t)
-                    || (rx!(r"(?:^|&&|\|\||[;|(]|\bthen|\bdo)\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?(?:gh|git|hub|curl)\s").is_match(t) && run_here(text, i, close, inner))
+                    || (rx!(r"(?:^|&&|\|\||[;|(]|\bthen|\bdo)\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?(?:gh|git|hub|curl)\s").is_match(t) && run_here(text, i, close, inner, &mut seen))
             }
         };
         if keep {
@@ -470,7 +471,7 @@ enum Strings {
 /// something); or it is split into arguments (`"gh pr merge".split()`), a zx `` $`...` ``, a shell's
 /// argument (`bash -c "..."`, `$( ... )`), a command variable's value (`MERGE_CMD = "..."`) or an
 /// entry of a table of commands that is later run (`ACTIONS = {"accept": "gh pr merge"}`).
-fn run_here(text: &str, at: usize, close: usize, inner: &str) -> bool {
+fn run_here(text: &str, at: usize, close: usize, inner: &str, seen: &mut Seen) -> bool {
     // `at` is a quote and `close` is just past the closing quote, a newline or the end; read
     // through `get` all the same, so an unterminated string in odd bytes cannot stop the scan
     let after = text.get(close.min(text.len())..).unwrap_or("");
@@ -508,8 +509,11 @@ fn run_here(text: &str, at: usize, close: usize, inner: &str) -> bool {
                 // a table of commands: `ACTIONS = {"accept": "gh pr merge"}`, later run by key
                 let line = &before[before[..k].rfind('\n').map_or(0, |p| p + 1)..k];
                 if let Some(v) = rx!(r"([A-Za-z_]\w*)\s*[:=]\s*$").find(line).and_then(|m| m.get(1)) {
-                    let used = format!("{v}[");
-                    if text.lines().any(|l| l.contains(&used) && runs(l)) {
+                    let run_by_key = *seen.tables.entry(v.to_string()).or_insert_with(|| {
+                        let used = format!("{v}[");
+                        text.lines().any(|l| l.contains(&used) && runs(l))
+                    });
+                    if run_by_key {
                         return true;
                     }
                 }
@@ -520,7 +524,7 @@ fn run_here(text: &str, at: usize, close: usize, inner: &str) -> bool {
     }
     if let Some((k, b'(')) = open {
         let callee = rx!(r"([A-Za-z_$][\w$.]*)\s*$").find(&before[..k]).and_then(|m| m.get(1)).unwrap_or("");
-        return named_to_run(callee) && defined_to_run(text, callee.rsplit('.').next().unwrap_or(""));
+        return named_to_run(callee) && seen.helpers(text).runs(callee.rsplit('.').next().unwrap_or(""));
     }
     // a command variable: `MERGE_CMD = "gh pr merge --squash"`, not `HELP_COMMAND = "git push is ..."`
     let line = &before[before.rfind('\n').map_or(0, |p| p + 1)..];
@@ -581,70 +585,128 @@ fn named_to_run(name: &str) -> bool {
     }) || name == "system" || name.ends_with("os.system")
 }
 
-/// A helper the file defines itself must run something in its body: `def run(msg): print(msg)`
-/// only prints. The whole body is read (to the next line indented no deeper than the `def`, or to
-/// the brace that closes a JavaScript function), and a call in it to another helper of the file
-/// that runs something counts too (one level down). A helper defined elsewhere is taken by its
-/// name.
-fn defined_to_run(text: &str, name: &str) -> bool {
-    match helper_body(text, name) {
-        None => true,
-        Some(body) => body_runs(text, &body, name, 1),
+/// What `run_here` has worked out about one file, so each string costs little.
+#[derive(Default)]
+struct Seen {
+    helpers: Option<Helpers>,
+    /// tables of commands (`ACTIONS = {...}`): is the table indexed in a call that runs?
+    tables: HashMap<String, bool>,
+}
+
+impl Seen {
+    fn helpers(&mut self, text: &str) -> &Helpers {
+        self.helpers.get_or_insert_with(|| Helpers::of(text))
     }
 }
 
-fn body_runs(text: &str, body: &str, name: &str, depth: usize) -> bool {
-    if rx!(r"\b(?:subprocess\.\w+|os\.(?:system|popen|exec\w*|spawn\w*)|check_output|check_call|Popen|getoutput|execSync|execFileSync|execFile|exec|spawnSync|spawn|execa|child_process)\s*\(|\$`").is_match(body) {
-        return true;
-    }
-    depth > 0
-        && rx!(r"\b([A-Za-z_$][\w$]*)\s*\(").find_all(body).iter().filter_map(|m| m.get(1)).any(|callee| {
-            callee != name && named_to_run(callee) && helper_body(text, callee).map_or(false, |b| body_runs(text, &b, callee, depth - 1))
-        })
+/// The helpers a file defines (`def name(`, `function name(`, `const name = (...) =>`) and whether
+/// each runs something: its body calls an exec-like function, or calls another helper of the
+/// file that does (one level down). A helper defined elsewhere is taken by its name; so is every
+/// helper in a file with more definitions or bytes than is worth reading (`over`).
+struct Helpers {
+    runs: HashMap<String, bool>,
+    over: bool,
 }
 
-/// The body of a function the file defines (`def name(`, `function name(`, `const name = (...) =>`),
-/// or None when it defines none by that name.
-fn helper_body(text: &str, name: &str) -> Option<String> {
-    if name.is_empty() || !rx!(r"^[A-Za-z_$][\w$]*$").is_match(name) {
-        return None;
+const MAX_HELPERS: usize = 400;
+const MAX_HELPER_BYTES: usize = 512 * 1024;
+/// Lines of one helper's body that are read, and bytes of all bodies together (nested helpers
+/// are read again inside the ones around them).
+const MAX_BODY_LINES: usize = 200;
+const MAX_BODY_TOTAL: usize = 128 * 1024;
+
+impl Helpers {
+    /// `def run(msg): print(msg)` only prints; `def run_cmd(c): return _exec(c)` runs if `_exec` does.
+    fn runs(&self, name: &str) -> bool {
+        self.over || self.runs.get(name).copied().unwrap_or(true)
     }
-    let defs = [format!("def {name}("), format!("function {name}("), format!("const {name} ="), format!("let {name} ="), format!("var {name} =")];
-    let pos = defs.iter().filter_map(|d| text.find(d.as_str())).min()?;
-    let line_start = text[..pos].rfind('\n').map_or(0, |p| p + 1);
-    let rest = &text[pos..];
-    if rest.starts_with("def ") {
-        // Python: the lines after the `def` indented deeper than it
-        let indent = pos - line_start;
-        let mut body = String::new();
-        for (k, l) in rest.lines().enumerate() {
-            if k > 0 && !l.trim().is_empty() && l.len() - l.trim_start().len() <= indent {
-                break;
-            }
-            body.push_str(l);
-            body.push('\n');
+
+    fn of(text: &str) -> Helpers {
+        let mut runs = HashMap::new();
+        if text.len() > MAX_HELPER_BYTES {
+            return Helpers { runs, over: true };
         }
-        return Some(body);
+        let lines: Vec<&str> = text.lines().collect();
+        let def = rx!(r"^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(|\bfunction\s+([A-Za-z_$][\w$]*)\s*\(|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\b|\([^)\n]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)");
+        // name -> (does its body run something itself, helpers it calls)
+        let mut found: Vec<(String, bool, Vec<String>)> = Vec::new();
+        let mut read = 0usize;
+        for (k, l) in lines.iter().enumerate() {
+            if !(l.contains("def ") || l.contains("function") || l.contains("=>")) {
+                continue;
+            }
+            let Some(m) = def.find(l) else { continue };
+            if found.len() >= MAX_HELPERS {
+                return Helpers { runs: HashMap::new(), over: true };
+            }
+            let python = m.get(2).is_some();
+            let name = m.get(2).or(m.get(3)).or(m.get(4)).unwrap_or("").to_string();
+            if name.is_empty() || found.iter().any(|(n, _, _)| *n == name) {
+                continue;
+            }
+            let body = if python {
+                let indent = m.get(1).map_or(0, str::len);
+                let mut b = String::from(*l);
+                for x in lines.iter().skip(k + 1).take(MAX_BODY_LINES) {
+                    if !x.trim().is_empty() && x.len() - x.trim_start().len() <= indent {
+                        break;
+                    }
+                    b.push('\n');
+                    b.push_str(x);
+                }
+                b
+            } else {
+                js_body(&lines[k..(k + MAX_BODY_LINES).min(lines.len())])
+            };
+            read += body.len();
+            if read > MAX_BODY_TOTAL {
+                return Helpers { runs: HashMap::new(), over: true };
+            }
+            let after = body.split_once('(').map_or(body.as_str(), |(_, r)| r);
+            let direct = rx!(r"\b(?:subprocess\.\w+|os\.(?:system|popen|exec\w*|spawn\w*)|check_output|check_call|Popen|getoutput|execSync|execFileSync|execFile|exec|spawnSync|spawn|execa|child_process)\s*\(|\$`").is_match(after);
+            let calls: Vec<String> = if direct {
+                Vec::new()
+            } else {
+                rx!(r"\b([A-Za-z_$][\w$]*)\s*\(").find_all(after).iter().filter_map(|c| c.get(1)).filter(|c| *c != name && named_to_run(c)).map(str::to_string).collect()
+            };
+            found.push((name, direct, calls));
+        }
+        let direct: HashMap<&str, bool> = found.iter().map(|(n, d, _)| (n.as_str(), *d)).collect();
+        for (n, d, calls) in &found {
+            let via = calls.iter().any(|c| direct.get(c.as_str()).copied().unwrap_or(false));
+            runs.insert(n.clone(), *d || via);
+        }
+        Helpers { runs, over: false }
     }
-    // JavaScript: to the brace that closes the first one opened, or the arrow's one expression
-    let open = rest.find(['{', '\n'])?;
-    if rest.as_bytes()[open] == b'\n' || (rest[..open].contains("=>") && !rest[rest.find("=>")? + 2..].trim_start().starts_with('{')) {
-        return Some(rest.lines().next().unwrap_or("").to_string());
+}
+
+/// A JavaScript function's body: from its definition line to the brace that closes the first one
+/// opened, or an arrow's one expression when no brace opens it.
+fn js_body(lines: &[&str]) -> String {
+    let first = lines.first().copied().unwrap_or("");
+    let arrow_expr = first.find("=>").map_or(false, |p| !first[p + 2..].trim_start().starts_with('{'));
+    if arrow_expr || !first.contains('{') {
+        return first.to_string();
     }
     let mut depth = 0usize;
-    for (k, ch) in rest[open..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(rest[..open + k + 1].to_string());
+    let mut out = String::new();
+    for l in lines {
+        out.push_str(l);
+        out.push('\n');
+        for ch in l.chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return out;
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
-    Some(rest.to_string())
+    out
 }
 
 fn local_imports(path: &Path, text: &str) -> Vec<PathBuf> {
