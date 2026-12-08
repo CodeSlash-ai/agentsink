@@ -269,10 +269,12 @@ The action above takes the same file as its `baseline` input.
   decides what it does (AWI003). High when the step, its job or its workflow hands the program a
   credential of its own that it reads, a secret other than `GITHUB_TOKEN` and model keys (a name
   marked as a personal access token, `..._PAT`, counts whatever else it says) or a token a step
-  minted; one in `GH_TOKEN` or `GITHUB_TOKEN` counts unread, since `gh` reads it itself. Comments,
-  and strings that are prose rather than a command, are left out; an approval counts only as a
-  review's event (`event="APPROVE"`, `--approve`), and the merge endpoint only when sent with PUT
-  or POST.
+  minted; one in `GH_TOKEN` or `GITHUB_TOKEN` counts unread, since `gh` reads it itself. Comments
+  and messages are left out: a command in a string counts only where it is run (handed to
+  `subprocess`, `os.system`, `execSync`, `bash -c`, or held in a variable named for a command),
+  not in `print("git push failed")`. An approval counts only as a review's event
+  (`event="APPROVE"`, `gh pr review --approve`, or an event the program does not fix), the merge
+  endpoint only when sent with PUT, and a GraphQL merge only in a string that says `mutation`.
 - Agent frameworks that are handed tools (agno, CrewAI, AutoGen, smolagents, LangGraph and similar),
   and models called over HTTP from a `run:` step or a script, including providers such as Groq,
   DeepSeek, Mistral, OpenRouter and GitHub Models.

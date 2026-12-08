@@ -1289,5 +1289,57 @@
   "safe_run_artifact_action_checks_actor": {
     "vulnerable": false,
     "rules": []
+  },
+  "write_verdict_message_names_push": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "write_verdict_merge_status_then_comment": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "write_verdict_docstring_names_mutation": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "write_verdict_option_choices_approve": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "write_verdict_client_put_merge": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "write_verdict_pygithub_merge": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "write_verdict_review_event_from_agent": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "write_verdict_js_regex_backtick": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
   }
 }

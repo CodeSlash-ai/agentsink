@@ -223,38 +223,46 @@ const LANDS: [&str; 3] = ["approves a pull request", "merges a pull request", "p
 /// blanked before matching. An approval counts only as a review's event (`event="APPROVE"`,
 /// `--approve`); the merge endpoint only when it is sent with PUT or POST.
 fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
-    if !has(text, &["APPROVE", "--approve", "merge", "Merge", "push"]) {
+    if !has(text, &["APPROVE", "--approve", "merge", "Merge", "push", "create_review", "createReview"]) {
         return Vec::new();
     }
-    let code = code_only(text, ext_of(path), false);
+    let code = code_only(text, ext_of(path), Strings::Commands);
     let line_of = |pos: usize| code[..pos].matches('\n').count() + 1;
     let mut out = Vec::new();
-    let approve = rx!(r#"(?i:event)["']?\s*[=:]\s*["']?APPROVE\b|--event[\s=]+["']?APPROVE\b|["']--approve["']|\bgh\s+pr\s+review\b[^\n]*--approve"#);
+    // `create_review(event=verdict["event"])`: the agent may pick APPROVE
+    let approve = rx!(concat!(
+        r#"(?i:event)["']?\s*[=:]\s*["']?APPROVE\b|--event[\s=]+["']?APPROVE\b|["'](?:gh|review)["'][^\n]*["']--approve["']"#,
+        r#"|\bgh\s+pr\s+review\b[^\n]*--approve|\b(?:create_review|createReview)\([^)]*\bevent["']?\s*[=:]\s*[A-Za-z_]"#
+    ));
     if let Some(m) = approve.find(&code) {
         out.push((LANDS[0], line_of(m.start)));
     }
     let merge = rx!(concat!(
-        r#"\bpulls\.merge\(|\b(?:pr|pull|pull_request|pullrequest)\.merge\("#,
+        r#"\bpulls\.merge\(|\b(?:[A-Za-z]\w*_)?(?:pr|pull|pull_request|pullrequest)(?:_\w+)?\.merge\(|\bget_pull\([^)]*\)\.merge\("#,
         r#"|["']gh["']\s*,\s*["']pr["']\s*,\s*["']merge["']|\bgh\s+pr\s+merge\b"#
     ));
     let merge_url = rx!(r#"pulls/[^\s"'()]*/merge\b"#);
-    // the merge endpoint answers GET with whether the pull request was merged
-    let sent = rx!(r#"(?i:method)\s*[=:]\s*["'](?i:put|post)["']|\b(?:PUT|POST)\b|\b(?:requests|session|httpx|axios|client|http|got)\.(?:put|post)\("#);
+    // the merge endpoint merges on PUT only, and answers GET with whether it was merged
+    let sent = rx!(r#"(?i:method)\s*[=:]\s*["'](?i:put)["']|\bPUT\b|\.put\("#);
     let lines: Vec<&str> = code.split('\n').collect();
     let mut at = merge.find(&code).map(|m| line_of(m.start));
-    // GraphQL mutations are written inside query strings, which only lose their comments here
+    // GraphQL mutations are written inside query strings: those that say `mutation` are kept
     if has(text, &["mergePullRequest", "enablePullRequestAutoMerge"]) {
-        let queries = code_only(text, ext_of(path), true);
+        let queries = code_only(text, ext_of(path), Strings::Queries);
         if let Some(m) = rx!(r"\b(?:mergePullRequest|enablePullRequestAutoMerge)\b").find(&queries) {
             let l = queries[..m.start].matches('\n').count() + 1;
             at = Some(at.map_or(l, |a| a.min(l)));
         }
     }
     // the endpoint takes only PUT to merge: a PUT anywhere in the file will do
+    // (an HTTP client's put() near it, or any put() given the variable that holds it)
     let put_here = rx!(r#"["'\s(]PUT\b|\b(?:requests|session|httpx|axios|client|http|got)\.put\("#).is_match(&code);
+    let near = |l: usize| lines[l.saturating_sub(3)..(l + 3).min(lines.len())].iter().any(|x| sent.is_match(x) && !rx!(r"\.put\(").is_match(x) || rx!(r"\b(?:requests|session|httpx|axios|client|http|got)\.put\(").is_match(x));
     for m in merge_url.find_all(&code) {
         let l = line_of(m.start);
-        if put_here || lines[l.saturating_sub(3)..(l + 3).min(lines.len())].iter().any(|x| sent.is_match(x)) {
+        let held_in = rx!(r"^\s*(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)\s*[:=]").find(lines[l - 1]).and_then(|v| v.get(1).map(str::to_string));
+        let put_on_it = held_in.map_or(false, |v| lines.iter().any(|x| x.contains(".put(") && x.split(".put(").skip(1).any(|a| a.trim_start().starts_with(v.as_str()) && !a.trim_start()[v.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_'))));
+        if put_here || near(l) || put_on_it || rx!(r"\.put\(").is_match(lines[l - 1]) {
             at = Some(at.map_or(l, |a| a.min(l)));
             break;
         }
@@ -271,9 +279,11 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
 /// Program text with comments blanked, and string literals blanked unless they are one word
 /// (`"merge"`, a URL), hold a command where a command stands (`"git push origin"`,
 /// `` `cd x && gh pr merge ${n}` ``), start with a request (`'PUT /repos/...'`) or give a review's
-/// event (`'{"event": "APPROVE"}'`); with `strings`, string literals are all kept. Lines stay
-/// where they were.
-fn code_only(text: &str, ext: &str, strings: bool) -> String {
+/// event (`'{"event": "APPROVE"}'`). A command counts only where it is run: handed to an exec-like
+/// call (`subprocess.run(`, `os.system(`, `execSync(`, `bash -c`) or held in a variable named for a
+/// command; `print("git push failed")` is a message. With `Strings::Queries` only strings that
+/// say `mutation` are kept. Lines stay where they were.
+fn code_only(text: &str, ext: &str, strings: Strings) -> String {
     let js = matches!(ext, "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx" | "go" | "java" | "kt" | "rs" | "cs" | "php");
     let shell = matches!(ext, "sh" | "bash" | "zsh" | "");
     let b = text.as_bytes();
@@ -300,6 +310,33 @@ fn code_only(text: &str, ext: &str, strings: bool) -> String {
             i = end;
             continue;
         }
+        // a JavaScript regular expression literal (`/'/g`, `` /`/g ``) is not a string
+        if js && c == b'/' && !b[i..].starts_with(b"//") {
+            let before = out.iter().rev().find(|x| !x.is_ascii_whitespace()).copied().unwrap_or(b'\n');
+            if b"(,=:[!&|?{};+-*%<>~^\n".contains(&before) || out.ends_with(b"return") {
+                let mut j = i + 1;
+                let mut class = false;
+                let mut end = None;
+                while j < b.len() && b[j] != b'\n' {
+                    match b[j] {
+                        b'\\' => j += 1,
+                        b'[' => class = true,
+                        b']' => class = false,
+                        b'/' if !class => {
+                            end = Some(j);
+                            break;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if let Some(e) = end {
+                    blank(&mut out, &b[i..=e]);
+                    i = e + 1;
+                    continue;
+                }
+            }
+        }
         let quote = c == b'"' || c == b'\'' || (c == b'`' && js);
         if !quote {
             out.push(c);
@@ -319,6 +356,12 @@ fn code_only(text: &str, ext: &str, strings: bool) -> String {
             if b[j] == b'\n' && !triple && c != b'`' {
                 break;
             }
+            // `${ ... }` in a template literal is code: its strings and regular expressions may
+            // hold a backtick
+            if c == b'`' && b[j..].starts_with(b"${") {
+                j = template_expr_end(b, j + 2);
+                continue;
+            }
             if b[j] == c && (!triple || b[j..].starts_with(&[c, c, c])) {
                 end = Some(j);
                 break;
@@ -329,10 +372,15 @@ fn code_only(text: &str, ext: &str, strings: bool) -> String {
         let inner_end = end.unwrap_or(j.min(b.len()));
         let inner = &text[(i + open).min(inner_end)..inner_end];
         let t = inner.trim_start();
-        let keep = strings
-            || !t.contains(char::is_whitespace)
-            || rx!(r"^(?:PUT|POST|PATCH)\s|(?:^|&&|\|\||[;|(]|\bthen|\bdo)\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?(?:gh|git|hub|curl)\s").is_match(t)
-            || rx!(r#"(?i:event)["']?\s*[=:]\s*["']?APPROVE\b"#).is_match(t);
+        let keep = match strings {
+            Strings::Queries => inner.contains("mutation"),
+            Strings::Commands => {
+                !t.contains(char::is_whitespace)
+                    || rx!(r"^(?:PUT|PATCH)\s").is_match(t)
+                    || rx!(r#"(?i:event)["']?\s*[=:]\s*["']?APPROVE\b"#).is_match(t)
+                    || (rx!(r"(?:^|&&|\|\||[;|(]|\bthen|\bdo)\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?(?:gh|git|hub|curl)\s").is_match(t) && run_here(text, i))
+            }
+        };
         if keep {
             out.extend_from_slice(&b[i..close]);
         } else {
@@ -343,6 +391,76 @@ fn code_only(text: &str, ext: &str, strings: bool) -> String {
         i = close;
     }
     String::from_utf8(out).unwrap_or_default()
+}
+
+/// Where a template literal's `${ ... }` that starts at `from` ends (just past its `}`).
+fn template_expr_end(b: &[u8], from: usize) -> usize {
+    let mut depth = 1;
+    let mut j = from;
+    let mut last = b'{';
+    while j < b.len() {
+        let c = b[j];
+        match c {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return j + 1;
+                }
+            }
+            b'"' | b'\'' | b'`' => {
+                let mut k = j + 1;
+                while k < b.len() && b[k] != c && !(c != b'`' && b[k] == b'\n') {
+                    k += if b[k] == b'\\' { 2 } else { 1 };
+                }
+                j = k.min(b.len());
+            }
+            b'/' if b"(,=:[!&|?{};".contains(&last) => {
+                let mut k = j + 1;
+                let mut class = false;
+                while k < b.len() && b[k] != b'\n' && (b[k] != b'/' || class) {
+                    match b[k] {
+                        b'\\' => k += 1,
+                        b'[' => class = true,
+                        b']' => class = false,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                j = k.min(b.len());
+            }
+            _ => {}
+        }
+        if !c.is_ascii_whitespace() {
+            last = c;
+        }
+        j += 1;
+    }
+    b.len()
+}
+
+#[derive(Clone, Copy)]
+enum Strings {
+    /// keep words, requests, review events and commands where they are run
+    Commands,
+    /// keep GraphQL mutations
+    Queries,
+}
+
+/// Is a string that starts at `at` handed to something that runs it? Read from the start of the
+/// line before: an exec-like call opened there, a shell that runs its argument, or a variable
+/// named for a command.
+fn run_here(text: &str, at: usize) -> bool {
+    let line = text[..at].rfind('\n').unwrap_or(0);
+    let from = text[..line].rfind('\n').map_or(0, |p| p + 1);
+    let before = &text[from..at];
+    rx!(concat!(
+        r"\b(?:subprocess\.\w+|os\.(?:system|popen|exec\w*|spawn\w*)|check_output|check_call|Popen|getoutput|getstatusoutput",
+        r"|exec|execSync|execFile|execFileSync|spawn|spawnSync|execa|execaCommand|execCommand|sh|run|call|system|popen|shell_exec)\s*\(",
+        r"|\$\(|\b(?:eval|bash|zsh|ssh|sudo|xargs|nohup)\b|\bsh\s+-c\b",
+        r"|\b\w*(?:CMD|COMMAND|[Cc]md|[Cc]ommand)\w*\s*[:=]\s*[\[(]?\s*$"
+    ))
+    .is_match(before)
 }
 
 fn local_imports(path: &Path, text: &str) -> Vec<PathBuf> {
@@ -1782,6 +1900,13 @@ mod landing_tests {
         assert_eq!(lands("a.sh", "curl -X POST \"$API/pulls/$N/reviews\" -d '{\"event\": \"APPROVE\", \"body\": \"ok\"}'\n"), vec![LANDS[0]]);
         assert_eq!(lands("a.js", "await github.graphql(`mutation($id: ID!) { mergePullRequest(input: {pullRequestId: $id}) { clientMutationId } }`, {id});\n"), vec![LANDS[1]]);
         assert_eq!(lands("a.py", "url = f\"{api}/pulls/{n}/merge\"\n\n\n\n\nr = requests.put(url, headers=h)\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.py", "target = f\"/repos/o/r/pulls/{n}/merge\"\n\n\n\n\napi.put(target)\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.py", "os.system(\"GH_TOKEN=\" + t + \" gh pr merge \" + n)\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.py", "MERGE_CMD = \"gh pr merge --squash --auto\"\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.py", "pull_obj.merge(merge_method=\"squash\")\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.py", "pr.create_review(body=v[\"note\"], event=v[\"event\"])\n"), vec![LANDS[0]]);
+        assert_eq!(lands("a.js", "const m = `a ${v.replace(/`/g, \"\")} b`;\nexecSync(\"gh pr merge 1\");\n"), vec![LANDS[1]]);
+        assert_eq!(lands("a.js", "const r = v.score / 2; const u = \"https://x/repos/o/r/pulls/1/merge\";\nawait fetch(u, { method: \"PUT\" });\n"), vec![LANDS[1]]);
     }
 
     #[test]
@@ -1796,5 +1921,11 @@ mod landing_tests {
         assert!(lands("a.py", "msg = \"Thanks! A maintainer will review and run `gh pr merge` when ready.\"\n").is_empty());
         assert!(lands("a.js", "const msg = `Thanks! A maintainer will run gh pr merge after review.`;\n").is_empty());
         assert!(lands("a.js", "// mergePullRequest is done by hand\nlog(1);\n").is_empty());
+        assert!(lands("a.py", "print(\"git push is done by the release job, not here\")\n").is_empty());
+        assert!(lands("a.py", "raise SystemExit(f\"git push failed: {err}\")\n").is_empty());
+        assert!(lands("a.py", "merged = requests.get(f\"https://x/repos/o/r/pulls/{n}/merge\").ok\nrequests.post(f\"https://x/repos/o/r/issues/{n}/comments\")\n").is_empty());
+        assert!(lands("a.py", "\"\"\"Merging (mergePullRequest) is left to a maintainer.\"\"\"\nprint(1)\n").is_empty());
+        assert!(lands("a.py", "p.add_argument(\"--mode\", choices=[\"comment\", \"--approve\"])\n").is_empty());
+        assert!(lands("a.py", "q = queue.Queue(); q.put(v)\ns = requests.get(f\"https://x/repos/o/r/pulls/{n}/merge\")\n").is_empty());
     }
 }
