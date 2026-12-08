@@ -37,8 +37,8 @@ Both scripts need Python 3 and nothing else.
 - **It is not a measure of real-world accuracy.** A case is a few dozen lines. Real workflows are
   longer and messier, and a tool can do well here and badly there, or the other way round.
 - Results for other scanners are in [`../COMPARISON.md`](../COMPARISON.md), with their caveats.
-  That document was written before this runner existed and uses an earlier, smaller set of cases
-  and pairs.
+  That document was written before this runner existed, and its tables cover fewer cases and
+  pairs.
 
 ## The cases
 
