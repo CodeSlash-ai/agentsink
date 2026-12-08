@@ -1,0 +1,24 @@
+name: New advisories
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+permissions:
+  contents: read
+  issues: write
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Advisories no issue tracks yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue list --state all --limit 1000 --json title --jq '.[].title' | grep -oE 'CVE-[0-9]+-[0-9]+' | sort -u > tracked.txt
+          jq -r '.Results[].Vulnerabilities[].VulnerabilityID' scan.json | sort -u > found.txt
+          grep -v -x -F -f tracked.txt found.txt > new.txt || true
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: Read new.txt and open one issue for each advisory listed in it.
+          claude_args: --allowedTools "Read,Bash(gh issue create:*)"

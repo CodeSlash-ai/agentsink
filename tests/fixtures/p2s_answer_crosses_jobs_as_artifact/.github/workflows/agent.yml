@@ -1,0 +1,42 @@
+name: Suggest a fix
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ask for a patch
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          mkdir -p handoff
+          claude -p "Write a patch for this report: $ISSUE_BODY" --allowedTools "Read,Grep" > handoff/fix.patch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: draft
+          path: handoff/
+  publish:
+    needs: draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: draft
+          path: incoming
+      - name: Apply and push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git checkout -b "fix/${{ github.event.issue.number }}"
+          git apply incoming/fix.patch
+          git commit -am "Suggested fix"
+          git push origin HEAD

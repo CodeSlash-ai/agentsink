@@ -915,5 +915,38 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "p2s_answer_crosses_jobs_as_artifact": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001",
+      "AWI003"
+    ]
+  },
+  "safe_artifact_of_other_name": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_program_other_subcommand": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_program_agent_subcommand": {
+    "vulnerable": true,
+    "rules": [
+      "AWI001"
+    ]
+  },
+  "safe_file_only_sifts": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "p2a_file_sifted_and_shown": {
+    "vulnerable": false,
+    "rules": [
+      "AWI001"
+    ]
   }
 }

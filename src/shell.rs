@@ -428,6 +428,15 @@ fn line_taints(host: &mut dyn Host, text: &str, ln: usize, tv: &TMap, files: &TM
             via_var.extend(ts.iter().map(|t| t.then(format!("read from shell variable ${name}"), file, ln)));
         }
     }
+    // `grep -v -F -f seen.txt ids.txt > new.txt`: the pattern file decides which lines of the
+    // other input come through, and none of its own text does
+    let sifted;
+    let text: &str = if text.contains("grep") && rx!(r"\bgrep\b[^|;&]*?\s(?:-\w*f|--file)[= ]").is_match(text) {
+        sifted = rx!(r#"(\bgrep\b[^|;&]*?\s(?:-\w*f|--file)[= ]\s*)"?[\w./${}-]+"?"#).replace_all(text, |m| m.get(1).unwrap_or("").to_string());
+        &sifted
+    } else {
+        text
+    };
     for i in look.candidates(files, text) {
         let (fname, ts) = &files.items[i];
         // a folder (name ending in `/`) taints every path under it

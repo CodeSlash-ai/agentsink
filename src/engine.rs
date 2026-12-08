@@ -154,6 +154,8 @@ struct WfState {
     job_soft: HashMap<String, String>,
     /// Each job's own condition.
     job_if: HashMap<String, String>,
+    /// What earlier jobs uploaded: artifact name, then each tainted file by its path inside it.
+    artifacts: Vec<(String, Vec<(String, Vec<Taint>)>)>,
 }
 
 pub struct Analyzer {
@@ -1242,7 +1244,7 @@ impl Analyzer {
             None => (own, None, BTreeSet::new(), BTreeSet::new(), OMap::new(), None, None),
         };
         let unknown = !is_call && !triggers.is_empty() && triggers.iter().all(|(k, _)| k == "workflow_call");
-        let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new(), checkers: BTreeSet::new(), job_soft: HashMap::new(), job_if: HashMap::new() };
+        let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new(), checkers: BTreeSet::new(), job_soft: HashMap::new(), job_if: HashMap::new(), artifacts: Vec::new() };
         for (id, job) in wf.get("jobs").as_map().map(|m| m.iter().collect::<Vec<_>>()).unwrap_or_default() {
             let mut text = Vec::new();
             job.strings(&mut text);
@@ -1539,7 +1541,87 @@ impl Analyzer {
         }
 
         let mut files: TMap = OMap::new();
+        // what an earlier job of this workflow uploaded and this one downloads: the files keep
+        // what they held, whichever job reads them
+        if !st.artifacts.is_empty() {
+            for step in job.get("steps").as_seq().map(|v| &v[..]).unwrap_or(&[]) {
+                if !step.get("uses").text().to_lowercase().starts_with("actions/download-artifact") {
+                    continue;
+                }
+                let with = step.get("with");
+                // another repository's or another run's artifacts are not this workflow's
+                if !with.get("run-id").text().is_empty() || !with.get("repository").text().is_empty() {
+                    continue;
+                }
+                let want = with.get("name").text();
+                let dir = artifact_path(with.get("path").text());
+                let line = step.get("uses").line();
+                for (name, held) in &st.artifacts {
+                    let named = !want.is_empty() && !want.contains("${{");
+                    if named && !name.contains("${{") && name != want {
+                        continue;
+                    }
+                    for (rel, ts) in held {
+                        let ts: Vec<Taint> = ts.iter().map(|t| t.then(format!("downloaded again from artifact `{name}`"), &cx.file, line)).collect();
+                        let mut keys = vec![if dir.is_empty() { rel.clone() } else { format!("{dir}/{rel}") }];
+                        if want.is_empty() {
+                            // without a name every artifact lands in a folder of its own
+                            keys.push(if dir.is_empty() { format!("{name}/{rel}") } else { format!("{dir}/{name}/{rel}") });
+                        }
+                        if !dir.is_empty() {
+                            keys.push(format!("{dir}/"));
+                        }
+                        for key in keys {
+                            let cur = files.get(&key).cloned().unwrap_or_default();
+                            files.insert(key, merge2(&cur, &ts));
+                        }
+                    }
+                }
+            }
+        }
         self.steps(job.get("steps"), &cx, &mut lv, &mut files, &jc, depth);
+        for step in job.get("steps").as_seq().map(|v| &v[..]).unwrap_or(&[]) {
+            if !step.get("uses").text().to_lowercase().starts_with("actions/upload-artifact") {
+                continue;
+            }
+            let with = step.get("with");
+            let name = if with.get("name").text().is_empty() { "artifact".to_string() } else { with.get("name").text().to_string() };
+            let line = step.get("uses").line();
+            let mut held: Vec<(String, Vec<Taint>)> = Vec::new();
+            for raw in with.get("path").text().lines() {
+                let raw = raw.trim();
+                if raw.is_empty() || raw.starts_with('!') {
+                    continue;
+                }
+                let whole = artifact_path(raw);
+                let (base, glob) = match whole.find('*') {
+                    Some(at) => (whole[..at].trim_end_matches('/').to_string(), true),
+                    None => (whole.clone(), false),
+                };
+                for (k, ts) in files.iter() {
+                    if ts.is_empty() || k.starts_with('\u{0}') || k.starts_with('\u{1}') || k.starts_with('-') || k.ends_with('/') {
+                        continue;
+                    }
+                    let key = artifact_path(k);
+                    let rel = if key == base && !glob {
+                        key.rsplit('/').next().unwrap_or(&key).to_string()
+                    } else if base.is_empty() || base == "." {
+                        key.clone()
+                    } else if let Some(rest) = key.strip_prefix(&format!("{base}/")) {
+                        rest.to_string()
+                    } else if glob && key.starts_with(&base) && !base.is_empty() {
+                        key.rsplit('/').next().unwrap_or(&key).to_string()
+                    } else {
+                        continue;
+                    };
+                    let ts: Vec<Taint> = ts.iter().map(|t| t.then(format!("uploaded in artifact `{name}`"), &cx.file, line)).collect();
+                    held.push((rel, ts));
+                }
+            }
+            if !held.is_empty() {
+                st.artifacts.push((name, held));
+            }
+        }
         crate::config::check(self, job, wf, &cx, &jc);
         let mut outs: TMap = OMap::new();
         if let Some(m) = job.get("outputs").as_map() {
@@ -2578,4 +2660,14 @@ fn lookup_gates(job: &Y) -> bool {
     }
     // no step holds it (a called workflow's inputs, say): not in view, so given the benefit
     !found
+}
+
+/// A path as steps and artifact actions both write it: no `./`, no trailing slash, and the
+/// runner's folders spelled one way.
+fn artifact_path(p: &str) -> String {
+    let p = p.trim().trim_matches(|c| c == '"' || c == '\'');
+    let p = rx!(r"\$\{\{\s*runner\.temp\s*\}\}|\$\{RUNNER_TEMP\}").replace_all(p, |_| "$RUNNER_TEMP".to_string());
+    let p = rx!(r"(?:\$\{\{\s*github\.workspace\s*\}\}|\$\{?GITHUB_WORKSPACE\}?)/?").replace_all(&p, |_| String::new());
+    let p = rx!(r"\$\{(\w+)\}").replace_all(&p, |m| format!("${}", m.get(1).unwrap_or("")));
+    p.trim_start_matches("./").trim_end_matches('/').to_string()
 }

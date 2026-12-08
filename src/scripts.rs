@@ -453,7 +453,12 @@ pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary
         return Summary::default();
     }
     seen.push(path.clone());
-    let (mut s, imports) = own_summary(&path);
+    let own = own_summary(&path);
+    with_imports(own, index, seen)
+}
+
+/// A file's own summary together with what the local files it imports do.
+fn with_imports((mut s, imports): (Summary, Vec<PathBuf>), index: &Index, seen: &mut Vec<PathBuf>) -> Summary {
     for imp in imports {
         let sub = summarize(&imp, index, seen);
         s.env_read.extend(sub.env_read);
@@ -589,6 +594,23 @@ fn signature_in(map: &TMap, reach: Option<&Reach>) -> String {
 fn summary_of(path: &Path, index: &Index) -> Summary {
     let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     SUMMARIES.get_or(&key, || graded(summarize(path, index, &mut Vec::new())))
+}
+
+static SUB_SUMMARIES: Shared<(PathBuf, String), Option<Summary>> = Shared::new();
+
+/// The summary of what one subcommand of a program runs (`tool.py publish`), when the program
+/// picks its work from a command word and `sub` is one of them; otherwise the whole file's.
+fn summary_for(path: &Path, index: &Index, sub: Option<&str>) -> Summary {
+    let Some(sub) = sub else { return summary_of(path, index) };
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let cut = SUB_SUMMARIES.get_or(&(key.clone(), sub.to_string()), || {
+        let text = read(&key)?;
+        let ext = if ext_of(&key) == "py" { "py" } else { "js" };
+        let pruned = crate::subcmd::only(&text, ext, sub)?;
+        let mut seen = vec![key.clone()];
+        Some(graded(with_imports(summary_of_text(&key, pruned), index, &mut seen)))
+    });
+    cut.unwrap_or_else(|| summary_of(path, index))
 }
 
 /// A framework agent whose tools only look things up is a model call, not an agent that can act.
@@ -1029,7 +1051,9 @@ pub fn follow(host: &mut RunHost, text: &str, line: usize, vars: &TMap, files: &
             let first = words(&args).into_iter().next();
             shell_script(host, &path, &rel, vars, files, &passed, first.as_deref(), &mut out);
         } else {
-            program(host, &path, &rel, line, vars, &passed, if stdin { here } else { &[] }, &caller, &mut out);
+            // the command word: the first argument that is not an option
+            let word = words(&args).into_iter().find(|w| !w.starts_with('-'));
+            program(host, &path, &rel, line, vars, &passed, if stdin { here } else { &[] }, &caller, word.as_deref(), &mut out);
         }
     }
     found.then_some(out)
@@ -1377,9 +1401,10 @@ fn program(
     passed: &[Vec<Taint>],
     stdin: &[Taint],
     caller: &str,
+    sub: Option<&str>,
     out: &mut Nested,
 ) {
-    let s = summary_of(path, &host.an.index);
+    let s = summary_for(path, &host.an.index, sub);
     if s.agent.is_none() {
         if s.prints_stored {
             let an = host.an;

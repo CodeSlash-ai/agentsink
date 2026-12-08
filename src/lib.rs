@@ -13,6 +13,7 @@ pub mod report;
 pub mod scripts;
 pub mod shell;
 pub mod specs;
+pub mod subcmd;
 pub mod yaml;
 
 use std::path::{Path, PathBuf};
