@@ -1358,7 +1358,12 @@ impl Analyzer {
         consts.retain(|(n, _)| lower.iter().filter(|l| **l == n.to_lowercase()).count() == 1);
         // and the value is fixed only if no step could change the environment: a write to
         // GITHUB_ENV, `core.exportVariable`, a program or an action whose doings are not in view
-        let could_set = job.get("steps").as_seq().map(|v| &v[..]).unwrap_or(&[]).iter().any(|step| {
+        // (asked only when some step's `if:` reads the environment at all)
+        let asked = !consts.is_empty() && job.get("steps").as_seq().map(|v| v.iter().any(|step| step.get("if").text().contains("env."))).unwrap_or(false);
+        if !asked {
+            consts.clear();
+        }
+        let could_set = asked && job.get("steps").as_seq().map(|v| &v[..]).unwrap_or(&[]).iter().any(|step| {
             let uses = step.get("uses").text().to_lowercase();
             let known = ["actions/checkout@", "actions/setup-", "actions/cache", "actions/upload-artifact", "actions/download-artifact", "actions/github-script@"];
             let mut said = Vec::new();

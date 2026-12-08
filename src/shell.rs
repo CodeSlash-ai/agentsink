@@ -532,7 +532,8 @@ pub fn analyze(
     // given to a variable is one of several it may end up with.
     let mut blocks: Vec<bool> = Vec::new();
     // variables the script has compared with a fixed list: no one's choice of text where that held
-    let pins = crate::pins::pinned(&lines);
+    // worked out only once some variable holds outside text: most scripts never get there
+    let mut pins: Option<Vec<Vec<(String, bool)>>> = None;
 
     for (idx, (offset, text)) in lines.iter().enumerate() {
         let stripped = text.trim();
@@ -575,7 +576,10 @@ pub fn analyze(
             }
         }
         let mut set_aside: Vec<(String, Vec<Taint>)> = Vec::new();
-        for (var, literal) in &pins[idx] {
+        if pins.is_none() && tv.values().any(|ts| !ts.is_empty()) {
+            pins = Some(crate::pins::pinned(&lines));
+        }
+        for (var, literal) in pins.as_ref().map(|p| &p[idx][..]).unwrap_or(&[]) {
             // a number or a hash carries no text, but whoever wrote it still picks which one a
             // command that writes is pointed at
             if !literal

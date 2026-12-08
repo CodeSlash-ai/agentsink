@@ -207,6 +207,28 @@ pub fn pinned(lines: &[(usize, String)]) -> Vec<Vec<(String, bool)>> {
     if !lines.iter().any(|(_, l)| l.contains("case ") || l.contains("==") || l.contains("=~") || l.contains(" = ") || l.contains("!=")) {
         return out;
     }
+    // and most scripts with comparisons have none of the kind that pins anything: look for one
+    // line that could, before working out the blocks
+    let could = lines.iter().any(|(_, l)| {
+        let t = l.trim();
+        if t.starts_with("case ") {
+            return rx!(r#"^case\s+"?\$\{?[A-Za-z_]\w*\}?"?\s+in\b"#).is_match(t);
+        }
+        if t.starts_with("for ") {
+            return t.contains("[@]}");
+        }
+        if let Some(rest) = t.strip_prefix("if ") {
+            let cond = rest.split_once("; then").map(|(c, _)| c).unwrap_or(rest).trim_end_matches(';').trim();
+            return pinned_by(cond, &[]).is_some();
+        }
+        if t.starts_with("[[") {
+            return t.find("]] ||").map(|at| pinned_by(&t[..at + 2], &[]).is_some()).unwrap_or(false);
+        }
+        false
+    });
+    if !could {
+        return out;
+    }
     // block structure: for every line that opens a block, the line that closes it, and for an
     // `if`, where its first `else` or `elif` is
     let mut close: Vec<Option<usize>> = vec![None; n];

@@ -596,6 +596,7 @@ fn summary_of(path: &Path, index: &Index) -> Summary {
     SUMMARIES.get_or(&key, || graded(summarize(path, index, &mut Vec::new())))
 }
 
+static DISPATCHES: Shared<PathBuf, bool> = Shared::new();
 static SUB_SUMMARIES: Shared<(PathBuf, String), Option<Summary>> = Shared::new();
 
 /// The summary of what one subcommand of a program runs (`tool.py publish`), when the program
@@ -603,6 +604,13 @@ static SUB_SUMMARIES: Shared<(PathBuf, String), Option<Summary>> = Shared::new()
 fn summary_for(path: &Path, index: &Index, sub: Option<&str>) -> Summary {
     let Some(sub) = sub else { return summary_of(path, index) };
     let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // most programs take no command word at all: asked once per file, not once per argument
+    let dispatches = DISPATCHES.get_or(&key, || {
+        read(&key).map(|t| t.contains("sys.argv[1]") || t.contains("add_subparsers(") || t.contains("process.argv[2]")).unwrap_or(false)
+    });
+    if !dispatches {
+        return summary_of(path, index);
+    }
     let cut = SUB_SUMMARIES.get_or(&(key.clone(), sub.to_string()), || {
         let text = read(&key)?;
         let ext = if ext_of(&key) == "py" { "py" } else { "js" };
