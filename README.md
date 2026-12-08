@@ -223,20 +223,32 @@ steps:
 - A job that insists a needed job succeeded (`always() && needs.check.result == 'success'`) inherits
   that job's check. Inside an `||` it does not.
 - A check two jobs back: a job that needs a job that went past a home-made authorisation check.
-- An approval environment: `environment:` named for it (`external-contributor`, `manual-approval`)
-  or on a job named for approving. One level down with a note, because the environment's protection
-  rules are not in the repository. An environment named after what the job does (`pr-review`) is not one.
+- An approval environment: `environment:` named for it (`external-contributor`, `manual-approval`).
+  One level down with a note, because the environment's protection rules are not in the
+  repository. An environment named after what the job does (`pr-review`) is not one, and one given
+  by an expression counts only when every value it can take is named for approval.
 - A step that works out whether the pull request comes from this repository, when the agent step
   only runs on its output.
 - A label the job refuses (`!contains(labels, 'skip')`) is not a label it waits for.
 - Agents that cannot act, one level down each: Claude Code with `Bash`, `Write` and `Edit` in
-  `--disallowedTools` (this holds in an outsider's checkout too), or with a shell limited to
+  `--disallowedTools` (over an outsider's checkout only with `--bare` or `--setting-sources`, or
+  when the job deletes `.claude` first, since the checkout's own settings could grant them back), or with a shell limited to
   commands that read (`Bash(gh issue view:*)`); opencode with edits denied and the shell denied or
   limited (`OPENCODE_PERMISSION`); Codex Action with a `permission-profile` that a TOML file in the
   repository defines as read-only with no network; `--sandbox read-only` passed as list items from
   a Python or JavaScript program.
 - A `gh` command elsewhere in the step does not make an agent "told to fetch" when its tool
   allow-list has no `gh`.
+- A value the script has checked: compared for equality with literals it wrote itself (a `case`
+  branch, an `if`, a loop over an array of literals that sets a flag, a guard that exits) or
+  matched against an anchored pattern of letters, digits, `.`, `_` and `-`. It is not followed in
+  the part of the script that only runs when the check held. A prefix or glob match is not a check.
+- A step whose `if:` needs an environment variable to equal a value the workflow fixes to another.
+- The pattern file of `grep -f`: it decides which lines come through and passes none of its own.
+
+A permission lookup lowers a finding only when it can stop something: its step can fail on the
+answer, a later `if:` or a job output reads what it found, or it picks the agent's tools. A step
+that copies the author's association into an output or the prompt and names no role is not a check.
 
 ## Limits
 
@@ -257,8 +269,15 @@ steps:
   there on only the scripts the workflow calls directly are read. The report says when this happens.
 - Agents started through a wrapper the scanner does not know are seen only by the two signs above
   (an agent's permission mode, or a binary given a model and a prompt). Others are missed.
-- A Python or JavaScript program called from several jobs is not split by subcommand the way a shell
-  script is: a finding in it can carry the permissions of the wrong job.
+- A Python or JavaScript program is split by subcommand only in the plainest forms (an `if`/`elif`
+  chain or a `switch` on the command word). Commands registered by decorators or looked up by
+  name leave the file whole, and a finding in it can then carry the permissions of the wrong job.
+- Files are followed through `upload-artifact` and `download-artifact` between jobs of one
+  workflow when the paths are written out. A path held in a shell variable of a called script is
+  not matched.
+- Whether a file's text reaches what a Python or JavaScript program writes is not worked out: a
+  program given a tainted file and an output path is assumed to pass the text on, also when it
+  only uses the file to decide what to drop.
 - A gh-aw finding rates what the agent may ask for. It does not weigh that system's own output
   sanitising and threat-detection pass.
 - A file written in one job and downloaded as an artifact in another is not followed.
