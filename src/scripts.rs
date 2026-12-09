@@ -2015,10 +2015,14 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
         }
     }
     let reads_before = host.an.cx_reads.get();
+    // The answer holds the trace of the run that worked it out (which step, which line), so it
+    // is shared only within one workflow file, where the steps run in a fixed order: the first
+    // caller's trace is the one every caller of that workflow sees, whichever thread runs it.
     let key = (
         path.to_path_buf(),
         format!(
-            "{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}",
+            "{}|{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}",
+            host.an.origin.get(),
             handed.iter().map(|(k, v)| format!("{k}={}", one_signature(v))).collect::<Vec<_>>().join(";"),
             sub.unwrap_or(""),
             host.cx.triggers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
