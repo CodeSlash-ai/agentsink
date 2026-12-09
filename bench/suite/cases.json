@@ -1835,6 +1835,14 @@
       "pair": null
     },
     {
+      "name": "safe_gha_mention_cut",
+      "path": "tests/fixtures/safe_gha_mention_cut",
+      "label": "safe",
+      "rules": [],
+      "what": "A handle cut out of the issue body by grep -o to letters, digits, _ and -; and the number of a grouped expression.",
+      "pair": null
+    },
+    {
       "name": "safe_gha_pwn_comment_head_sha",
       "path": "tests/fixtures/safe_gha_pwn_comment_head_sha",
       "label": "safe",

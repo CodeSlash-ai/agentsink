@@ -1,0 +1,18 @@
+name: Thank a helper
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: write
+jobs:
+  thank:
+    runs-on: ubuntu-latest
+    steps:
+      - id: pick
+        run: |
+          HANDLE=$(jq -r '.issue.body' "$GITHUB_EVENT_PATH" | grep -o '@[a-zA-Z0-9_-]\+' | head -n 1)
+          HANDLE=${HANDLE#"@"}
+          echo "handle=$HANDLE" >> "$GITHUB_OUTPUT"
+      - run: |
+          echo "Thanks to ${{ steps.pick.outputs.handle }}" >> THANKS.md
+      - run: echo "${{ (github.event.pull_request || github.event.issue).number }}" > ITEM

@@ -453,6 +453,24 @@ pub fn enum_var(script: &str, name: &str) -> bool {
     false
 }
 
+/// Is this line `name=$(... | grep -o '<pattern>' ...)` with a pattern whose only repeated part
+/// is a class of letters, digits, `_`, `-` or `@` (`'@[a-zA-Z0-9_-]\+'`)?
+pub fn grep_narrowed(line: &str, name: &str) -> bool {
+    let Some(m) = rx!(r#"^\s*(?:local\s+|export\s+)?([A-Za-z_]\w*)=["']?\$\(.*\bgrep\s+-[A-Za-z]*o[A-Za-z]*\s+(?:-\w+\s+)*['"]([^'"]+)['"]"#).find(line) else {
+        return false;
+    };
+    if m.get(1) != Some(name) {
+        return false;
+    }
+    let pat = m.get(2).unwrap_or("");
+    let outside = rx!(r"\[[^\]]*\]").replace_all(pat, |_| String::new());
+    rx!(r"\[[A-Za-z0-9_@\\-]+\]").is_match(pat)
+        && !pat.contains("[^")
+        && rx!(r"^[A-Za-z0-9_@\-\\+*{},^$]*$").is_match(&outside)
+        && !outside.contains("\\S")
+        && !outside.contains("\\W")
+}
+
 pub fn checked_var(script: &str, name: &str) -> bool {
     if name.is_empty() || !script.contains("=~") {
         return false;
@@ -590,6 +608,15 @@ mod tests {
         assert!(runs_workspace_code("make test", None).is_some());
         assert!(runs_workspace_code("git log --format=make", None).is_none());
         assert!(runs_workspace_code("sudo make install", None).is_some());
+    }
+
+    #[test]
+    fn grep_cut() {
+        let l = "          USERNAME=$(jq -r '.issue.body' \"$GITHUB_EVENT_PATH\" | grep -o '@[a-zA-Z0-9_-]\\+' | head -n 1)";
+        assert!(grep_narrowed(l, "USERNAME"));
+        assert!(!grep_narrowed(l, "OTHER"));
+        assert!(!grep_narrowed("X=$(echo \"$B\" | grep -o '[^ ]*')", "X"));
+        assert!(!grep_narrowed("X=$(echo \"$B\" | grep -oE 'v.*')", "X"));
     }
 
     #[test]

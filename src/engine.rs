@@ -3176,6 +3176,21 @@ impl Analyzer {
         self.report(rule, base, title, message, &taints, cx, &cx.file, ln, fix, notes, "high");
     }
 
+    /// Lines `from..=to` (1-based) of a workflow file as written, read once per file and charged
+    /// to the work budget.
+    fn classic_raw_lines(&self, file: &str, from: usize, to: usize) -> Vec<String> {
+        let mut cache = self.classic_lines.borrow_mut();
+        if cache.as_ref().map(|(f, _)| f != file).unwrap_or(true) && self.classic_spend(4096) {
+            let text = std::fs::read_to_string(self.root.join(file)).unwrap_or_default();
+            let _ = self.classic_spend(text.len());
+            *cache = Some((file.to_string(), text.lines().map(|l| l.to_string()).collect()));
+        }
+        match cache.as_ref().filter(|(f, _)| f == file) {
+            Some((_, ls)) if from >= 1 && from <= to => ls.iter().skip(from - 1).take(to - from + 1).cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The check a job makes before going on, as the GHA rules see it: an environment of any
     /// name (its reviewers are not in the repository), a needed job that is named for a check or
     /// went past one, a bot-only `if:`, or a step that stops the job on a permission lookup.
@@ -3275,6 +3290,10 @@ impl Analyzer {
                 let before = &s[start..off];
                 before.matches('\'').count() % 2 == 0 && before.matches('"').count() % 2 == 0 && before.matches('`').count() % 2 == 0
             };
+            // a field of a grouped expression (`(a || b).number`) named for what holds no text
+            if rx!(r"\)\s*\.\s*([A-Za-z_]\w*)\s*$").find(body).and_then(|m| m.get(1)).map(crate::classic::textless_name).unwrap_or(false) {
+                continue;
+            }
             for (r, json) in crate::classic::value_refs(body) {
                 if json && bare_js {
                     continue;
@@ -3307,6 +3326,16 @@ impl Analyzer {
                         continue;
                     }
                     if cx.run_branches_fixed && t.source.ends_with("workflow_run.head_branch") {
+                        continue;
+                    }
+                    // a shell variable on the way was cut down by `grep -o` to a class of letters,
+                    // digits, `_` and `-`
+                    let narrowed = t.hops.iter().filter(|h| h.file == cx.file).take(6).any(|h| {
+                        let Some(v) = h.text.strip_prefix("read from shell variable $") else { return false };
+                        let v = v.trim();
+                        self.classic_spend(30 * 128) && self.classic_raw_lines(&cx.file, h.line.saturating_sub(30).max(1), h.line).iter().any(|l| crate::classic::grep_narrowed(l, v))
+                    });
+                    if narrowed {
                         continue;
                     }
                     if crate::classic::textless_name(r.rsplit('.').next().unwrap_or("")) && !r.starts_with("github.") {
@@ -3640,13 +3669,7 @@ impl Analyzer {
             let uses_v = if pinned {
                 // the version in the comment on the line of `uses:`
                 let line = match st.get("uses") { Y::Str(y) => y.line, _ => 0 };
-                let mut cache = self.classic_lines.borrow_mut();
-                if cache.as_ref().map(|(f, _)| f != &cx.file).unwrap_or(true) && self.classic_spend(4096) {
-                    let text = std::fs::read_to_string(self.root.join(&cx.file)).unwrap_or_default();
-                    let _ = self.classic_spend(text.len());
-                    *cache = Some((cx.file.clone(), text.lines().map(|l| l.to_string()).collect()));
-                }
-                let raw = cache.as_ref().filter(|(f, _)| f == &cx.file).and_then(|(_, ls)| ls.get(line.saturating_sub(1))).cloned().unwrap_or_default();
+                let raw = self.classic_raw_lines(&cx.file, line, line).join("\n");
                 rx!(r"#\s*(v\d+)").find(&raw).and_then(|m| m.get(1)).map(|v| format!("actions/checkout@{v}")).unwrap_or_else(|| uses.clone())
             } else {
                 uses.clone()
@@ -3684,6 +3707,14 @@ impl Analyzer {
         // a run step that lists or fetches artifacts some other way than `gh run download` (an API
         // call, a zip it saves) unpacks nothing by itself
         let artifact = artifact.filter(|_| !uses.is_empty() || rx!(r"\bgh\s+run\s+download\b").is_match(run));
+        // dawidd6/action-download-artifact with `skip_unpack: true` leaves the zip as it came
+        let (artifact, kept_zip) = match artifact {
+            Some(t) if uses.starts_with("dawidd6/action-download-artifact") && st.get("with").get("skip_unpack").text().trim() == "true" => (None, Some(t)),
+            a => (a, None),
+        };
+        if let Some(t) = kept_zip {
+            state.art_zip = Some(t);
+        }
         if let Some(t) = artifact {
             let dir = if uses.is_empty() {
                 rx!(r"\s(?:-D|--dir)[= ]+['\x22]?([\w./${}-]+)").find(run).and_then(|m| m.get(1).map(|s| s.to_string())).unwrap_or_default()

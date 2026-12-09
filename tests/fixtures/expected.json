@@ -1581,5 +1581,9 @@
     "rules": [
       "GHA002"
     ]
+  },
+  "safe_gha_mention_cut": {
+    "vulnerable": false,
+    "rules": []
   }
 }

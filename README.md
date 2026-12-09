@@ -360,6 +360,14 @@ For the GHA rules:
   Nor when it is set by a `jq` filter that reads only fields with a fixed set of values (`.state`,
   `.merged`, a number), or when a variable earlier on its way was checked against such a pattern
   (the number a lookup was made with). `jq --ascii-output` leaves one line too.
+- A value cut down on its way by `grep -o` to a class of letters, digits, `_` and `-`
+  (`'@[a-zA-Z0-9_-]\+'`), and a field named for a number of a grouped expression
+  (`(github.event.pull_request || github.event.issue).number`), are not reported.
+- An artifact that `dawidd6/action-download-artifact` keeps zipped (`skip_unpack: true`) is
+  unpacked only by a later `unzip`, and only the members it names.
+- For GHA002 a `docker/build-push-action` or `docker/bake-action` whose context is the checkout
+  runs the checkout's code (the Dockerfile's `RUN` lines); with no context, build-push-action
+  builds from git at the event's own commit and is not counted.
 - For GHA002, the checkouts the agent rules already recognise (the head's ref or SHA, `refs/pull/`,
   `gh pr checkout`, the triggering run's head on `workflow_run`), narrowed: a `run:` step has to
   put the head in the working tree (`gh pr checkout`, or `git checkout`, `switch` or `reset
@@ -389,7 +397,9 @@ For the GHA rules:
   download`, `unzip` without `-o`) can only add files, and a finding for code run after it is one
   level lower; `unzip` of named members unpacks only those.
 - A `workflow_run` whose `branches:` are all plain names fixes the triggering run's branch name to
-  one of them, so it is not pasted text an outsider writes (the code of that branch still is). A job
+  one of them, so it is not pasted text an outsider writes (the code of that branch still is: a
+  fork may name its branch `main`, so the filter does not lower a GHA002 finding, and neither does
+  `conclusion == 'success'`, which the fork's own run decides). A job
   whose `if:` admits only runs that were not for a pull request (`workflow_run.event ==
   'release'`, `workflow_run.head_sha == github.sha`) is not reported for the triggering run.
 - On `workflow_run`, the workflows it follows (`workflows:`) are looked up in the repository: when
