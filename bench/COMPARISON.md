@@ -4,7 +4,8 @@ Sections 1 to 5 were run on 7 December 2026 with agentsink 0.2.0 (the Rust versi
 Aikido's Opengrep rules were not run.
 
 > Sections 1 to 4 were run on 7 December 2026 against two other scanners with an earlier build. Sections 5 and 6
-> were run on 8 December 2026 against thirteen, with the current build.
+> were run on 8 December 2026 against thirteen, with the current build. Section 7 was run on 9 December 2026
+> on 2,000 public repositories, with agentsink 0.3.0 from `main`.
 
 **Read this first.** The 45 labelled cases were written or chosen by the authors of agentsink while building
 it (five are minimised from real public workflows, see section 4), and the "safe" labels are our judgement. The table shows how the three tools behave on these
@@ -358,6 +359,98 @@ have not been reviewed again.
 The reviewers are language-model agents reading static files. Their verdicts are a second opinion, not ground
 truth, and no finding was confirmed by running anything.
 
+
+## 7. Thirteen tools on 2,000 public repositories, and what the others find that agentsink does not (9 December 2026)
+
+**Setup.** agentsink 0.3.0 as it is on `main` (AI-agent rules only; the classic rules in section 8 are not
+yet in it). The thirteen other scanners at the versions installed on 7 December 2026 (zizmor 1.33.1, poutine
+1.1.6, sisakulint 0.4.5, octoscan 0.1.7, actionlint 1.7.12, semgrep's GitHub Actions rules run with opengrep
+2.1.0, Aikido's rules, ci-agent-audit 0.1.4, agentic-actions-guard 1.10.39, agentic-workflow-guard 1.0.0,
+gh-prompt-scan 0.1.5, agent-ci-trigger-audit 0.1.0, grackle 0.1.8). Each ran offline, with no tokens, on
+the same 2,000 public repositories, drawn with a fixed seed from the larger corpus of section 6: 1,000 with
+an AI-agent workflow and 1,000 without.
+
+### How much each tool reports
+
+| Tool | Findings | At high or above | Repositories failing at high (of 2,000) |
+|---|---|---|---|
+| agentsink | 4,925 | — | 31 |
+| sisakulint | 108,412 | 107,287 | 1,930 |
+| zizmor | 144,994 | 74,782 | 1,907 |
+| agentic-workflow-guard | 9,501 | 5,274 | 1,287 |
+| agentic-actions-guard | 15,705 | 5,861 | 1,219 |
+| semgrep rules | 65,673 | 6,313 | 825 |
+| ci-agent-audit | 2,345 | 855 | 402 |
+| poutine | 31,247 | 4,392 | 354 |
+| gh-prompt-scan | 1,365 | 181 | 107 |
+| actionlint | 10,265 | 85 | 53 |
+| grackle | 52 | 52 | 45 |
+| agent-ci-trigger-audit, octoscan, Aikido rules | 9,937 / 83,657 / 340 | none rated high | 0 |
+
+Most of the other tools' findings are hygiene: actions not pinned to a commit, checkouts that keep
+credentials, missing `permissions:` blocks, runner labels. Those are worth fixing, but they are not
+something an outsider can use, and agentsink does not report them except as configuration notes
+(AWI101–AWI111) for jobs that run an agent.
+
+### Do the others catch real problems that agentsink misses?
+
+483,493 of the other tools' findings sit on a workflow file about which agentsink says nothing at all. We
+grouped the rules that describe a path an attacker could use (injection, untrusted checkout, cache and
+artifact poisoning, environment injection, dangerous triggers, self-hosted runners on pull requests,
+vulnerable components, and the AI-agent rules) into 16 classes, drew 10 findings from each (one per
+repository), and had each read in the workflow by a reviewer who decided: can someone without write
+access reach it and run code, steal a secret or write to the repository?
+
+| Class (rules) | Reportable | Real, low impact | Hygiene only | Wrong |
+|---|---|---|---|---|
+| Expression injection (zizmor `template-injection`, high only) | 0 | 0 | 10 | 0 |
+| Expression injection (octoscan) | 0 | 0 | 1 | 9 |
+| Expression injection (semgrep `run-shell-injection`) | 0 | 5 | 2 | 3 |
+| Expression injection (poutine) | 0 | 0 | 8 | 2 |
+| Code injection through step or job outputs (sisakulint) | 0 | 0 | 4 | 6 |
+| Code injection through dispatch or call inputs (sisakulint) | 0 | 0 | 6 | 4 |
+| Untrusted checkout then execution (poutine `untrusted_checkout_exec`) | **2** | 0 | 1 | 7 |
+| Dangerous checkout (octoscan) | 0 | 0 | 2 | 8 |
+| Untrusted checkout (sisakulint) | 0 | 0 | 8 | 2 |
+| Cache poisoning (zizmor, sisakulint) | 0 | 0 | 10 | 0 |
+| `GITHUB_ENV` / output injection (zizmor, sisakulint) | 0 | 2 | 3 | 5 |
+| Dangerous triggers (zizmor, sisakulint) | 0 | 1 | 9 | 0 |
+| Self-hosted runner on pull requests (poutine, sisakulint) | 0 | 0 | 3 | 7 |
+| Outsider text to an AI agent with secrets (two AI scanners) | 0 | 1 | 2 | 7 |
+| AI answer to a shell, or AI changes pushed (two AI scanners) | **1** | 1 | 0 | 8 |
+| Vulnerable or unverified components (poutine, semgrep) | 0 | 0 | 3 | 7 |
+| **Total (160)** | **3** | **10** | **72** | **75** |
+
+What this says:
+
+- **Three real misses, all one shape.** All three are "pwn requests": a job with secrets or a write
+  token checks out a fork's code (through `pull_request_target`, or a `workflow_run` started by a pull
+  request) and then installs or runs it. The third was flagged by an AI scanner, but the problem
+  in it is the checkout, not the agent. agentsink 0.3.0 has no rule for this; section 8 adds one.
+- **The injection rules did not find a single reportable case in 60 draws.** They fire on any `${{ }}`
+  that is not a literal: inputs of manually started workflows, branch and tag names on push, values
+  computed by the workflow itself, cache keys and action inputs that never reach a shell. An
+  outsider-controlled title or body reaching a shell does exist in public workflows, but it is rare
+  among these findings, so a maintainer reading the reports has to look through many to find it.
+- **Hygiene is most of it.** 72 of 160 were correct observations with no outsider path, and 75 were
+  wrong about what the workflow does.
+
+**Limits.** The sample covers only findings on files where agentsink was silent, so it measures what
+agentsink misses, not how precise the other tools are overall. Ten draws per class is small: a class
+with no reportable case in ten may still have some. The reviewers were AI agents briefed by us, and
+the classes and the definition of "reportable" are ours. agentsink's own findings are not free of noise either.
+We review them the same way before reporting anything: of 308 repositories where agentsink reported a
+medium-severity path, a first reviewer judged 73 (24%) reportable, and 54 (18%) still were after a
+second, sceptical review.
+
+## 8. Classic rules (in progress)
+
+To cover the misses above, agentsink is gaining a second family of rules, GHA001–GHA004, for flaws that do
+not involve an AI agent: outsider text pasted into a shell or script, untrusted checkouts followed by
+execution, artifact and cache poisoning in privileged `workflow_run` jobs, and outsider values written to
+`GITHUB_ENV`. They use the same tracing and the same gates as the agent rules, so a check on the author
+or a protected environment lowers them in the same way. This section will be replaced by measured
+results, against the current releases of the other tools, when the rules are released.
 
 ## What this does and does not show
 

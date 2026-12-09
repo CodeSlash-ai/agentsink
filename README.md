@@ -527,7 +527,10 @@ that copies the author's association into an output or the prompt and names no r
 ## How it compares
 
 See [bench/COMPARISON.md](bench/COMPARISON.md) for runs against thirteen other open-source scanners,
-with their caveats.
+with their caveats. The latest (section 7, 2,000 public repositories) found that most of what the other
+tools report is hygiene, such as unpinned actions, and that the real problems they catch and agentsink did not
+were all one shape, untrusted checkouts followed by execution, which the classic rules in progress
+(section 8) are being written to cover.
 
 The labelled cases can be run against any scanner: [bench/suite/](bench/suite/README.md) lists them,
 says what each one shows, and has a small runner that prints how often a tool flags a vulnerable
