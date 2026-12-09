@@ -2214,8 +2214,8 @@ impl Analyzer {
         let res = {
             // a step's own `env:` comes on top of the job's and the workflow's
             let mut creds = step_creds(st);
-            let own: Vec<String> = st.get("env").as_map().map(|m| m.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
-            creds.extend(jc.creds.iter().filter(|c| !own.contains(c)).cloned());
+            let own: std::collections::HashSet<String> = st.get("env").as_map().map(|m| m.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
+            creds.extend(jc.creds.iter().filter(|c| !own.contains(*c)).cloned());
             let mut host = RunHost { an: self, cx, lv, guard, depth, stack: Vec::new(), workdir, script_dir: None, in_script: None, creds };
             shell::analyze(&run.s, &|off| run.line_of(off), env, &mut host, &cx.file, files)
         };
