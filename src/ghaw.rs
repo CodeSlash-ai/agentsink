@@ -189,6 +189,7 @@ pub fn check(an: &Analyzer, file: &str, text: &str, wf: &Y, triggers: &[String])
         suppressed,
         confidence: "high",
         order: an.origin.get(),
+        first: (0, 0),
         anchor: String::new(),
     });
 }

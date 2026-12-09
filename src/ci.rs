@@ -433,6 +433,7 @@ pub fn report(
         suppressed: if open.is_empty() { t.guard.clone() } else { None },
         confidence,
         order: an.origin.get(),
+        first: (0, 0),
         anchor: String::new(),
     });
 }

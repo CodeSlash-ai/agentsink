@@ -161,6 +161,7 @@ mod tests {
             suppressed: guarded.then(|| "checked".to_string()),
             confidence: "high",
             order: 0,
+            first: (0, 0),
             anchor: String::new(),
         }
     }

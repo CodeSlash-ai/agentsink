@@ -182,6 +182,8 @@ pub struct Analyzer {
     pub script_budget: u64,
     /// Position, among the files scanned, of the workflow file being analysed.
     pub origin: Cell<usize>,
+    /// Findings given so far by the workflow file at `stamped.0` (see `Finding::first`).
+    stamped: Cell<(usize, usize)>,
     pub index: scripts::Index,
     pub follow_scripts: bool,
 }
@@ -344,6 +346,7 @@ impl Analyzer {
             files_scanned: RefCell::new(Vec::new()),
             agent_steps: Cell::new(0),
             cx_reads: Cell::new(0),
+            stamped: Cell::new((usize::MAX, 0)),
             script_work: Cell::new(0),
             script_budget: std::env::var("AGENTSINK_SCRIPT_BUDGET").ok().and_then(|v| v.parse::<u64>().ok()).map(|kb| kb * 1024).unwrap_or(SCRIPT_BUDGET),
             origin: Cell::new(0),
@@ -500,6 +503,7 @@ impl Analyzer {
             suppressed: None,
             confidence: if answered { "high" } else { "medium" },
             order: self.origin.get(),
+            first: (0, 0),
             anchor: String::new(),
         });
     }
@@ -546,6 +550,7 @@ impl Analyzer {
             suppressed: None,
             confidence: "medium",
             order: self.origin.get(),
+            first: (0, 0),
             anchor: String::new(),
         });
     }
@@ -682,7 +687,7 @@ impl Analyzer {
     pub fn sorted_findings(&self) -> Vec<Finding> {
         let mut out = self.findings.borrow().clone();
         out.sort_by(|a, b| {
-            sev_rank(b.severity).cmp(&sev_rank(a.severity)).then(a.file.cmp(&b.file)).then(a.line.cmp(&b.line)).then(a.order.cmp(&b.order))
+            sev_rank(b.severity).cmp(&sev_rank(a.severity)).then(a.file.cmp(&b.file)).then(a.line.cmp(&b.line)).then(a.order.cmp(&b.order)).then(a.first.cmp(&b.first))
         });
         out
     }
@@ -690,7 +695,7 @@ impl Analyzer {
     /// Take in what another analyzer of the same repository found (files are analysed in parallel).
     pub fn absorb(&self, findings: Vec<Finding>, unresolved: BTreeSet<String>, scanned: Vec<String>, agent_steps: usize) {
         for f in findings {
-            self.keep(f);
+            self.merge_in(f);
         }
         self.unresolved.borrow_mut().extend(unresolved);
         for f in scanned {
@@ -703,7 +708,16 @@ impl Analyzer {
         (self.findings.take(), self.unresolved.take(), self.files_scanned.take(), self.agent_steps.get())
     }
 
-    pub fn keep(&self, f: Finding) {
+    pub fn keep(&self, mut f: Finding) {
+        let (at, n) = self.stamped.get();
+        let n = if at == self.origin.get() { n } else { 0 };
+        f.first = (self.origin.get(), n);
+        self.stamped.set((self.origin.get(), n + 1));
+        self.merge_in(f);
+    }
+
+    /// One finding in: a second report of the same finding keeps the better of the two.
+    fn merge_in(&self, f: Finding) {
         let fp = f.dedup_key();
         let mut all = self.findings.borrow_mut();
         match all.iter_mut().find(|c| c.dedup_key() == fp) {
@@ -713,9 +727,11 @@ impl Analyzer {
                 let better = (cur.suppressed.is_some() && f.suppressed.is_none())
                     || (same_kind && sev_rank(f.severity) > sev_rank(cur.severity))
                     || (same_kind && sev_rank(f.severity) == sev_rank(cur.severity) && f.order < cur.order);
+                let first = cur.first.min(f.first);
                 if better {
                     *cur = f;
                 }
+                cur.first = first;
             }
         }
     }
@@ -1229,6 +1245,7 @@ impl Analyzer {
             suppressed: if open.is_empty() { t.guard.clone() } else { None },
             confidence,
             order: self.origin.get(),
+            first: (0, 0),
             anchor: String::new(),
         };
         self.keep(f);

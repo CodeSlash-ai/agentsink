@@ -61,6 +61,7 @@ impl Out<'_> {
             suppressed: None,
             confidence: "high",
             order: self.an.origin.get(),
+            first: (0, 0),
             anchor: String::new(),
         });
     }
@@ -135,6 +136,7 @@ fn upstream_text(an: &Analyzer, job: &Y, wf: &Y, cx: &Ctx, found: &[Site]) {
         suppressed: None,
         confidence: "medium",
         order: an.origin.get(),
+        first: (0, 0),
         anchor: String::new(),
     });
 }

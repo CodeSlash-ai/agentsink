@@ -1038,6 +1038,7 @@ mod tests {
             suppressed: None,
             confidence: "high",
             order: 0,
+            first: (0, 0),
             anchor: String::new(),
         }
     }

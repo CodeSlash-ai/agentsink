@@ -1,6 +1,8 @@
-//! What a scan finds does not depend on which workflow file is analysed first: on several
-//! threads that changes from run to run.
+//! What a scan finds, and the order it lists it in, do not depend on which workflow file is
+//! analysed first: on several threads that changes from run to run.
 
+use agentsink::engine::Analyzer;
+use agentsink::model::Finding;
 use std::path::Path;
 
 fn write(p: &Path, s: &str) {
@@ -43,4 +45,61 @@ fn a_script_that_did_nothing_under_one_caller_is_still_followed_under_another() 
     let agent = ("AWI001".to_string(), "scripts/s.sh".to_string(), 3);
     assert!(a.contains(&agent), "{a:?}");
     assert!(b.contains(&agent), "{b:?}");
+}
+
+fn finding(rule: &'static str) -> Finding {
+    Finding {
+        rule,
+        severity: "medium",
+        title: String::new(),
+        file: ".github/workflows/t.yml".to_string(),
+        line: 60,
+        message: String::new(),
+        path: Vec::new(),
+        fix: String::new(),
+        source: "configuration".to_string(),
+        notes: Vec::new(),
+        suppressed: None,
+        confidence: "high",
+        order: 0,
+        first: (0, 0),
+        anchor: String::new(),
+    }
+}
+
+/// Two findings on one line from workflow 3, and one of them again from workflow 7, analysed by
+/// two threads: the merged list is in the order one thread gives, whichever thread is taken in first.
+#[test]
+fn findings_on_one_line_keep_their_order_whichever_thread_is_merged_first() {
+    let root = std::env::temp_dir();
+    let part = |origin: usize, rules: &[&'static str]| {
+        let an = Analyzer::new(&root, &[], None);
+        an.origin.set(origin);
+        for r in rules {
+            let mut f = finding(r);
+            f.order = origin;
+            an.keep(f);
+        }
+        an.take()
+    };
+    let merged = |parts: Vec<(Vec<Finding>, std::collections::BTreeSet<String>, Vec<String>, usize)>| {
+        let an = Analyzer::new(&root, &[], None);
+        for (f, u, s, n) in parts {
+            an.absorb(f, u, s, n);
+        }
+        an.sorted_findings().iter().map(|f| f.rule).collect::<Vec<_>>()
+    };
+    let one = Analyzer::new(&root, &[], None);
+    for (origin, rules) in [(3, &["AWI001", "AWI102"][..]), (7, &["AWI102"][..])] {
+        one.origin.set(origin);
+        for r in rules {
+            let mut f = finding(r);
+            f.order = origin;
+            one.keep(f);
+        }
+    }
+    let alone: Vec<&str> = one.sorted_findings().iter().map(|f| f.rule).collect();
+    assert_eq!(alone, ["AWI001", "AWI102"]);
+    assert_eq!(merged(vec![part(3, &["AWI001", "AWI102"]), part(7, &["AWI102"])]), alone);
+    assert_eq!(merged(vec![part(7, &["AWI102"]), part(3, &["AWI001", "AWI102"])]), alone);
 }

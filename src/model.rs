@@ -113,6 +113,10 @@ pub struct Finding {
     /// Position of the workflow file that led here, among the files scanned: the earliest one
     /// wins when two reach the same finding, whichever thread got there first.
     pub order: usize,
+    /// Where the scan first came to this finding (the workflow file's position, then how many
+    /// findings that file had given before it), the same on any number of threads: it decides
+    /// the order of findings that are otherwise level. Set by `Analyzer::keep`.
+    pub first: (usize, usize),
     /// Where the sink is, in words that do not move with line numbers: the job it is in and the
     /// text of its line. Filled in from the files when the scan is over (`baseline::set_anchors`)
     /// and used only for the fingerprint.
@@ -184,6 +188,7 @@ mod tests {
             suppressed: None,
             confidence: "high",
             order: 0,
+            first: (0, 0),
             anchor: String::new(),
         }
     }
