@@ -363,7 +363,7 @@ For the GHA rules:
   (the number a lookup was made with). `jq --ascii-output` leaves one line too, and so does a
   `jq` pick of one field that holds a line (`.head.ref`, `.title`, `.user.login`).
 - A value cut down on its way by `grep -o` to a class of letters, digits, `_` and `-`
-  (`'@[a-zA-Z0-9_-]\+'`), and a field named for a number of a grouped expression
+  (`'@[a-zA-Z0-9_-]\+'`) or to a choice of fixed words (`'board=(alpha|beta|both)'`), and a field named for a number of a grouped expression
   (`(github.event.pull_request || github.event.issue).number`), are not reported.
 - In `actions/github-script`, text read from the event and cut down in the same statement by
   `.replace(/[^a-z0-9-]/g, '')` (a class of letters, digits, `_`, `-`, `.` and `/`; where it

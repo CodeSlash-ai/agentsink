@@ -1,0 +1,18 @@
+name: Bench on request
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - id: opts
+        env:
+          BODY: ${{ github.event.comment.body }}
+        run: |
+          board="$(echo "$BODY" | grep -oE 'board=(al.*|both)' | head -1)"
+          echo "board=$board" >> "$GITHUB_OUTPUT"
+      - run: |
+          echo "running for ${{ steps.opts.outputs.board }}"

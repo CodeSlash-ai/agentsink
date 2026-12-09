@@ -335,6 +335,16 @@
       "pair": "safe_gha_paste_test_result"
     },
     {
+      "name": "gha_paste_word_choice_loose",
+      "path": "tests/fixtures/gha_paste_word_choice_loose",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "The same paste where the grep -oE choice has a wildcard, so any text passes.",
+      "pair": "safe_gha_paste_word_choice"
+    },
+    {
       "name": "gha_pr_branch_fork_only",
       "path": "tests/fixtures/gha_pr_branch_fork_only",
       "label": "reportable",
@@ -2075,6 +2085,14 @@
       "rules": [],
       "what": "Env values that hold only a test's result (`contains(...) && body == '/approve'`) carried through a shell variable and a step output into run: true or false, not text. And a github-script flag output (`skip_checks`) made from the comment.",
       "pair": "gha_paste_test_then_text"
+    },
+    {
+      "name": "safe_gha_paste_word_choice",
+      "path": "tests/fixtures/safe_gha_paste_word_choice",
+      "label": "safe",
+      "rules": [],
+      "what": "A board name cut out of a comment by grep -oE to a choice of fixed words, then pasted into a run script.",
+      "pair": "gha_paste_word_choice_loose"
     },
     {
       "name": "safe_gha_pwn_branch_by_name",
