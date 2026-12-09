@@ -1220,9 +1220,15 @@ fn with_imports((mut s, imports): (Summary, Vec<PathBuf>), index: &Index, seen: 
 
 static OWN: Shared<PathBuf, (Summary, Vec<PathBuf>)> = Shared::new();
 /// Results of reading a shell script, by script, calling context and tainted inputs.
-static SHELL_RUNS: Shared<(PathBuf, String), (shell::ScriptResult, Vec<Taint>, u64)> = Shared::new();
+static SHELL_RUNS: Shared<(PathBuf, String), (shell::ScriptResult, Vec<Taint>, Run)> = Shared::new();
 /// Shell scripts found to do nothing when given nothing tainted, whatever job calls them.
 static QUIET: Shared<(PathBuf, String), u64> = Shared::new();
+/// What working out a script's answer cost and consulted, charged again whenever the answer is reused.
+#[derive(Clone, Copy)]
+struct Run {
+    cost: u64,
+    reads: u64,
+}
 /// Summaries already worked out in this process: a script is often called from many steps.
 static SUMMARIES: Shared<PathBuf, Summary> = Shared::new();
 static FILE_WORDS: Shared<PathBuf, Arc<FileWords>> = Shared::new();
@@ -1986,7 +1992,9 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
     // A script that did nothing worth reporting when nothing it can name was tainted, and that
     // never asked what started the job, does nothing in any other job either.
     let quiet_in = handed.is_empty() && env.iter().chain(files.iter()).all(|(k, ts)| ts.is_empty() || !reach.names(k));
-    let quiet_key = (path.to_path_buf(), format!("{}|{}|{:?}|{}", host.stack.len(), host.workdir, host.cx.action_dir, sub.unwrap_or("")));
+    // The scripts already running count, not only how many: one of them is not followed again,
+    // so the same script does less when it is called from inside one of the scripts it calls.
+    let quiet_key = (path.to_path_buf(), format!("{:?}|{}|{:?}|{}", host.stack, host.workdir, host.cx.action_dir, sub.unwrap_or("")));
     // What following costs is counted per workflow, the same whether the answer is worked out
     // here or remembered (a remembered answer carries its cost), so that where the budget runs
     // out does not depend on which thread got to a script first. Once it has run out, a script
@@ -2038,9 +2046,11 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
     let (res, produced) = loop {
         let key = if alone { (key.0.clone(), format!("{}|alone", key.1)) } else { key.clone() };
         match SHELL_RUNS.take(&key) {
-        Some((res, produced, cost)) => {
+        Some((res, produced, run)) => {
+            // what the run that worked it out consulted counts as consulted here too
+            host.an.cx_reads.set(host.an.cx_reads.get() + run.reads);
             if !alone {
-                host.an.script_work.set(work_before + cost);
+                host.an.script_work.set(work_before + run.cost);
                 if host.an.over_budget() {
                     if !top {
                         return;
@@ -2115,10 +2125,11 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
                 continue;
             }
             let cost = host.an.script_work.get() - work_before;
-            if !alone && quiet_in && nothing && host.an.cx_reads.get() == reads_before {
+            let reads = host.an.cx_reads.get() - reads_before;
+            if !alone && quiet_in && nothing && reads == 0 {
                 QUIET.note(quiet_key.clone(), cost);
             }
-            SHELL_RUNS.put(key, (res.clone(), produced.clone(), cost));
+            SHELL_RUNS.put(key, (res.clone(), produced.clone(), Run { cost, reads }));
             break (res, produced);
         }
         }
