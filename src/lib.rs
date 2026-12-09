@@ -64,6 +64,9 @@ const PARALLEL_FROM: usize = 4;
 pub const MAX_THREADS: usize = 16;
 
 /// Scan a repository, or one workflow file inside it.
+///
+/// Not reentrant: the caches its threads share are process-wide and each scan empties them when
+/// it starts, so two scans must not run at the same time in one process (one after another is fine).
 pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Finding>) {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let root = opts.root.clone().unwrap_or_else(|| root_for(&path));

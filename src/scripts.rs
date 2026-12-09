@@ -2027,12 +2027,15 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
     // is shared only within one workflow file, where the steps run in a fixed order: the first
     // caller's trace is the one every caller of that workflow sees, whichever thread runs it.
     // The scripts already running are part of it too, as for `QUIET`: one of them is not
-    // followed again, so the answer (and its cost) depends on which ones they are.
+    // followed again, so the answer (and its cost) depends on which ones they are. So are the
+    // step's `working-directory` and the action's folder: the scripts it calls are looked for there.
     let key = (
         path.to_path_buf(),
         format!(
-            "{}|{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}",
+            "{}|{}|{:?}|{}|{}|{:?}|{}|{:?}|{:?}|{:?}|{}|{}|{}",
             host.an.origin.get(),
+            host.workdir,
+            host.cx.action_dir,
             handed.iter().map(|(k, v)| format!("{k}={}", one_signature(v))).collect::<Vec<_>>().join(";"),
             sub.unwrap_or(""),
             host.cx.triggers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
