@@ -1377,8 +1377,11 @@ impl Analyzer {
             }
         }
         // names are matched whatever their case, so two spellings of one name settle nothing
-        let lower: Vec<String> = consts.iter().map(|(n, _)| n.to_lowercase()).collect();
-        consts.retain(|(n, _)| lower.iter().filter(|l| **l == n.to_lowercase()).count() == 1);
+        let mut spellings: HashMap<String, usize> = HashMap::new();
+        for (n, _) in &consts {
+            *spellings.entry(n.to_lowercase()).or_default() += 1;
+        }
+        consts.retain(|(n, _)| spellings.get(&n.to_lowercase()) == Some(&1));
         // and the value is fixed only if no step could change the environment: a write to
         // GITHUB_ENV, `core.exportVariable`, a program or an action whose doings are not in view
         // (asked only when some step's `if:` reads the environment at all)
