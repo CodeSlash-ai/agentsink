@@ -272,7 +272,7 @@ pub fn refuses_forks(t: &str) -> bool {
         let (then_f, else_f) = fail_sides(&lines, i, &stops_job);
         // `if (isFork && !pr.maintainer_can_modify) fail` lets a fork through when the other term
         // is false; `if (!isFork || ok) {} else fail` does the same on the other side
-        let (and, or) = joins(l);
+        let (and, or) = joins(l, &|_| false);
         if (holds_for_fork && then_f && !and) || (!holds_for_fork && else_f && !or) {
             return true;
         }
@@ -280,9 +280,10 @@ pub fn refuses_forks(t: &str) -> bool {
     false
 }
 
-/// Whether the condition of a test line joins terms with and (`&&`, `-a`) or or (`||`, `-o`),
-/// not counting a one-line stop after it (`[ ... ] || exit 1`).
-fn joins(l: &str) -> (bool, bool) {
+/// Whether the condition of a test line joins a term that is not part of the check (`own` says
+/// which are) with and (`&&`, `-a`) or with or (`||`, `-o`), not counting a one-line stop after it
+/// (`[ ... ] || exit 1`). With no `own` terms, any second term counts.
+fn joins(l: &str, own: &dyn Fn(&str) -> bool) -> (bool, bool) {
     let mut c = l;
     if let Some(m) = rx!(r";?\s*then\b").find(c) {
         c = &c[..m.start];
@@ -291,16 +292,18 @@ fn joins(l: &str) -> (bool, bool) {
         c = &c[..m.start];
     }
     // a term naming the event (`[ "$GITHUB_EVENT_NAME" = "pull_request_target" ] && ...`) holds
-    // for the event the finding is about, so it does not let a fork through
-    let mut terms = 0;
-    let mut at = 0;
-    for (s, e) in rx!(r"&&|\s-a\s").spans(c).into_iter().chain([(c.len(), c.len())]) {
-        if !rx!(r"(?i)event_?name").is_match(&c[at..s]) {
+    // for the event the finding is about, so it lets no one through
+    let (mut terms, mut foreign, mut at) = (0, false, 0);
+    for (s, e) in rx!(r"&&|\|\||\s-[ao]\s").spans(c).into_iter().chain([(c.len(), c.len())]) {
+        let t = &c[at..s];
+        if !rx!(r"(?i)event_?name").is_match(t) {
             terms += 1;
+            foreign |= !own(t);
         }
         at = e;
     }
-    (terms > 1, rx!(r"\|\||\s-o\s").is_match(c))
+    let mixed = terms > 1 && foreign;
+    (mixed && rx!(r"&&|\s-a\s").is_match(c), mixed && rx!(r"\|\||\s-o\s").is_match(c))
 }
 
 /// A permission level or association that means write access.
@@ -331,7 +334,9 @@ pub fn strict_check(t: &str) -> Option<bool> {
         }
         let (then_f, else_f) = fail_sides(&lines, i, &stops_job);
         let neg = negated_test(l);
-        if (neg && then_f) || (!neg && else_f) {
+        // `if (!isWriter(p) && !override) fail` lets a reader through when the other term is false
+        let (and, or) = joins(l, &|t| writer_word(t) || rx!(r"\.(?:includes|indexOf|has|some)\(|\bgrep\b|(?i)perm|role|association").is_match(t) || verdicts.iter().any(|v| has_word(t, v)));
+        if (neg && then_f && !and) || (!neg && else_f && !or) {
             return Some(true);
         }
     }
@@ -380,7 +385,8 @@ pub fn turns_away_untrusted(pre: &str) -> bool {
         }
         let (then_f, else_f) = fail_sides(&lines, i, &stops);
         let neg = negated_test(l);
-        (neg && then_f) || (!neg && else_f)
+        let (and, or) = joins(l, &|t| actor(t) || actors.iter().any(|v| has_word(t, v)) || rx!(r"\.(?:includes|indexOf|has|some)\(|\bgrep\b").is_match(t));
+        (neg && then_f && !and) || (!neg && else_f && !or)
     })
 }
 
@@ -403,7 +409,8 @@ pub fn author_list_output(t: &str) -> Option<(String, Option<String>)> {
         }
         let (then_f, else_f) = fail_sides(&lines, i, &turns_away);
         let neg = negated_test(l);
-        if (neg && then_f) || (!neg && else_f) {
+        let (and, or) = joins(l, &|t| rx!(r"author_association|\.user\.login|github\.actor|GITHUB_ACTOR|\.(?:includes|indexOf|has|some)\(|\bgrep\b|(?i:\bpr_?author\b|\bauthor\b|allow|trusted)").is_match(t));
+        if (neg && then_f && !and) || (!neg && else_f && !or) {
             // `!= "name"`, alone in the test: only that account is let through
             let sole = rx!(r#"!=\s*['"]([\w\[\]-]+)['"]"#).find(l).and_then(|m| m.get(1)).filter(|_| !rx!(r"&&|\|\||\s-[ao]\s").is_match(l) && rx!(r"!=").find_all(l).len() == 1).map(|s| s.to_string());
             return Some((name, sole));
@@ -1204,6 +1211,14 @@ mod tests {
         assert_eq!(strict_check("if (allowed.includes(level)) throw new Error(`no ${level}`);\nconst allowed = ['admin'];"), Some(false));
         assert_eq!(strict_check("gh api x --jq .permission | grep -qE '^(admin|write)$' || exit 1"), Some(true));
         assert_eq!(strict_check("echo ok"), None);
+        assert_eq!(strict_check("if (!['admin', 'write'].includes(p) && !override) {\n  core.setFailed('no');\n  return;\n}"), Some(false));
+        assert_eq!(strict_check("p=$(gh api x --jq .permission)\nif [ \"$p\" != \"admin\" ] && [ \"$p\" != \"write\" ]; then exit 1; fi"), Some(true));
+        assert_eq!(strict_check("p=$(gh api x --jq .permission)\nif [ \"$GITHUB_EVENT_NAME\" = \"issue_comment\" ] && [ \"$p\" != \"admin\" ]; then exit 1; fi"), Some(true));
+        assert!(!turns_away_untrusted("if ! grep -qx \"$GITHUB_ACTOR\" .github/trusted.txt && [ \"$SKIP\" != 1 ]; then\n  exit 0\nfi"));
+        assert!(turns_away_untrusted("if [ \"$GITHUB_ACTOR\" != \"a\" ] && [ \"$GITHUB_ACTOR\" != \"b\" ]; then\n  exit 0\nfi"));
+        assert_eq!(author_list_output("if ! grep -qx \"$PR_AUTHOR\" allowed.txt && [ -z \"$FORCE\" ]; then\n  echo \"go=false\" >> \"$GITHUB_OUTPUT\"\n  exit 0\nfi"), None);
+        assert!(!refuses_forks("const isFork = pr.head.repo.full_name !== pr.base.repo.full_name;\nif (isFork) {\n  if (!trusted) {\n    core.setFailed('no');\n    return;\n  }\n}"));
+        assert!(!refuses_forks("const isFork = !pr.head.repo || pr.head.repo.full_name !== pr.base.repo.full_name;\ncore.setFailed('x');"));
         assert!(turns_away_untrusted("if ! grep -qx \"$GITHUB_ACTOR\" .github/trusted.txt; then\n  exit 0\nfi"));
         assert!(!turns_away_untrusted("if grep -qx \"$GITHUB_ACTOR\" .github/trusted.txt; then\n  exit 0\nfi"));
         assert!(refuses_forks("is_fork=$(jq -r '.head.repo.fork' <<<\"$pr\")\nif [ \"$is_fork\" = \"true\" ]; then\n  gh pr comment x\n  exit 1\nfi"));

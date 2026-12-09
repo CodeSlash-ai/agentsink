@@ -590,6 +590,7 @@ fn gha_gates_set_the_level() {
         ("gha_pwn_one_author", "GHA002", "info"),
         ("gha_pwn_author_list_output", "GHA002", "medium"),
         ("gha_paste_comment_lax_check", "GHA001", "medium"),
+        ("gha_paste_comment_check_one_term", "GHA001", "medium"),
         ("gha_paste_comment_before_check", "GHA001", "high"),
         ("gha_pwn_fork_check_after", "GHA002", "high"),
         ("gha_pwn_fork_check_inverted", "GHA002", "high"),

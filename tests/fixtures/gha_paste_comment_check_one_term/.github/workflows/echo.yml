@@ -1,0 +1,23 @@
+name: Echo command
+on: issue_comment
+permissions:
+  contents: write
+jobs:
+  echo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Turn away readers unless the comment asks for a dry run
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              username: context.actor,
+            });
+            const dry = context.payload.comment.body.includes('--dry-run');
+            if (!['admin', 'write'].includes(data.permission) && !dry) {
+              core.setFailed('no access');
+              return;
+            }
+      - run: echo "${{ github.event.comment.body }}" > command.txt

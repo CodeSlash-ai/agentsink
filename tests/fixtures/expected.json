@@ -1891,5 +1891,11 @@
     "rules": [
       "GHA002"
     ]
+  },
+  "gha_paste_comment_check_one_term": {
+    "vulnerable": false,
+    "rules": [
+      "GHA001"
+    ]
   }
 }

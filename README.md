@@ -438,8 +438,10 @@ For the GHA rules:
 - A paste or `$GITHUB_ENV` write of the comment's own text is not reported when the job first
   checks the person who commented (a permission lookup, `MAINTAINERS`) and the side of that check
   that stops the job is the one without write access (`!= "admin"` then `exit 1`): the comment is
-  theirs. A check that lets readers through (`== "none"` then `exit 1`) lowers the finding one
-  level instead, and a check in a later step than the paste does nothing.
+  theirs. A check that lets readers through (`== "none"` then `exit 1`, or a failing side joined
+  with another term: `!isWriter && !dryRun`) lowers the finding one level instead, and a check in
+  a later step than the paste does nothing. The same holds for author lists and trusted lists. A
+  term that names the event is not counted as joined, whatever event it names.
 - An output named for a flag (`skip_tests`) is not text.
 - A called workflow with no `permissions:` block gets the token its caller's job allows; a
   caller that sets one rates the called job by it.

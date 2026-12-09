@@ -305,6 +305,16 @@
       "pair": null
     },
     {
+      "name": "gha_paste_comment_check_one_term",
+      "path": "tests/fixtures/gha_paste_comment_check_one_term",
+      "label": "reportable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "A write-access check on the commenter that a reader passes by adding a word to the comment, before the comment is pasted into a script.",
+      "pair": null
+    },
+    {
       "name": "gha_paste_comment_lax_check",
       "path": "tests/fixtures/gha_paste_comment_lax_check",
       "label": "reportable",
