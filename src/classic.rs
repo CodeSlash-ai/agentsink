@@ -662,6 +662,10 @@ pub fn grep_narrowed(line: &str, name: &str) -> bool {
         return false;
     }
     let pat = m.get(2).unwrap_or("");
+    // a choice of fixed words (`arch=(910|950|both)`)
+    if rx!(r"^[A-Za-z0-9_@=:/\-]*\((?:[A-Za-z0-9_@=:/\-]+\|)*[A-Za-z0-9_@=:/\-]+\)[A-Za-z0-9_@=:/\-]*$").is_match(pat) {
+        return true;
+    }
     let outside = rx!(r"\[[^\]]*\]").replace_all(pat, |_| String::new());
     rx!(r"\[[A-Za-z0-9_@\\-]+\]").is_match(pat)
         && !pat.contains("[^")
@@ -854,6 +858,8 @@ mod tests {
         assert!(!grep_narrowed(l, "OTHER"));
         assert!(!grep_narrowed("X=$(echo \"$B\" | grep -o '[^ ]*')", "X"));
         assert!(!grep_narrowed("X=$(echo \"$B\" | grep -oE 'v.*')", "X"));
+        assert!(grep_narrowed("  arch=\"$(echo \"$B\" | grep -oE 'arch=(910|950|both)' | head -1)\"", "arch"));
+        assert!(!grep_narrowed("  arch=\"$(echo \"$B\" | grep -oE 'arch=(9.0|both)' | head -1)\"", "arch"));
     }
 
     #[test]
