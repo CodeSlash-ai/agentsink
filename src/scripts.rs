@@ -945,6 +945,9 @@ impl Picked {
     /// with a word in them are the lines that the matches of all the words together fall in.
     fn from(code: &Code, words: &[&str]) -> Picked {
         let mut p = Picked { text: String::new(), lines: Vec::new() };
+        if words.is_empty() {
+            return p; // no word, no line (an empty pattern would match every line)
+        }
         let mut hit = vec![false; code.lines.len()];
         let mut at = 0;
         for (start, end) in words_rx(words).spans(code.text) {
