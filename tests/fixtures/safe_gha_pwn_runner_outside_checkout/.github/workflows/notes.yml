@@ -1,0 +1,19 @@
+name: Release notes check
+on: pull_request_target
+permissions:
+  pull-requests: write
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: incoming
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - run: bunx "@example-tools/notes-check@1.2.3" ci check --dir incoming
+        env:
+          GH_TOKEN: ${{ github.token }}

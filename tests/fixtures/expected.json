@@ -1731,5 +1731,25 @@
     "rules": [
       "GHA001"
     ]
+  },
+  "gha_pwn_runner_in_checkout": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "safe_gha_pwn_runner_outside_checkout": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_python_stdin_in_checkout": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "safe_gha_pwn_python_isolated": {
+    "vulnerable": false,
+    "rules": []
   }
 }

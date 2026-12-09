@@ -3645,11 +3645,19 @@ impl Analyzer {
         // what the step runs: (command, line), for the workspace's root and for a folder
         let runs_in = |dir: Option<&str>| -> Option<(String, usize)> {
             let dir = dir.filter(|d| !(wd == *d || wd.starts_with(&format!("{d}/"))));
-            for (k, (i, l)) in lines.iter().enumerate().skip(from_idx) {
+            // a `cd` line of its own into the folder: later lines run there
+            let mut inside = false;
+            for (k, (i, l)) in lines.iter().enumerate() {
+                if let (Some(d), Some(to)) = (dir, crate::classic::cd_target(l)) {
+                    inside = to == d || to.starts_with(&format!("{d}/"));
+                }
+                if k < from_idx {
+                    continue;
+                }
                 if !self.classic_spend(l.len() + 16) {
                     return None; // past the budget: the check stops, it does not report
                 }
-                if let Some(cmd) = crate::classic::runs_workspace_code(l, dir) {
+                if let Some(cmd) = crate::classic::runs_workspace_code(l, if inside { None } else { dir }) {
                     // the script was put back from a trusted ref first
                     // (`git checkout origin/main -- tools/run.sh`)
                     let before: usize = lines[..k].iter().map(|(_, p)| p.len() + 16).sum();

@@ -372,6 +372,12 @@ pub fn runs_workspace_code(line: &str, dir: Option<&str>) -> Option<String> {
             r"|mix\s+(?:compile|test|deps\.get)\b|swift\s+(?:build|test)\b|flutter\s+(?:test|build|pub\s+get)\b",
             r"|(?:bash|sh|zsh|python3?|node|ruby|perl|pwsh|tsx|ts-node)\s+(?:-[\w-]+\s+)*\.{{0,2}}/?(?:[\w.-]+/)*[\w.-]+\.(?:sh|bash|py|js|mjs|cjs|ts|rb|pl|ps1)\b",
             r"|\./(?:[\w.-]+/)*[\w.-]+",
+            // what loads code or configuration from the folder it runs in: Python reading a
+            // script from -c or stdin, or a module by -m, puts that folder first on sys.path;
+            // package runners read .npmrc, bunfig.toml, package.json and node_modules/.bin there;
+            // these tools load a JavaScript configuration file found there
+            r"|python3?\s+(?:-[A-Za-z]+\s+)*(?:-c\b|-m\s+[\w.]+|-(?:\s|$))",
+            r"|npx\b|bunx\b|bun\s+x\b|(?:pnpm|yarn)\s+dlx\b|(?:eslint|prettier|jest|vitest)\b",
             ")"
         ),
         at = at
@@ -380,6 +386,10 @@ pub fn runs_workspace_code(line: &str, dir: Option<&str>) -> Option<String> {
     for m in found {
         let cmd = m.get(1).unwrap_or("").trim().to_string();
         if cmd.is_empty() {
+            continue;
+        }
+        // Python told not to put the folder on sys.path (-I, -P)
+        if rx!(r"^python3?\s").is_match(&cmd) && rx!(r"^python3?\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*[IP]").is_match(&cmd) {
             continue;
         }
         // install scripts switched off
@@ -416,7 +426,10 @@ pub fn runs_workspace_code(line: &str, dir: Option<&str>) -> Option<String> {
             let went = rx!(r"\bcd\s+[^;&|]+").find_all(&bare[..m.start]).iter().any(|c| into(c.as_str()));
             let script = rx!(r"^(?:bash|sh|zsh|python3?|node|ruby|perl|pwsh|tsx|ts-node)\s|^\./").is_match(&cmd);
             let segment = bare[m.start..].split(|c| matches!(c, ';' | '&' | '|')).next().unwrap_or("");
-            let named = if script { into(&cmd) } else { into(segment) };
+            // a tool that loads what it finds in the folder it runs in has to run there: naming the
+            // folder as an argument is not enough
+            let implicit = implicit_load(&cmd);
+            let named = if implicit { false } else if script { into(&cmd) } else { into(segment) };
             if !d.is_empty() && !went && !named {
                 continue;
             }
@@ -426,6 +439,18 @@ pub fn runs_workspace_code(line: &str, dir: Option<&str>) -> Option<String> {
         return Some(shown);
     }
     None
+}
+
+/// A command that loads code or configuration from the folder it runs in rather than running a
+/// file of it by name (`python3 -c`, `python3 -`, `npx`, `bunx`, `eslint`).
+pub fn implicit_load(cmd: &str) -> bool {
+    rx!(r"^(?:python3?\s+(?:-[A-Za-z]+\s+)*(?:-c\b|-m\s|-(?:\s|$))|npx\b|bunx\b|bun\s+x\b|(?:pnpm|yarn)\s+dlx\b|(?:eslint|prettier|jest|vitest)\b)").is_match(cmd)
+}
+
+/// The folder a `cd` line moves to (quotes and a leading `./` taken off), if the line is one.
+pub fn cd_target(line: &str) -> Option<String> {
+    let m = rx!(r#"^\s*cd\s+['"]?([^\s'";&|]+)['"]?\s*$"#).find(line)?;
+    Some(m.get(1).unwrap_or("").trim_start_matches("./").trim_end_matches('/').to_string())
 }
 
 /// Lines of a `run:` script that are commands, not here-document bodies or comments, each with
@@ -805,6 +830,11 @@ mod tests {
         assert!(refuses_forks("H=$(gh api x -q .head.repo.full_name)\nif [ \"$H\" != \"${{ github.repository }}\" ]; then\n  echo no\n  exit 1\nfi"));
         assert!(!refuses_forks("if [ \"$HEAD_REPO\" != \"$GITHUB_REPOSITORY\" ]; then\n  echo fork\nfi\nexit 1"));
         assert_eq!(author_list_output("if ! grep -qx \"$PR_AUTHOR\" allowed.txt; then\n  echo \"go=false\" >> \"$GITHUB_OUTPUT\"\n  exit 0\nfi").as_deref(), Some("go"));
+        assert!(runs_workspace_code("python3 - <<'PY'", None).is_some() && runs_workspace_code("python3 -c 'import x'", None).is_some());
+        assert!(runs_workspace_code("python3 -I - <<'PY'", None).is_none() && runs_workspace_code("python3 -c 'import x' incoming/a", Some("incoming")).is_none());
+        assert!(runs_workspace_code("cd incoming && python3 -", Some("incoming")).is_some() && runs_workspace_code("bunx tool --dir incoming", Some("incoming")).is_none());
+        assert!(runs_workspace_code("bunx \"@x/y@1\" ci", None).is_some() && runs_workspace_code("npx eslint .", None).is_some());
+        assert_eq!(cd_target("  cd \"./incoming/\"").as_deref(), Some("incoming"));
         assert!(mechanical_label("rebase") && mechanical_label("auto-rebase") && !mechanical_label("safe to test"));
     }
 

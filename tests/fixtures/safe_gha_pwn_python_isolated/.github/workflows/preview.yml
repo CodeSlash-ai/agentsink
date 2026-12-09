@@ -1,0 +1,30 @@
+name: Entry preview
+on:
+  pull_request_target:
+    paths:
+      - 'entries/**'
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: incoming
+          persist-credentials: false
+      - name: Build the preview
+        run: |
+          cd incoming
+          python3 -I - <<'PY'
+          import json, os
+          print(json.dumps(sorted(os.listdir("entries"))))
+          PY
+      - name: Summarise from the trusted side
+        run: |
+          python3 -c "import json; print(json.load(open('incoming/entries/a.json')))"

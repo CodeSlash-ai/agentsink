@@ -475,6 +475,16 @@
       "pair": "safe_gha_pwn_fork_exit"
     },
     {
+      "name": "gha_pwn_python_stdin_in_checkout",
+      "path": "tests/fixtures/gha_pwn_python_stdin_in_checkout",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A `cd` line into the head's folder, then `python3 -` with a here-document: the folder is first on sys.path, so a module the pull request adds shadows `import json`.",
+      "pair": "safe_gha_pwn_python_isolated"
+    },
+    {
       "name": "gha_pwn_run_docker_build",
       "path": "tests/fixtures/gha_pwn_run_docker_build",
       "label": "vulnerable",
@@ -483,6 +493,16 @@
       ],
       "what": "workflow_run after a check workflow that runs on pull_request; branches [trunk] is no gate (a fork can name its branch trunk); docker build of the run's head with packages: write.",
       "pair": "safe_gha_run_docker_git_context"
+    },
+    {
+      "name": "gha_pwn_runner_in_checkout",
+      "path": "tests/fixtures/gha_pwn_runner_in_checkout",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "pull_request_target: the head checked out at the root with persisted credentials, then `bunx` of a pinned published tool runs there; it reads .npmrc, bunfig.toml and node_modules/.bin from the checkout.",
+      "pair": "safe_gha_pwn_runner_outside_checkout"
     },
     {
       "name": "gha_script_branch_target",
@@ -2129,6 +2149,14 @@
       "pair": null
     },
     {
+      "name": "safe_gha_pwn_python_isolated",
+      "path": "tests/fixtures/safe_gha_pwn_python_isolated",
+      "label": "safe",
+      "rules": [],
+      "what": "The same with `python3 -I`, and a `python3 -c` at the base checkout's root that reads a file of the head's folder by path.",
+      "pair": "gha_pwn_python_stdin_in_checkout"
+    },
+    {
       "name": "safe_gha_pwn_ref_per_event",
       "path": "tests/fixtures/safe_gha_pwn_ref_per_event",
       "label": "safe",
@@ -2143,6 +2171,14 @@
       "rules": [],
       "what": "pull_request_target checks out a repository named by a fixed env value and a secret, not the fork.",
       "pair": null
+    },
+    {
+      "name": "safe_gha_pwn_runner_outside_checkout",
+      "path": "tests/fixtures/safe_gha_pwn_runner_outside_checkout",
+      "label": "safe",
+      "rules": [],
+      "what": "The head checked out into a folder of its own; `bunx` runs at the base checkout's root and only names the folder as an argument.",
+      "pair": "gha_pwn_runner_in_checkout"
     },
     {
       "name": "safe_gha_run_docker_git_context",

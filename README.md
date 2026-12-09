@@ -242,7 +242,7 @@ The action above takes the same file as its `baseline` input.
 | AWI004 | A workflow posts an agent mention (`@claude ...`) as a comment under a personal or app token, for an item outsiders can open. The comment starts the agent's own workflow as a trusted user. |
 | AWI005 | A compiled GitHub Agentic Workflow (gh-aw) that anyone can start, graded by the writes its agent may ask for. |
 | GHA001 | Expression injection: text an outsider controls (an issue's, pull request's, comment's or discussion's title or body, a branch name, a wiki page name, the triggering run's branch or commit message, an issue or pull request read back through the API, and inputs, outputs and `env:` values made from them) is pasted by `${{ }}` into a `run:` script, the JavaScript of `actions/github-script`, or the script input of a few actions that run one. High when the job holds a secret, a write token, `id-token: write`, or no `permissions:` block; medium with a read-only token and nothing else; low on `pull_request` alone. |
-| GHA002 | A pull request's code is run in a privileged job ("pwn request"): on `pull_request_target`, `issue_comment` or `workflow_run`, after a checkout of the pull request's head, a step installs (`npm ci` without `--ignore-scripts`, `pip install .`, `poetry install`, ...), builds or tests it (`make`, `cargo`, `gradle`, `mvn`, `go test`, `docker build`, `pytest`, `pre-commit`, ...), runs one of its scripts, or uses a local action (`uses: ./...`). High with a secret or a write token, medium otherwise. |
+| GHA002 | A pull request's code is run in a privileged job ("pwn request"): on `pull_request_target`, `issue_comment` or `workflow_run`, after a checkout of the pull request's head, a step installs (`npm ci` without `--ignore-scripts`, `pip install .`, `poetry install`, ...), builds or tests it (`make`, `cargo`, `gradle`, `mvn`, `go test`, `docker build`, `pytest`, `pre-commit`, ...), runs one of its scripts, uses a local action (`uses: ./...`), or runs in it a tool that loads code from the folder it runs in (`python3 -c`, `python3 -` and `python3 -m`, which put that folder first on `sys.path`; `npx`, `bunx`, `pnpm dlx`, which read `.npmrc`, `bunfig.toml` and `node_modules/.bin` there; `eslint`, `prettier`, `jest`, `vitest`, which load a JavaScript configuration file found there). High with a secret or a write token, medium otherwise. |
 | GHA003 | Artifact poisoning: a `workflow_run` job takes the artifacts of a run that a fork's pull request can start, and runs what they hold, unpacks them over the workspace and then runs code from it, or reads them into code by `${{ }}` or into `$GITHUB_ENV`. |
 | GHA004 | Text an outsider controls that can hold a newline (a body, a comment, a commit message) is written to `$GITHUB_ENV` through a variable: a line of its own sets `BASH_ENV`, `NODE_OPTIONS` or the like for every later step. |
 | AWI101–AWI111 | Configuration notes, medium at most, so they never fail a scan at the default threshold: permission checks switched off (101), an agent open to every user (102), an unpinned agent action (103), a broad token on an outsider trigger (104), no egress block (105), an unpinned MCP server (106), a checkout that keeps credentials (107), `pull_request_target` (108), a privileged `workflow_run` (109), a push to the default branch after an agent (110), an agent workflow in another repository that the scan cannot read (111). |
@@ -393,8 +393,9 @@ For the GHA rules:
   the checkout, nor does a script put back from a trusted ref just before (`git checkout
   origin/main -- tools/run.sh`); a checkout step whose `if:` leaves out forks
   (`is_fork != 'true'`) is not the outsider's. A checkout into a folder of its
-  own (`path:`) counts only for commands that go there (`cd`, `working-directory:`, a script of
-  that folder); a later checkout of the repository at the root ends it. One finding per job, at
+  own (`path:`) counts only for commands that go there (`cd`, a `cd` line earlier in the script,
+  `working-directory:`, a script of that folder; for the tools that load from the folder they run
+  in, naming the folder as an argument is not enough); a later checkout of the repository at the root ends it. One finding per job, at
   the first step that runs the code. A job behind a step that stops it for a pull request from a
   fork (the head repository tested against this one, then `exit 1`) is not reported.
 - For GHA003, artifacts fetched by `actions/download-artifact` with the triggering run's id,
@@ -663,7 +664,8 @@ that copies the author's association into an output or the prompt and names no r
 - `github.event.workflow_run.pull_requests[*]` is empty for a fork's pull request, so a checkout
   of its head is not counted; a checkout of `workflow_run.head_branch` by name is the base
   repository's branch of that name, not counted either (its `head_sha` is).
-- GHA002 knows install, build and test commands by name; a project's own tool that loads code
+- GHA002 knows install, build and test commands, and the tools that load code from the folder
+  they run in, by name; `python3 -I` and `-P` are taken as keeping the folder off `sys.path`; a project's own tool that loads code
   from the checkout under another name is missed, and a command is not known to stop short of
   running code (`make -n`). It does not look into the checked-out files, so it cannot tell that a
   project has no install scripts. The checks that lower it are read by name and shape: an
