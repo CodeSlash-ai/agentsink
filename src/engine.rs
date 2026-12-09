@@ -65,8 +65,8 @@ pub struct JobCtx {
     pub consts: Vec<(String, String)>,
     /// Variables of the workflow's or the job's `env:` that carry a credential (see `step_creds`).
     pub creds: Vec<String>,
-    /// The workflow's and the job's `env:` as written, the job's last.
-    pub env_text: Vec<(String, String)>,
+    /// The workflow's and the job's `env:` as written, the job's over the workflow's.
+    pub env_text: HashMap<String, String>,
 }
 
 impl JobCtx {
@@ -1386,7 +1386,7 @@ impl Analyzer {
         }
         let mut creds = step_creds(wf);
         creds.extend(step_creds(job));
-        let env_text: Vec<(String, String)> = [wf.get("env"), job.get("env")]
+        let env_text: HashMap<String, String> = [wf.get("env"), job.get("env")]
             .iter()
             .filter_map(|l| l.as_map())
             .flat_map(|m| m.iter().map(|(k, v)| (k.to_string(), v.text().to_string())))
@@ -2777,7 +2777,7 @@ fn with_env(text: &str, st: &Y, jc: &JobCtx) -> String {
             own.to_string()
         } else {
             // a variable set at run time (`$GITHUB_ENV`) keeps its name
-            jc.env_text.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone()).unwrap_or_else(|| m.as_str().to_string())
+            jc.env_text.get(name).cloned().unwrap_or_else(|| m.as_str().to_string())
         }
     })
 }

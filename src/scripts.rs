@@ -185,6 +185,28 @@ pub struct Summary {
     pub prints_stored: bool,
 }
 
+/// A deterministic count of the work reading a program and its imports for approvals, merges
+/// and pushes may take: every loop in that reading charges it (roughly a unit per byte looked at).
+/// Once it runs out, what is left is read the cheap way: strings and helpers are taken by their
+/// words and names, as before those checks, so no input can make the reading slow.
+struct Work {
+    left: std::cell::Cell<usize>,
+}
+
+const WORK_BUDGET: usize = 24 * 1024 * 1024;
+
+impl Work {
+    fn new() -> Work {
+        Work { left: std::cell::Cell::new(WORK_BUDGET) }
+    }
+    /// Charge `n` units; false once the budget is spent.
+    fn spend(&self, n: usize) -> bool {
+        let l = self.left.get();
+        self.left.set(l.saturating_sub(n));
+        l >= n
+    }
+}
+
 /// Bytes of a program and its imports read for what they approve, merge or push.
 const MAX_LANDING_BYTES: usize = 1024 * 1024;
 
@@ -200,6 +222,7 @@ fn lands_in(path: &Path, index: &Index) -> (BTreeSet<&'static str>, Option<(Path
         let mut seen: Vec<PathBuf> = Vec::new();
         let mut todo = vec![key.clone()];
         let mut bytes = 0usize;
+        let work = Work::new();
         while let Some(p) = todo.pop() {
             if seen.contains(&p) || seen.len() >= MAX_IMPORTS || bytes > MAX_LANDING_BYTES || !index.inside(&p) {
                 continue;
@@ -207,7 +230,7 @@ fn lands_in(path: &Path, index: &Index) -> (BTreeSet<&'static str>, Option<(Path
             seen.push(p.clone());
             let Some(text) = read(&p) else { continue };
             bytes += text.len();
-            for (what, line) in landing(&p, &text) {
+            for (what, line) in landing_in(&p, &text, &work) {
                 let rank = LANDS.iter().position(|w| *w == what).unwrap_or(LANDS.len());
                 if place.as_ref().map(|(_, _, r)| rank < *r).unwrap_or(true) {
                     place = Some((p.clone(), line, rank));
@@ -227,11 +250,18 @@ const LANDS: [&str; 3] = ["approves a pull request", "merges a pull request", "p
 /// command or a single word (`"A maintainer will run gh pr merge"`), describe these; they are
 /// blanked before matching. An approval counts only as a review's event (`event="APPROVE"`,
 /// `--approve`); the merge endpoint only when it is sent with PUT or POST.
+#[cfg(test)]
 fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
+    landing_in(path, text, &Work::new())
+}
+
+fn landing_in(path: &Path, text: &str, work: &Work) -> Vec<(&'static str, usize)> {
     if !has(text, &["APPROVE", "--approve", "merge", "Merge", "push", "create_review", "createReview"]) {
         return Vec::new();
     }
-    let code = code_only(text, ext_of(path), Strings::Commands);
+    let code = code_only(text, ext_of(path), Strings::Commands, work);
+    // what each name is set to (`p = repo.get_pull(n)`), read once
+    let mut sets: Option<HashMap<&str, Vec<&str>>> = None;
     let breaks: Vec<usize> = code.bytes().enumerate().filter(|(_, c)| *c == b'\n').map(|(k, _)| k).collect();
     let line_of = |pos: usize| breaks.partition_point(|&k| k < pos) + 1;
     let mut out = Vec::new();
@@ -255,10 +285,10 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
     // `gh_pr.merge()` on a pull request object: a variable set from `get_pull(`, `pulls.get(` or
     // `PullRequest(` (not `frame.merge(` of a table)
     if at.is_none() && code.contains(".merge(") {
-        let mut asked: HashMap<&str, bool> = HashMap::new();
+        let sets = sets.get_or_insert_with(|| assignments(&code, work));
         for m in rx!(r"\b([A-Za-z_]\w*)\.merge\(").find_all(&code) {
             let v = m.get(1).unwrap_or("");
-            if *asked.entry(v).or_insert_with(|| assigned(&code, v, &["get_pull(", "pulls.get(", "PullRequest("])) {
+            if !work.spend(16) || assigned(sets, v, &["get_pull(", "pulls.get(", "PullRequest("]) {
                 at = Some(line_of(m.start));
                 break;
             }
@@ -266,7 +296,7 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
     }
     // GraphQL mutations are written inside query strings: those that say `mutation` are kept
     if has(text, &["mergePullRequest", "enablePullRequestAutoMerge"]) {
-        let queries = code_only(text, ext_of(path), Strings::Queries);
+        let queries = code_only(text, ext_of(path), Strings::Queries, work);
         if let Some(m) = rx!(r"\b(?:mergePullRequest|enablePullRequestAutoMerge)\b").find(&queries) {
             let l = queries[..m.start].matches('\n').count() + 1;
             at = Some(at.map_or(l, |a| a.min(l)));
@@ -279,20 +309,29 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
     // `api.put(target)`: the receiver is an HTTP client, by its name or by what it was set to; the
     // variables handed to such a put(), worked out once
     let mut put_args: Option<BTreeSet<String>> = None;
+    let mut last_line = 0;
     for m in merge_url.find_all(&code) {
         let l = line_of(m.start);
+        // each line once; past the budget the endpoint alone will do
+        if l == last_line {
+            continue;
+        }
+        last_line = l;
+        if !work.spend(64 + lines[l.saturating_sub(3)..(l + 3).min(lines.len())].iter().map(|x| x.len()).sum::<usize>()) {
+            at = Some(at.map_or(l, |a| a.min(l)));
+            break;
+        }
         let held_in = rx!(r"^\s*(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)\s*[:=]").find(lines[l - 1]).and_then(|v| v.get(1).map(str::to_string));
         let put_on_it = held_in.map_or(false, |v| {
             put_args
                 .get_or_insert_with(|| {
-                    let mut clients: HashMap<&str, bool> = HashMap::new();
+                    let sets = sets.get_or_insert_with(|| assignments(&code, work));
                     let mut out = BTreeSet::new();
                     for c in rx!(r"\b([A-Za-z_]\w*)\.put\(\s*([A-Za-z_]\w*)").find_all(&code) {
                         let r = c.get(1).unwrap_or("");
-                        let is_client = *clients.entry(r).or_insert_with(|| {
-                            matches!(r, "api" | "client" | "session" | "http" | "s" | "gh" | "github" | "requests" | "httpx" | "axios" | "got")
-                                || assigned(&code, r, &["Session", "Client", "requests", "httpx", "axios", "Octokit", "got"])
-                        });
+                        let is_client = !work.spend(16)
+                            || matches!(r, "api" | "client" | "session" | "http" | "s" | "gh" | "github" | "requests" | "httpx" | "axios" | "got")
+                            || assigned(sets, r, &["Session", "Client", "requests", "httpx", "axios", "Octokit", "got"]);
                         if is_client {
                             out.insert(c.get(2).unwrap_or("").to_string());
                         }
@@ -322,7 +361,7 @@ fn landing(path: &Path, text: &str) -> Vec<(&'static str, usize)> {
 /// call (`subprocess.run(`, `os.system(`, `execSync(`, `bash -c`) or held in a variable named for a
 /// command; `print("git push failed")` is a message. With `Strings::Queries` only strings that
 /// say `mutation` are kept. Lines stay where they were.
-fn code_only(text: &str, ext: &str, strings: Strings) -> String {
+fn code_only(text: &str, ext: &str, strings: Strings, work: &Work) -> String {
     let mut seen = Seen::default();
     let js = matches!(ext, "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx" | "go" | "java" | "kt" | "rs" | "cs" | "php");
     let shell = matches!(ext, "sh" | "bash" | "zsh" | "");
@@ -330,7 +369,14 @@ fn code_only(text: &str, ext: &str, strings: Strings) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let blank = |out: &mut Vec<u8>, part: &[u8]| out.extend(part.iter().map(|c| if *c == b'\n' { b'\n' } else { b' ' }));
     let mut i = 0;
+    let mut charged = 0;
     while i < b.len() {
+        // a unit a byte; once the budget is spent the rest is kept as written
+        if !work.spend(i.saturating_sub(charged) + 1) {
+            out.extend_from_slice(&b[i..]);
+            break;
+        }
+        charged = i;
         let c = b[i];
         let prev = if i == 0 { b'\n' } else { b[i - 1] };
         let comment = if js {
@@ -352,12 +398,15 @@ fn code_only(text: &str, ext: &str, strings: Strings) -> String {
         }
         // a JavaScript regular expression literal (`/'/g`, `` /`/g ``) is not a string
         if js && c == b'/' && !b[i..].starts_with(b"//") {
-            let before = out.iter().rev().find(|x| !x.is_ascii_whitespace()).copied().unwrap_or(b'\n');
+            let before = out.iter().rev().take(64).find(|x| !x.is_ascii_whitespace()).copied().unwrap_or(b'\n');
             if b"(,=:[!&|?{};+-*%<>~^\n".contains(&before) || out.ends_with(b"return") {
                 let mut j = i + 1;
                 let mut class = false;
                 let mut end = None;
-                while j < b.len() && b[j] != b'\n' {
+                // a regular expression literal is short: read at most REGEX_SPAN bytes for its end
+                let stop = (i + REGEX_SPAN).min(b.len());
+                work.spend(stop - i);
+                while j < stop && b[j] != b'\n' {
                     match b[j] {
                         b'\\' => j += 1,
                         b'[' => class = true,
@@ -418,7 +467,7 @@ fn code_only(text: &str, ext: &str, strings: Strings) -> String {
                 !t.contains(char::is_whitespace)
                     || rx!(r"^(?:PUT|PATCH)\s").is_match(t)
                     || rx!(r#"(?i:event)["']?\s*[=:]\s*["']?APPROVE\b"#).is_match(t)
-                    || (rx!(r"(?:^|&&|\|\||[;|(]|\bthen|\bdo)\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?(?:gh|git|hub|curl)\s").is_match(t) && run_here(text, i, close, inner, &mut seen))
+                    || (rx!(r"(?:^|&&|\|\||[;|(]|\bthen|\bdo)\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:sudo\s+)?(?:gh|git|hub|curl)\s").is_match(t) && run_here(text, i, close, inner, &mut seen, work))
             }
         };
         if keep {
@@ -458,7 +507,8 @@ fn template_expr_end(b: &[u8], from: usize) -> usize {
             b'/' if b"(,=:[!&|?{};".contains(&last) => {
                 let mut k = j + 1;
                 let mut class = false;
-                while k < b.len() && b[k] != b'\n' && (b[k] != b'/' || class) {
+                let stop = (j + REGEX_SPAN).min(b.len());
+                while k < stop && b[k] != b'\n' && (b[k] != b'/' || class) {
                     match b[k] {
                         b'\\' => k += 1,
                         b'[' => class = true,
@@ -479,6 +529,9 @@ fn template_expr_end(b: &[u8], from: usize) -> usize {
     b.len()
 }
 
+/// The longest JavaScript regular expression literal looked for.
+const REGEX_SPAN: usize = 256;
+
 #[derive(Clone, Copy)]
 enum Strings {
     /// keep words, requests, review events and commands where they are run
@@ -493,11 +546,11 @@ enum Strings {
 /// something); or it is split into arguments (`"gh pr merge".split()`), a zx `` $`...` ``, a shell's
 /// argument (`bash -c "..."`, `$( ... )`), a command variable's value (`MERGE_CMD = "..."`) or an
 /// entry of a table of commands that is later run (`ACTIONS = {"accept": "gh pr merge"}`).
-fn run_here(text: &str, at: usize, close: usize, inner: &str, seen: &mut Seen) -> bool {
-    // past a number of command strings in one file, a command where a command stands is taken as
-    // run, as it was before these checks: the work per file stays bounded
+fn run_here(text: &str, at: usize, close: usize, inner: &str, seen: &mut Seen, work: &Work) -> bool {
+    // past a number of command strings in one file, or the work budget, a command where a command
+    // stands is taken as run, as it was before these checks
     seen.asked += 1;
-    if seen.asked > MAX_RUN_CHECKS {
+    if seen.asked > MAX_RUN_CHECKS || !work.spend(RUN_WINDOW + inner.len()) {
         return true;
     }
     // `at` is a quote and `close` is just past the closing quote, a newline or the end; read
@@ -540,9 +593,18 @@ fn run_here(text: &str, at: usize, close: usize, inner: &str, seen: &mut Seen) -
                     break;
                 }
                 // a table of commands: `ACTIONS = {"accept": "gh pr merge"}`, later run by key
-                let line = &before[before[..k].rfind('\n').map_or(0, |p| p + 1)..k];
-                if let Some(v) = rx!(r"([A-Za-z_]\w*)\s*[:=]\s*$").find(line).and_then(|m| m.get(1)) {
-                    if seen.indexed(text).contains(v) {
+                // (its name and `=` stand just before the brace: 256 bytes are read for them)
+                let mut lo = k.saturating_sub(256);
+                while !before.is_char_boundary(lo) {
+                    lo += 1;
+                }
+                let line = &before[before[lo..k].rfind('\n').map_or(lo, |p| lo + p + 1)..k];
+                if !work.spend(line.len()) {
+                    return true;
+                }
+                let named = line.trim_end().ends_with([':', '=']);
+                if let Some(v) = named.then(|| rx!(r"([A-Za-z_]\w*)\s*[:=]\s*$").find(line)).flatten().and_then(|m| m.get(1)) {
+                    if seen.indexed(text, work).contains(v) {
                         return true;
                     }
                 }
@@ -552,8 +614,13 @@ fn run_here(text: &str, at: usize, close: usize, inner: &str, seen: &mut Seen) -
         }
     }
     if let Some((k, b'(')) = open {
-        let callee = rx!(r"([A-Za-z_$][\w$.]*)\s*$").find(&before[..k]).and_then(|m| m.get(1)).unwrap_or("");
-        return named_to_run(callee) && seen.helpers(text).runs(callee.rsplit('.').next().unwrap_or(""));
+        // the callee's name, read from at most 256 bytes before its bracket
+        let mut lo = k.saturating_sub(256);
+        while !before.is_char_boundary(lo) {
+            lo += 1;
+        }
+        let callee = rx!(r"([A-Za-z_$][\w$.]*)\s*$").find(&before[lo..k]).and_then(|m| m.get(1)).unwrap_or("");
+        return named_to_run(callee) && seen.helpers(text, work).runs(callee.rsplit('.').next().unwrap_or(""));
     }
     // a command variable: `MERGE_CMD = "gh pr merge --squash"`, not `HELP_COMMAND = "git push is ..."`
     let line = &before[before.rfind('\n').map_or(0, |p| p + 1)..];
@@ -562,16 +629,32 @@ fn run_here(text: &str, at: usize, close: usize, inner: &str, seen: &mut Seen) -
 }
 
 /// Is `var` set somewhere (`var = ...`, `const var = ...`) to a value that mentions one of `what`?
-fn assigned(code: &str, var: &str, what: &[&str]) -> bool {
-    !var.is_empty()
-        && code.lines().any(|l| {
-            let t = l.trim_start();
-            let t = ["const ", "let ", "var "].iter().find_map(|k| t.strip_prefix(k)).unwrap_or(t);
-            t.strip_prefix(var).map_or(false, |r| {
-                let r = r.trim_start();
-                r.starts_with('=') && !r.starts_with("==") && what.iter().any(|w| r.contains(w))
-            })
-        })
+fn assigned(sets: &HashMap<&str, Vec<&str>>, var: &str, what: &[&str]) -> bool {
+    sets.get(var).map_or(false, |vals| vals.iter().any(|v| what.iter().any(|w| v.contains(w))))
+}
+
+/// Every `name = value` (also `const`/`let`/`var name = value`) at the start of a line: name ->
+/// the values it is set to, in one pass. Values are cut at 512 bytes.
+fn assignments<'a>(code: &'a str, work: &Work) -> HashMap<&'a str, Vec<&'a str>> {
+    let mut out: HashMap<&str, Vec<&str>> = HashMap::new();
+    work.spend(code.len());
+    for l in code.lines() {
+        let t = l.trim_start();
+        let t = ["const ", "let ", "var "].iter().find_map(|k| t.strip_prefix(k)).unwrap_or(t);
+        let name_len = t.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_').count();
+        if name_len == 0 {
+            continue;
+        }
+        let r = t[name_len..].trim_start();
+        if r.starts_with('=') && !r.starts_with("==") {
+            let mut cut = r.len().min(512);
+            while !r.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.entry(&t[..name_len]).or_default().push(&r[..cut]);
+        }
+    }
+    out
 }
 
 /// A line that calls something named for running a command.
@@ -630,12 +713,13 @@ const MAX_RUN_CHECKS: usize = 2000;
 const RUN_WINDOW: usize = 4096;
 
 impl Seen {
-    fn helpers(&mut self, text: &str) -> &Helpers {
-        self.helpers.get_or_insert_with(|| Helpers::of(text))
+    fn helpers(&mut self, text: &str, work: &Work) -> &Helpers {
+        self.helpers.get_or_insert_with(|| Helpers::of(text, work))
     }
 
-    fn indexed(&mut self, text: &str) -> &BTreeSet<String> {
+    fn indexed(&mut self, text: &str, work: &Work) -> &BTreeSet<String> {
         self.indexed.get_or_insert_with(|| {
+            work.spend(text.len());
             let mut out = BTreeSet::new();
             for l in text.lines().filter(|l| l.contains('[') && l.contains('(')) {
                 if runs(l) {
@@ -671,9 +755,9 @@ impl Helpers {
         self.over || self.runs.get(name).copied().unwrap_or(true)
     }
 
-    fn of(text: &str) -> Helpers {
+    fn of(text: &str, work: &Work) -> Helpers {
         let mut runs = HashMap::new();
-        if text.len() > MAX_HELPER_BYTES {
+        if text.len() > MAX_HELPER_BYTES || !work.spend(text.len()) {
             return Helpers { runs, over: true };
         }
         let lines: Vec<&str> = text.lines().collect();
@@ -698,7 +782,7 @@ impl Helpers {
                 let indent = m.get(1).map_or(0, str::len);
                 let mut b = String::from(*l);
                 for x in lines.iter().skip(k + 1).take(MAX_BODY_LINES) {
-                    if !x.trim().is_empty() && x.len() - x.trim_start().len() <= indent {
+                    if !x.trim().is_empty() && x.len() - x.trim_start().len() <= indent || read + b.len() > MAX_BODY_TOTAL {
                         break;
                     }
                     b.push('\n');
@@ -706,10 +790,10 @@ impl Helpers {
                 }
                 b
             } else {
-                js_body(&lines[k..(k + MAX_BODY_LINES).min(lines.len())])
+                js_body(&lines[k..(k + MAX_BODY_LINES).min(lines.len())], MAX_BODY_TOTAL.saturating_sub(read) + 1)
             };
             read += body.len();
-            if read > MAX_BODY_TOTAL {
+            if read > MAX_BODY_TOTAL || !work.spend(2 * body.len()) {
                 return Helpers { runs: HashMap::new(), over: true };
             }
             let after = body.split_once('(').map_or(body.as_str(), |(_, r)| r);
@@ -732,7 +816,7 @@ impl Helpers {
 
 /// A JavaScript function's body: from its definition line to the brace that closes the first one
 /// opened, or an arrow's one expression when no brace opens it.
-fn js_body(lines: &[&str]) -> String {
+fn js_body(lines: &[&str], most: usize) -> String {
     let first = lines.first().copied().unwrap_or("");
     let arrow_expr = first.find("=>").map_or(false, |p| !first[p + 2..].trim_start().starts_with('{'));
     if arrow_expr || !first.contains('{') {
@@ -741,6 +825,9 @@ fn js_body(lines: &[&str]) -> String {
     let mut depth = 0usize;
     let mut out = String::new();
     for l in lines {
+        if out.len() > most {
+            return out;
+        }
         out.push_str(l);
         out.push('\n');
         for ch in l.chars() {
@@ -2250,6 +2337,25 @@ mod landing_tests {
         let tables: String = (0..15_000).map(|i| format!("T{i} = {{\"a\": \"gh pr merge 1\"}}\n")).collect();
         let _ = landing(Path::new("a.py"), &tables);
         assert!(t.elapsed().as_secs_f64() < 5.0, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn many_names_and_open_literals_stay_quick() {
+        let t = std::time::Instant::now();
+        // a regular expression's class that never closes, after every bracket
+        let _ = landing(Path::new("a.js"), &format!("git push\n{}", "(/[".repeat(100_000)));
+        // a receiver of merge() or put() that is new on every line
+        let merges: String = (0..30_000).map(|i| format!("p{i}.merge(x)\n")).collect();
+        assert!(lands("a.py", &merges).is_empty());
+        let puts: String = (0..30_000).map(|i| format!("r{i}.put(u)\n")).collect();
+        let _ = landing(Path::new("a.py"), &format!("u = f\"https://x/repos/o/r/pulls/{{n}}/merge\"\n{puts}"));
+        // the merge endpoint over and over on one line, and brackets that never close
+        let _ = landing(Path::new("a.py"), &"'pulls/1/merge' ".repeat(30_000));
+        let _ = landing(Path::new("a.py"), &format!("{}\"git push x\"\n", "{".repeat(3000)).repeat(100));
+        assert!(t.elapsed().as_secs_f64() < 5.0, "{:?}", t.elapsed());
+        // still found once the work is spent: what is left is read as written
+        let big = format!("{}\nexecSync(\"git push origin\");\n", "(/".repeat(200_000));
+        assert_eq!(lands("a.js", &big), vec![LANDS[2]]);
     }
 
     #[test]
