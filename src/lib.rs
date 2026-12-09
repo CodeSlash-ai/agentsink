@@ -58,8 +58,9 @@ impl Default for Options {
     }
 }
 
-/// Repositories with at least this many workflow files are analysed on several threads.
-const PARALLEL_FROM: usize = 4;
+/// Repositories with at least this many workflow files are analysed on several threads: two
+/// already, since a repository of two large workflows waits on the slower one only.
+const PARALLEL_FROM: usize = 2;
 /// Most threads used unless --threads or AGENTSINK_THREADS asks for another number.
 pub const MAX_THREADS: usize = 16;
 
