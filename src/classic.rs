@@ -54,26 +54,29 @@ pub const FORK_GATE: &str = "a step that stops the job for a fork's pull request
 /// How a gate that lets one named account through begins.
 pub const ONE_ACCOUNT: &str = "a step that lets only the account";
 
-/// Does the word `name` (a variable) appear in `l`, not as part of a longer word?
-fn has_word(l: &str, name: &str) -> bool {
-    if name.is_empty() {
-        return false;
+/// Variable names, looked up by the words of a line: one pass over the line, however many names.
+#[derive(Default)]
+struct Names(std::collections::HashSet<String>);
+
+impl Names {
+    /// Whether `l` names one of them as a whole word.
+    fn in_line(&self, l: &str) -> bool {
+        !self.0.is_empty() && l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| !w.is_empty() && self.0.contains(w))
     }
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    l.match_indices(name).any(|(at, _)| {
-        let before = l[..at].chars().next_back();
-        let after = l[at + name.len()..].chars().next();
-        !before.map(word).unwrap_or(false) && !after.map(word).unwrap_or(false)
-    })
+    fn extend(&mut self, other: Names) {
+        self.0.extend(other.0);
+    }
 }
 
 /// Variables a script sets on lines that `source` matches: `NAME=...`, `const name = ...`.
-fn vars_from(lines: &[&str], source: impl Fn(&str) -> bool) -> Vec<String> {
-    lines
-        .iter()
-        .filter(|l| source(l))
-        .filter_map(|l| rx!(r"^\s*(?:export\s+|local\s+|readonly\s+|const\s+|let\s+|var\s+)?([A-Za-z_]\w*)\s*:?=").find(l).and_then(|m| m.get(1).map(|s| s.to_string())))
-        .collect()
+fn vars_from(lines: &[&str], source: impl Fn(&str) -> bool) -> Names {
+    Names(
+        lines
+            .iter()
+            .filter(|l| source(l))
+            .filter_map(|l| rx!(r"^\s*(?:export\s+|local\s+|readonly\s+|const\s+|let\s+|var\s+)?([A-Za-z_]\w*)\s*:?=").find(l).and_then(|m| m.get(1).map(|s| s.to_string())))
+            .collect(),
+    )
 }
 
 /// A line that opens a test: `if`, `elif`, `[ ... ] &&`, `test || ...`, `} else if (...)`.
@@ -257,9 +260,9 @@ pub fn refuses_forks(t: &str) -> bool {
         if !opens_test(l) {
             continue;
         }
-        let head = rx!(r"(?i)head_?repo|head\.repo\.full_name|head_repository|headRepository\.nameWithOwner").is_match(l) || heads.iter().any(|n| has_word(l, n));
-        let base = rx!(r"github\.repository\b|GITHUB_REPOSITORY|context\.repo\b|base\.repo\.full_name").is_match(l) || bases.iter().any(|n| has_word(l, n));
-        let cross = rx!(r"isCrossRepository|head\.repo\.fork\b").is_match(l) || crosses.iter().any(|n| has_word(l, n));
+        let head = rx!(r"(?i)head_?repo|head\.repo\.full_name|head_repository|headRepository\.nameWithOwner").is_match(l) || heads.in_line(l);
+        let base = rx!(r"github\.repository\b|GITHUB_REPOSITORY|context\.repo\b|base\.repo\.full_name").is_match(l) || bases.in_line(l);
+        let cross = rx!(r"isCrossRepository|head\.repo\.fork\b").is_match(l) || crosses.in_line(l);
         let holds_for_fork = if head && base && rx!(r"!==?|==|\s=\s|\s-ne\s|\s-eq\s").is_match(l) {
             negated_test(l)
         } else if cross && !head {
@@ -329,13 +332,13 @@ pub fn strict_check(t: &str) -> Option<bool> {
             continue;
         }
         let list_test = rx!(r"\.(?:includes|indexOf|has|some)\(|\bgrep\b").is_match(l) && writers_named;
-        if !writer_word(l) && !list_test && !verdicts.iter().any(|v| has_word(l, v)) {
+        if !writer_word(l) && !list_test && !verdicts.in_line(l) {
             continue;
         }
         let (then_f, else_f) = fail_sides(&lines, i, &stops_job);
         let neg = negated_test(l);
         // `if (!isWriter(p) && !override) fail` lets a reader through when the other term is false
-        let (and, or) = joins(l, &|t| writer_word(t) || rx!(r"\.(?:includes|indexOf|has|some)\(|\bgrep\b|(?i)perm|role|association").is_match(t) || verdicts.iter().any(|v| has_word(t, v)));
+        let (and, or) = joins(l, &|t| writer_word(t) || rx!(r"\.(?:includes|indexOf|has|some)\(|\bgrep\b|(?i)perm|role|association").is_match(t) || verdicts.in_line(t));
         if (neg && then_f && !and) || (!neg && else_f && !or) {
             return Some(true);
         }
@@ -352,7 +355,7 @@ pub fn strict_check(t: &str) -> Option<bool> {
 /// "go=true" >> "$GITHUB_OUTPUT"`): the output's name. A job or step that requires it is behind
 /// that check.
 pub fn writer_flag(t: &str) -> Option<String> {
-    if !t.contains("GITHUB_OUTPUT") || !rx!(r"collaborators|getCollaboratorPermissionLevel|author_association").is_match(t) {
+    if !t.contains("GITHUB_OUTPUT") || !rx!(r"collaborators|getCollaboratorPermissionLevel|author_association").is_match(t) || fixed_lookup(t) {
         return None;
     }
     let lines: Vec<&str> = t.lines().collect();
@@ -380,12 +383,12 @@ pub fn turns_away_untrusted(pre: &str) -> bool {
     let actors = vars_from(&lines, |l| actor(l) && !opens_test(l));
     let stops = |s: &str| rx!(r"\bexit\b").is_match(s);
     lines.iter().enumerate().any(|(i, l)| {
-        if !opens_test(l) || !(actor(l) || actors.iter().any(|v| has_word(l, v))) {
+        if !opens_test(l) || !(actor(l) || actors.in_line(l)) {
             return false;
         }
         let (then_f, else_f) = fail_sides(&lines, i, &stops);
         let neg = negated_test(l);
-        let (and, or) = joins(l, &|t| actor(t) || actors.iter().any(|v| has_word(t, v)) || rx!(r"\.(?:includes|indexOf|has|some)\(|\bgrep\b").is_match(t));
+        let (and, or) = joins(l, &|t| actor(t) || actors.in_line(t) || rx!(r"\.(?:includes|indexOf|has|some)\(|\bgrep\b").is_match(t));
         (neg && then_f && !and) || (!neg && else_f && !or)
     })
 }
@@ -442,6 +445,104 @@ pub fn if_refuses_forks(cond: &str) -> bool {
                     || rx!(r"^github\.event_name\s*==\s*'(?:push|schedule|workflow_dispatch|release|merge_group)'$").is_match(t)
             })
         })
+}
+
+/// Whether a step's `if:` holds whenever the job runs on `events`: no `if:`, or one branch whose
+/// every term is a status check (`success()`, `always()`, `!cancelled()`), a test of the event
+/// that one of `events` passes, or a term the job's own `if:` (`job_if`) already requires. A
+/// check in a step that may be skipped vouches for nothing.
+pub fn step_if_holds(step_if: &str, job_if: &str, events: &[String]) -> bool {
+    if step_if.trim().trim_start_matches("${{").trim_end_matches("}}").trim().is_empty() {
+        return true;
+    }
+    let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let job: Vec<String> = crate::expr::requirements(job_if).iter().map(|t| norm(t)).filter(|t| !t.is_empty()).collect();
+    crate::expr::or_branches(step_if).iter().any(|b| {
+        let reqs = crate::expr::requirements(b);
+        !reqs.is_empty()
+            && reqs.iter().all(|t| {
+                let t = norm(t);
+                if rx!(r"^(?:success\(\)|always\(\)|!\s*cancelled\(\))$").is_match(&t) || job.contains(&t) {
+                    return true;
+                }
+                // what an earlier step or job worked out, or the inputs a writer gave: the same
+                // values the rest of the job goes by
+                if rx!(r"^!?\s*\(?\s*(?:(?:steps|needs)\.[\w-]+\.outputs\.[\w-]+|(?:github\.event\.)?inputs\.[\w-]+)\b[^&|]*$").is_match(&t) {
+                    return true;
+                }
+                match rx!(r"^github\.event_name\s*(==|!=)\s*'([\w-]+)'$").find(&t) {
+                    Some(m) => {
+                        // the events an outsider starts are the ones the finding is about
+                        let named = m.get(2).unwrap_or("");
+                        let outsider = rx!(r"^(?:pull_request_target|issue_comment|issues|workflow_run|pull_request_review(?:_comment)?|discussion(?:_comment)?|workflow_call)$").is_match(named);
+                        let has = events.iter().any(|e| e == named);
+                        if m.get(1) == Some("==") { has && (outsider || events.len() == 1) } else { !has || !outsider }
+                    }
+                    None => false,
+                }
+            })
+    })
+}
+
+/// Whether every branch of a job's `if:` requires `want` to be true (`want == 'true'`,
+/// `want == true`, or `want` alone): a branch without it runs whatever the output says.
+pub fn every_branch_requires(cond: &str, want: &str) -> bool {
+    let branches = crate::expr::or_branches(&cond.to_lowercase());
+    !branches.is_empty()
+        && branches.iter().all(|b| {
+            crate::expr::requirements(b).iter().any(|t| {
+                let t = t.split_whitespace().collect::<String>();
+                let t = t.strip_prefix('(').and_then(|x| x.strip_suffix(')')).unwrap_or(&t);
+                t == want || t == format!("{want}=='true'") || t == format!("{want}==true")
+            })
+        })
+}
+
+/// Whether every branch of a job's `if:` has a term that mentions `needle` (lowercase).
+pub fn every_branch_mentions(cond: &str, needle: &str) -> bool {
+    let branches = crate::expr::or_branches(&cond.to_lowercase());
+    !branches.is_empty() && branches.iter().all(|b| crate::expr::requirements(b).iter().any(|t| t.contains(needle)))
+}
+
+/// Whether a permission lookup asks about a fixed account (`collaborators/octocat/permission`,
+/// `username: 'octocat'`) rather than whoever is asking.
+pub fn fixed_lookup(t: &str) -> bool {
+    let rest = rx!(r#"collaborators/([^/\s'"]+)/permission"#).find(t).and_then(|m| m.get(1)).map(|u| !u.contains('$') && !u.contains('{'));
+    let js = rx!(r#"username\s*:\s*(['"])[\w-]+['"]"#).is_match(t) && t.contains("getCollaboratorPermissionLevel");
+    rest.unwrap_or(false) || js
+}
+
+/// A script with its comments blanked out, line for line: shell `#` comments (`shell`) or
+/// JavaScript `//` ones, each where it starts a line or follows a space, outside quotes. A stop
+/// in a comment (`echo fork # exit 1`) stops nothing.
+pub fn strip_comments(t: &str, shell: bool) -> String {
+    let mut out = String::with_capacity(t.len());
+    for (n, line) in t.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        let b = line.as_bytes();
+        let (mut q, mut cut) = (0u8, line.len());
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if q != 0 {
+                if c == b'\\' && q != b'\'' {
+                    i += 1;
+                } else if c == q {
+                    q = 0;
+                }
+            } else if c == b'\'' || c == b'"' || (!shell && c == b'`') {
+                q = c;
+            } else if (i == 0 || b[i - 1] == b' ' || b[i - 1] == b'\t') && ((shell && c == b'#') || (!shell && c == b'/' && b.get(i + 1) == Some(&b'/'))) {
+                cut = i;
+                break;
+            }
+            i += 1;
+        }
+        out.push_str(&line[..cut]);
+    }
+    out
 }
 
 /// A label that asks for a mechanical action on the branch, not for a review.
@@ -1211,6 +1312,22 @@ mod tests {
         assert_eq!(strict_check("if (allowed.includes(level)) throw new Error(`no ${level}`);\nconst allowed = ['admin'];"), Some(false));
         assert_eq!(strict_check("gh api x --jq .permission | grep -qE '^(admin|write)$' || exit 1"), Some(true));
         assert_eq!(strict_check("echo ok"), None);
+        assert_eq!(strip_comments("echo fork # exit 1\nexit 2 # done\necho '#x' \"a # b\" ${#v}", true), "echo fork \nexit 2 \necho '#x' \"a # b\" ${#v}");
+        assert_eq!(strip_comments("fail(); // core.setFailed('x')\nconst u = 'https://x//y';", false), "fail(); \nconst u = 'https://x//y';");
+        assert!(!stops_job(&strip_comments("echo fork # exit 1", true)));
+        let ev = vec!["pull_request_target".to_string()];
+        assert!(step_if_holds("", "", &ev));
+        assert!(step_if_holds("${{ github.event_name == 'pull_request_target' }}", "", &ev));
+        assert!(!step_if_holds("github.event_name == 'push'", "", &ev));
+        assert!(!step_if_holds("github.event.comment.user.login == 'nobody'", "", &ev));
+        assert!(step_if_holds("steps.f.outputs.should_run == 'true'", "", &ev));
+        assert!(step_if_holds("inputs.pull-request != ''", "", &ev));
+        assert!(step_if_holds("success() && contains(github.event.comment.body, '/go')", "contains(github.event.comment.body, '/go')", &ev));
+        assert!(every_branch_requires("needs.check.outputs.ok == 'true' && x", "needs.check.outputs.ok"));
+        assert!(!every_branch_requires("needs.check.outputs.ok == 'true' || startsWith(github.event.comment.body, '/force')", "needs.check.outputs.ok"));
+        assert!(fixed_lookup("gh api repos/$R/collaborators/someone/permission"));
+        assert!(!fixed_lookup("gh api repos/$R/collaborators/$GITHUB_ACTOR/permission"));
+        assert!(!fixed_lookup("gh api repos/$R/collaborators/${{ github.actor }}/permission"));
         assert_eq!(strict_check("if (!['admin', 'write'].includes(p) && !override) {\n  core.setFailed('no');\n  return;\n}"), Some(false));
         assert_eq!(strict_check("p=$(gh api x --jq .permission)\nif [ \"$p\" != \"admin\" ] && [ \"$p\" != \"write\" ]; then exit 1; fi"), Some(true));
         assert_eq!(strict_check("p=$(gh api x --jq .permission)\nif [ \"$GITHUB_EVENT_NAME\" = \"issue_comment\" ] && [ \"$p\" != \"admin\" ]; then exit 1; fi"), Some(true));

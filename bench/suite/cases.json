@@ -305,6 +305,26 @@
       "pair": null
     },
     {
+      "name": "gha_paste_comment_check_fixed_account",
+      "path": "tests/fixtures/gha_paste_comment_check_fixed_account",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "A permission lookup of a fixed account rather than the commenter, before the comment is pasted into a script.",
+      "pair": null
+    },
+    {
+      "name": "gha_paste_comment_check_may_fail",
+      "path": "tests/fixtures/gha_paste_comment_check_may_fail",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "A commenter permission check in a step with continue-on-error, before the comment is pasted into a script.",
+      "pair": null
+    },
+    {
       "name": "gha_paste_comment_check_one_term",
       "path": "tests/fixtures/gha_paste_comment_check_one_term",
       "label": "reportable",
@@ -312,6 +332,26 @@
         "GHA001"
       ],
       "what": "A write-access check on the commenter that a reader passes by adding a word to the comment, before the comment is pasted into a script.",
+      "pair": null
+    },
+    {
+      "name": "gha_paste_comment_check_skipped",
+      "path": "tests/fixtures/gha_paste_comment_check_skipped",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "A commenter permission check in a step whose if: holds for one account only, so for others it is skipped before the paste.",
+      "pair": null
+    },
+    {
+      "name": "gha_paste_comment_flag_or_command",
+      "path": "tests/fixtures/gha_paste_comment_flag_or_command",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "A job that requires a write-access flag or, failing that, a command word in the comment, so anyone can start it and paste their comment.",
       "pair": null
     },
     {
@@ -545,6 +585,16 @@
       "pair": "safe_gha_pwn_fork_check_before"
     },
     {
+      "name": "gha_pwn_fork_check_commented_stop",
+      "path": "tests/fixtures/gha_pwn_fork_check_commented_stop",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A fork check whose only exit is in a shell comment, so it stops nothing.",
+      "pair": null
+    },
+    {
       "name": "gha_pwn_fork_check_inverted",
       "path": "tests/fixtures/gha_pwn_fork_check_inverted",
       "label": "vulnerable",
@@ -552,6 +602,26 @@
         "GHA002"
       ],
       "what": "A step that stops the job for branches of the repository itself and lets forks through, before the pull request's code runs.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_fork_check_job_may_fail",
+      "path": "tests/fixtures/gha_pwn_fork_check_job_may_fail",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A fork check in a needed job with continue-on-error, so the job after it runs the pull request's code anyway.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_fork_check_may_fail",
+      "path": "tests/fixtures/gha_pwn_fork_check_may_fail",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A fork check in a step with continue-on-error, so a fork's failure there does not stop the job before its code runs.",
       "pair": null
     },
     {
@@ -563,6 +633,16 @@
       ],
       "what": "A step that stops the job for a fork only when maintainers cannot edit it, so a fork they can edit runs its code.",
       "pair": null
+    },
+    {
+      "name": "gha_pwn_fork_check_skipped",
+      "path": "tests/fixtures/gha_pwn_fork_check_skipped",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A fork check in a step whose if: is for another event, so it is skipped and the pull request's code runs.",
+      "pair": "safe_gha_pwn_fork_check_event_if"
     },
     {
       "name": "gha_pwn_if_forks_only",
@@ -2325,6 +2405,14 @@
       "rules": [],
       "what": "A step stops the job for a fork's pull request before the checkout and `npm ci`.",
       "pair": "gha_pwn_fork_check_after"
+    },
+    {
+      "name": "safe_gha_pwn_fork_check_event_if",
+      "path": "tests/fixtures/safe_gha_pwn_fork_check_event_if",
+      "label": "safe",
+      "rules": [],
+      "what": "A fork check in a step whose if: names the event the workflow runs on, so it runs and stops forks before their code.",
+      "pair": "gha_pwn_fork_check_skipped"
     },
     {
       "name": "safe_gha_pwn_fork_exit",

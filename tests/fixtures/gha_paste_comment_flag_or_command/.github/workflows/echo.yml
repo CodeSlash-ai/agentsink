@@ -1,0 +1,24 @@
+name: Echo command
+on: issue_comment
+permissions:
+  contents: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      ok: ${{ steps.p.outputs.ok }}
+    steps:
+      - id: p
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          perm=$(gh api repos/$GITHUB_REPOSITORY/collaborators/$GITHUB_ACTOR/permission --jq .permission)
+          if [ "$perm" == "admin" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+  go:
+    needs: check
+    if: needs.check.outputs.ok == 'true' || startsWith(github.event.comment.body, '/force')
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ github.event.comment.body }}"

@@ -1897,5 +1897,57 @@
     "rules": [
       "GHA001"
     ]
+  },
+  "gha_pwn_fork_check_may_fail": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_fork_check_skipped": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "safe_gha_pwn_fork_check_event_if": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_fork_check_commented_stop": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_fork_check_job_may_fail": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_paste_comment_check_may_fail": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_paste_comment_check_skipped": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_paste_comment_check_fixed_account": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_paste_comment_flag_or_command": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
   }
 }

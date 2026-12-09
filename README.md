@@ -621,7 +621,13 @@ level. For GHA002 a check on the commenter (`/ok-to-test` by a member) lowers it
 one level rather than clearing it: the code that runs is still the pull request author's.
 
 A check in a step counts only for what runs after that step, and a step that stops the job counts
-as a check only when it stops on the side of the test that is the outsider's.
+as a check only when it stops on the side of the test that is the outsider's. For the GHA rules a
+step with `continue-on-error`, or with an `if:` that may skip it on the event (one that tests another
+event, a fixed account, or anything the job's own `if:` does not already require), checks nothing;
+nor does a needed job with `continue-on-error`, a stop inside a comment (`echo fork # exit 1`), a
+permission lookup of a fixed account (`collaborators/someone/permission`), or an output of a
+checking job that one branch of the `if:` does without (`needs.check.outputs.ok == 'true' ||
+startsWith(github.event.comment.body, '/force')`).
 
 A permission lookup lowers a finding only when it can stop something: its step can fail on the
 answer, a later `if:` or a job output reads what it found, or it picks the agent's tools. A step

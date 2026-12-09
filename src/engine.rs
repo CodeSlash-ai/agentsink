@@ -139,6 +139,10 @@ pub struct Ctx {
     /// step that stops the job), each with the line from which it holds: 0 for the whole job, the
     /// line of the next step for a step's check.
     pub classic_gate: Vec<(String, usize)>,
+    /// For the GHA rules only: `soft` is a check they read for themselves, with its place, its
+    /// test and its `if:` (a permission lookup in the job), or an output of a checking job that a
+    /// branch of the job's `if:` does without; they do not lower a finding for it.
+    pub classic_unsoft: bool,
     /// For the GHA rules only: `workflow_run` lists its branches by name, with no pattern, so
     /// the triggering run's branch is one of them.
     pub run_branches_fixed: bool,
@@ -1413,6 +1417,7 @@ impl Analyzer {
             run_logs: None,
             run_upstream,
             classic_gate,
+            classic_unsoft: false,
             run_branches_fixed,
             run_not_pr: call_not_pr,
             soft_sticky: false,
@@ -1608,6 +1613,7 @@ impl Analyzer {
                 .unwrap_or(false)
                 .then(|| "a collaborator-permission check inside the job".to_string())
         });
+        let soft_before_cond = cx.soft.is_some();
         if cx.soft.is_none() {
             // the condition leans on an output of a job that checks who is asking
             cx.soft = expr::needed_outputs(cond)
@@ -1633,18 +1639,30 @@ impl Analyzer {
         if let Some(soft) = &cx.soft {
             st.job_soft.insert(jid.to_lowercase(), soft.clone());
         }
+        cx.classic_unsoft = match cx.soft.as_deref() {
+            // in this job or a job it needs (whose checks come in `classic_gate`), not the caller's
+            Some(s @ "a collaborator-permission check inside the job") => base.soft.as_deref() != Some(s),
+            // an output this job's own `if:` leans on (not one a needed job's `if:` did)
+            Some(s) if !soft_before_cond && s.starts_with("needs.") && s.ends_with(".outputs") && cond.to_lowercase().contains(&s.to_lowercase()) => {
+                !crate::classic::every_branch_mentions(cond, &s.to_lowercase())
+            }
+            _ => base.classic_unsoft,
+        };
         cx.soft_sticky = cx.soft.as_deref().and_then(|s| s.strip_prefix("needs.")).and_then(|s| s.split(".outputs").next()).map(|j| st.label_checkers.contains(j)).unwrap_or(false)
             && cx.triggers.iter().any(|(k, types)| k == "pull_request_target" && types.as_ref().map(|ts| ts.iter().any(|t| t == "synchronize")).unwrap_or(true));
         cx.run_logs = run_logs;
         cx.classic_gate = base.classic_gate.clone();
-        let (own_gates, flags) = self.classic_gate_of(jid, job, cond, st);
+        let events: Vec<String> = cx.triggers.iter().map(|(k, _)| k.clone()).collect();
+        let (own_gates, flags) = self.classic_gate_of(jid, job, cond, st, &events);
         cx.classic_gate.extend(own_gates);
-        if !flags.is_empty() {
+        // a job that may fail and let the jobs after it run anyway vouches for nothing to them
+        let may_fail = !matches!(job.get("continue-on-error").text().trim(), "" | "false");
+        if !flags.is_empty() && !may_fail {
             st.flag_gates.insert(jid.to_lowercase(), flags);
         }
         cx.run_not_pr = base.run_not_pr || crate::classic::run_not_pr(cond);
         // a job that needs this one runs after every step of it
-        if !cx.classic_gate.is_empty() {
+        if !cx.classic_gate.is_empty() && !may_fail {
             st.classic_gates.insert(jid.to_lowercase(), cx.classic_gate.iter().map(|(g, _)| g.clone()).collect());
         }
         cx.needs_label = base.needs_label.clone();
@@ -3262,7 +3280,7 @@ impl Analyzer {
         // a permission lookup in the job is read here with its place and its test (see
         // `classic_gate_of`), not as a check of the whole job
         let unsoft;
-        let cx = if cx.soft.as_deref() == Some("a collaborator-permission check inside the job") && cx.classic_gate.iter().any(|(g, _)| g.starts_with("a step that stops the job on a permission lookup")) {
+        let cx = if cx.classic_unsoft && cx.soft.is_some() {
             unsoft = Ctx { soft: None, ..cx.clone() };
             &unsoft
         } else {
@@ -3356,7 +3374,7 @@ impl Analyzer {
     /// (a permission lookup, a fork's head, a list of authors). Each comes with the line from
     /// which it holds: 0 for the whole job, the line of the next step for a step's check, as what
     /// runs before that step is not behind it.
-    fn classic_gate_of(&self, jid: &str, job: &Y, cond: &str, st: &WfState) -> (Vec<(String, usize)>, Vec<(String, String)>) {
+    fn classic_gate_of(&self, jid: &str, job: &Y, cond: &str, st: &WfState, events: &[String]) -> (Vec<(String, usize)>, Vec<(String, String)>) {
         let mut out: Vec<(String, usize)> = Vec::new();
         let mut st_flags: Vec<(String, String)> = Vec::new();
         let env = job.get("environment");
@@ -3385,8 +3403,7 @@ impl Analyzer {
             // an output that job sets only for someone with write access, which this job requires
             for (flag, g) in st.flag_gates.get(&ln).map(|v| &v[..]).unwrap_or(&[]) {
                 let want = format!("needs.{ln}.outputs.{}", flag.to_lowercase());
-                let c = cond.to_lowercase();
-                if c.contains(&format!("{want} == 'true'")) || c.contains(&format!("{want} == true")) || c.trim().trim_start_matches("${{").trim_end_matches("}}").trim() == want {
+                if crate::classic::every_branch_requires(cond, &want) {
                     out.push((g.clone(), 0));
                 }
             }
@@ -3402,13 +3419,29 @@ impl Analyzer {
         for (i, step) in steps.iter().enumerate() {
             // what runs before the next step is not behind this step's check
             let from = steps.get(i + 1).map(start).filter(|l| *l > 0).unwrap_or(usize::MAX);
-            let mut text = Vec::new();
-            step.get("run").strings(&mut text);
-            step.get("with").get("script").strings(&mut text);
-            step.get("env").strings(&mut text);
-            let t = text.join("\n");
-            if !self.classic_spend(t.len()) {
+            let (mut run, mut script, mut env) = (Vec::new(), Vec::new(), Vec::new());
+            step.get("run").strings(&mut run);
+            step.get("with").get("script").strings(&mut script);
+            step.get("env").strings(&mut env);
+            if !self.classic_spend(run.iter().chain(&script).chain(&env).map(|x| x.len()).sum()) {
                 return (out, st_flags);
+            }
+            // a stop in a comment stops nothing
+            let mut text: Vec<String> = run.iter().map(|x| crate::classic::strip_comments(x, true)).collect();
+            text.extend(script.iter().map(|x| crate::classic::strip_comments(x, false)));
+            text.extend(env.iter().map(|x| x.to_string()));
+            let t = text.join("\n");
+            // a step that may fail and let the job go on, or that may be skipped, checks nothing
+            if !matches!(step.get("continue-on-error").text().trim(), "" | "false") {
+                continue;
+            }
+            // a step that runs only for a fork's pull request and stops the job there
+            let only_forks = rx!(r"outputs\.[\w-]*(?:fork|cross[_-]?repo)[\w-]*\s*(?:==\s*'?true'?|!=\s*'?false'?)").is_match(step.get("if").text());
+            if only_forks && crate::classic::stops_job(&t) && !rx!(r"(?m)^\s*(?:if|elif)\b|\|\||&&").is_match(&t) {
+                out.push((crate::classic::FORK_GATE.to_string(), from));
+            }
+            if !crate::classic::step_if_holds(step.get("if").text(), cond, events) {
+                continue;
             }
             // who the check vouches for: the commenter (whose comment is then trusted text)
             let commenter = rx!(r"comment\.user\.login|github\.actor\b|sender\.login|GITHUB_ACTOR|triggering_actor").is_match(&t)
@@ -3437,11 +3470,6 @@ impl Analyzer {
             if crate::classic::refuses_forks(&t) {
                 out.push((crate::classic::FORK_GATE.to_string(), from));
             }
-            // a step that runs only for a fork's pull request and stops the job there
-            let only_forks = rx!(r"outputs\.[\w-]*(?:fork|cross[_-]?repo)[\w-]*\s*(?:==\s*'?true'?|!=\s*'?false'?)").is_match(step.get("if").text());
-            if only_forks && crate::classic::stops_job(&t) && !rx!(r"(?m)^\s*(?:if|elif)\b|\|\||&&").is_match(&t) {
-                out.push((crate::classic::FORK_GATE.to_string(), from));
-            }
             if let Some((name, sole)) = crate::classic::author_list_output(&t) {
                 let sid = step.get("id").text();
                 let mut said = Vec::new();
@@ -3456,7 +3484,7 @@ impl Analyzer {
                     ));
                 }
             }
-            if t.contains("ermission") && rx!(r"collaborators|getCollaboratorPermissionLevel|author_association|check-user-permission").is_match(&t) && strict.is_some() {
+            if t.contains("ermission") && rx!(r"collaborators|getCollaboratorPermissionLevel|author_association|check-user-permission").is_match(&t) && strict.is_some() && !crate::classic::fixed_lookup(&t) {
                 out.push((
                     if commenter && strict == Some(true) {
                         format!("a step that stops the job on a permission lookup of {}", crate::classic::COMMENTER)
@@ -3473,7 +3501,7 @@ impl Analyzer {
                 let sid = step.get("id").text().to_lowercase();
                 let want = format!("steps.{sid}.outputs.{}", flag.to_lowercase());
                 if !sid.is_empty() {
-                    if let Some(at) = steps[i + 1..].iter().find(|s| s.get("if").text().to_lowercase().contains(&format!("{want} == 'true'"))).map(start) {
+                    if let Some(at) = steps[i + 1..].iter().find(|s| crate::classic::every_branch_requires(s.get("if").text(), &want)).map(start) {
                         out.push((g.clone(), at));
                     }
                 }
@@ -3646,7 +3674,7 @@ impl Analyzer {
                 && rx!(r"(?i)trusted|allow|permission|collaborator|maintainer|member").is_match(pre)
                 && rx!(r"\bexit\b").is_match(pre)
                 && self.classic_spend(pre.len() * 2)
-                && crate::classic::turns_away_untrusted(pre)
+                && crate::classic::turns_away_untrusted(&crate::classic::strip_comments(pre, true))
             {
                 (-1, vec!["Before the paste, the script stops for whoever is not on a list of trusted people; the paste only runs for those it lets through.".to_string()])
             } else {

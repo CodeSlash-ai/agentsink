@@ -1,0 +1,16 @@
+name: Echo command
+on: issue_comment
+permissions:
+  contents: write
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - name: check
+        if: github.event.comment.user.login == 'nobody'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          perm=$(gh api repos/$GITHUB_REPOSITORY/collaborators/$GITHUB_ACTOR/permission --jq .permission)
+          if [ "$perm" != "admin" ]; then exit 1; fi
+      - run: echo "${{ github.event.comment.body }}"
