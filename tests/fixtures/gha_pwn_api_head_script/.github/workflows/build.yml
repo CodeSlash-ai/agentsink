@@ -1,0 +1,27 @@
+name: Build on command
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+jobs:
+  find-head:
+    runs-on: ubuntu-latest
+    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/build')
+    outputs:
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+    steps:
+      - id: pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({ owner: context.repo.owner, repo: context.repo.repo, pull_number: context.issue.number });
+            core.setOutput('head_sha', pr.head.sha);
+  build:
+    needs: find-head
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.find-head.outputs.head_sha }}
+      - run: npm install

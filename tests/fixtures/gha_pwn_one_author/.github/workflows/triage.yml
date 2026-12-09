@@ -1,0 +1,31 @@
+name: Triage helper
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  contents: write
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          pr_number=$(gh pr list --search "$HEAD_SHA" --json number -q '.[0].number')
+          author="$(gh pr view "$pr_number" --json author --jq .author.login)"
+          if [ "$author" != "sole-maintainer" ]; then
+            echo "PR author is $author; skipping."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "should_run=true" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.should_run == 'true'
+        with:
+          ref: ${{ steps.gate.outputs.head_sha }}
+      - if: steps.gate.outputs.should_run == 'true'
+        run: make check

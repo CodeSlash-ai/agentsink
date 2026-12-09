@@ -1,0 +1,50 @@
+name: Regenerate on command
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: read
+jobs:
+  authorize:
+    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/regen')
+    runs-on: ubuntu-latest
+    outputs:
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const username = context.payload.comment.user.login;
+            const allowed = ['admin', 'maintain', 'write'];
+            const { data: permission } = await github.rest.repos.getCollaboratorPermissionLevel({ owner: context.repo.owner, repo: context.repo.repo, username });
+            if (!allowed.includes(permission.permission)) {
+              throw new Error(`${username} may not run this`);
+            }
+      - id: pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = await github.rest.pulls.get({ owner: context.repo.owner, repo: context.repo.repo, pull_number: context.issue.number });
+            const baseRepo = `${context.repo.owner}/${context.repo.repo}`;
+            const headRepo = pr.data.head.repo ? pr.data.head.repo.full_name : null;
+            if (headRepo !== baseRepo) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: 'This command does not run on pull requests from forks.',
+              });
+              core.setFailed('head branch is in a fork');
+              return;
+            }
+            core.setOutput('pr_number', String(pr.data.number));
+  regen:
+    needs: authorize
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ needs.authorize.outputs.pr_number }}/head
+      - run: ./build.sh --regen

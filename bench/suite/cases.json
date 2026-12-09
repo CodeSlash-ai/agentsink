@@ -285,6 +285,26 @@
       "pair": null
     },
     {
+      "name": "gha_paste_comment_before_check",
+      "path": "tests/fixtures/gha_paste_comment_before_check",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "The comment is pasted into a script in a step before the permission lookup that stops the job.",
+      "pair": null
+    },
+    {
+      "name": "gha_paste_comment_lax_check",
+      "path": "tests/fixtures/gha_paste_comment_lax_check",
+      "label": "reportable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "A permission lookup that only stops people with no access (`== \"none\"`), before a paste of the comment: lowered one level, not cleared.",
+      "pair": null
+    },
+    {
       "name": "gha_paste_issue_body_after_check",
       "path": "tests/fixtures/gha_paste_issue_body_after_check",
       "label": "reportable",
@@ -365,6 +385,26 @@
       "pair": null
     },
     {
+      "name": "gha_pwn_api_head_cli",
+      "path": "tests/fixtures/gha_pwn_api_head_cli",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "On issue_comment, `gh pr view --json headRefOid` gives the head through a variable and a step output; the checkout of it runs `npm install`.",
+      "pair": "safe_gha_pwn_api_base_cli"
+    },
+    {
+      "name": "gha_pwn_api_head_script",
+      "path": "tests/fixtures/gha_pwn_api_head_script",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "On issue_comment, a github-script looks the pull request's head up through the API and a later job checks that commit out and runs `npm install`.",
+      "pair": null
+    },
+    {
       "name": "gha_pwn_author_list_output",
       "path": "tests/fixtures/gha_pwn_author_list_output",
       "label": "reportable",
@@ -392,6 +432,16 @@
         "GHA002"
       ],
       "what": "A called workflow with no permissions block, from a caller job that sets contents: read: rated as read-only, medium.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_called_v7_run_head",
+      "path": "tests/fixtures/gha_pwn_called_v7_run_head",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A workflow only called checks out `github.event.workflow_run.head_sha` with actions/checkout v7, which refuses a fork's pull request there: kept at the lowest level.",
       "pair": null
     },
     {
@@ -445,6 +495,36 @@
       "pair": "safe_gha_pwn_fetch_branch_by_name"
     },
     {
+      "name": "gha_pwn_fork_check_after",
+      "path": "tests/fixtures/gha_pwn_fork_check_after",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A step that stops the job for a fork's pull request, but only after `npm ci` has run the pull request's code.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_fork_check_inverted",
+      "path": "tests/fixtures/gha_pwn_fork_check_inverted",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A step that stops the job for branches of the repository itself and lets forks through, before the pull request's code runs.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_if_forks_only",
+      "path": "tests/fixtures/gha_pwn_if_forks_only",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "The same job whose `if:` lets only forks in.",
+      "pair": "safe_gha_pwn_if_no_forks"
+    },
+    {
       "name": "gha_pwn_install_target",
       "path": "tests/fixtures/gha_pwn_install_target",
       "label": "vulnerable",
@@ -472,6 +552,16 @@
         "GHA002"
       ],
       "what": "PR code runs in a job that needs a job waiting for a label; the label lowers it.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_one_author",
+      "path": "tests/fixtures/gha_pwn_one_author",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A step lets only one named author through before the pull request's code runs: lowered a level more than a list of authors.",
       "pair": null
     },
     {
@@ -503,6 +593,16 @@
       ],
       "what": "workflow_run after a check workflow that runs on pull_request; branches [trunk] is no gate (a fork can name its branch trunk); docker build of the run's head with packages: write.",
       "pair": "safe_gha_run_docker_git_context"
+    },
+    {
+      "name": "gha_pwn_runner_expr_folder_inside",
+      "path": "tests/fixtures/gha_pwn_runner_expr_folder_inside",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "The same folder, with `npx eslint` run inside it through `working-directory:`.",
+      "pair": "safe_gha_pwn_runner_expr_folder"
     },
     {
       "name": "gha_pwn_runner_in_checkout",
@@ -2095,6 +2195,14 @@
       "pair": "gha_paste_word_choice_loose"
     },
     {
+      "name": "safe_gha_pwn_api_base_cli",
+      "path": "tests/fixtures/safe_gha_pwn_api_base_cli",
+      "label": "safe",
+      "rules": [],
+      "what": "The same lookup of the base commit (`baseRefOid`): the repository's own code.",
+      "pair": "gha_pwn_api_head_cli"
+    },
+    {
       "name": "safe_gha_pwn_branch_by_name",
       "path": "tests/fixtures/safe_gha_pwn_branch_by_name",
       "label": "safe",
@@ -2151,6 +2259,14 @@
       "pair": null
     },
     {
+      "name": "safe_gha_pwn_if_no_forks",
+      "path": "tests/fixtures/safe_gha_pwn_if_no_forks",
+      "label": "safe",
+      "rules": [],
+      "what": "A job whose `if:` keeps forks out (`!(event_name == 'pull_request_target' && head.repo.fork)`).",
+      "pair": "gha_pwn_if_forks_only"
+    },
+    {
       "name": "safe_gha_pwn_ignore_scripts",
       "path": "tests/fixtures/safe_gha_pwn_ignore_scripts",
       "label": "safe",
@@ -2164,6 +2280,14 @@
       "label": "safe",
       "rules": [],
       "what": "The pull request is checked out into a folder of its own; only the base repository's code runs.",
+      "pair": null
+    },
+    {
+      "name": "safe_gha_pwn_python_elsewhere",
+      "path": "tests/fixtures/safe_gha_pwn_python_elsewhere",
+      "label": "safe",
+      "rules": [],
+      "what": "`python3 -c` after `cd \"$RUNNER_TEMP\"`, and `python3 -I`, with the pull request checked out into a folder of its own.",
       "pair": null
     },
     {
@@ -2191,12 +2315,28 @@
       "pair": null
     },
     {
+      "name": "safe_gha_pwn_runner_expr_folder",
+      "path": "tests/fixtures/safe_gha_pwn_runner_expr_folder",
+      "label": "safe",
+      "rules": [],
+      "what": "The pull request is checked out into a folder named by an expression; `npx eslint` runs at the root with the repository's own configuration.",
+      "pair": "gha_pwn_runner_expr_folder_inside"
+    },
+    {
       "name": "safe_gha_pwn_runner_outside_checkout",
       "path": "tests/fixtures/safe_gha_pwn_runner_outside_checkout",
       "label": "safe",
       "rules": [],
       "what": "The head checked out into a folder of its own; `bunx` runs at the base checkout's root and only names the folder as an argument.",
       "pair": "gha_pwn_runner_in_checkout"
+    },
+    {
+      "name": "safe_gha_pwn_writer_then_fork_check",
+      "path": "tests/fixtures/safe_gha_pwn_writer_then_fork_check",
+      "label": "safe",
+      "rules": [],
+      "what": "A job checks the commenter's write access, then refuses a pull request from a fork; the job that needs it checks the pull request out and builds it.",
+      "pair": null
     },
     {
       "name": "safe_gha_run_docker_git_context",

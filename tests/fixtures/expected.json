@@ -1761,5 +1761,85 @@
     "rules": [
       "GHA001"
     ]
+  },
+  "gha_pwn_fork_check_after": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_fork_check_inverted": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_paste_comment_before_check": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_paste_comment_lax_check": {
+    "vulnerable": false,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_pwn_api_head_script": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_api_head_cli": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "safe_gha_pwn_api_base_cli": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_gha_pwn_if_no_forks": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_if_forks_only": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "safe_gha_pwn_writer_then_fork_check": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_one_author": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "safe_gha_pwn_runner_expr_folder": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_runner_expr_folder_inside": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "safe_gha_pwn_python_elsewhere": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_called_v7_run_head": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
   }
 }

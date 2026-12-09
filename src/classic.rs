@@ -21,6 +21,8 @@ pub struct JobState {
     /// The pull request was checked out by actions/checkout v7 or later without
     /// `allow-unsafe-pr-checkout`, which turns away a fork's pull request on these triggers.
     pub tree_blocked: bool,
+    /// The `ref:` of that checkout, as written.
+    pub tree_ref: String,
     /// Folders a later checkout filled with the repository's own files.
     pub trusted_dirs: Vec<String>,
     /// The artifact at the root was unpacked by a command that keeps files already there
@@ -49,38 +51,307 @@ pub const COMMENTER: &str = "the person who commented";
 /// The gate of a job that stops for a fork's pull request.
 pub const FORK_GATE: &str = "a step that stops the job for a fork's pull request";
 
-/// Does a step's text stop the job for a fork's pull request: a test of the head repository
-/// against this one, with `exit 1` (or a failure) within the next lines?
+/// How a gate that lets one named account through begins.
+pub const ONE_ACCOUNT: &str = "a step that lets only the account";
+
+/// Does the word `name` (a variable) appear in `l`, not as part of a longer word?
+fn has_word(l: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    l.match_indices(name).any(|(at, _)| {
+        let before = l[..at].chars().next_back();
+        let after = l[at + name.len()..].chars().next();
+        !before.map(word).unwrap_or(false) && !after.map(word).unwrap_or(false)
+    })
+}
+
+/// Variables a script sets on lines that `source` matches: `NAME=...`, `const name = ...`.
+fn vars_from(lines: &[&str], source: impl Fn(&str) -> bool) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|l| source(l))
+        .filter_map(|l| rx!(r"^\s*(?:export\s+|local\s+|readonly\s+|const\s+|let\s+|var\s+)?([A-Za-z_]\w*)\s*:?=").find(l).and_then(|m| m.get(1).map(|s| s.to_string())))
+        .collect()
+}
+
+/// A line that opens a test: `if`, `elif`, `[ ... ] &&`, `test || ...`, `} else if (...)`.
+pub fn opens_test(l: &str) -> bool {
+    rx!(r"^\s*(?:\}\s*)?(?:if\b|elif\b|else\s+if\b|\[|test\b|unless\b)|\|\||&&").is_match(l)
+}
+
+/// Is the test on line `i` negated (`!=`, `!==`, `-ne`, `if !`, `!x.includes(...)`)?
+pub fn negated_test(l: &str) -> bool {
+    rx!(r"!==?|\s-ne\s|\bif\s+!|\[\[?\s+!|\(\s*!|!\s*\[|&&\s*!|\|\|\s*!|!\s*[\w.]+\.(?:includes|indexOf|has|some)\(").is_match(l)
+}
+
+/// Where the test on line `i` stops the job, as far as `fails` says: (when the test holds, when
+/// it does not). A shell `if ... then ... else ... fi`, a JavaScript `if (...) { } else { }`, or
+/// `test || exit 1` and `test && exit 1` on one line. Only a stop at the block's own level
+/// counts, not one inside a test nested in it.
+pub fn fail_sides(lines: &[&str], i: usize, fails: &dyn Fn(&str) -> bool) -> (bool, bool) {
+    let first = lines[i];
+    let starts_if = rx!(r"^\s*(?:\}\s*)?(?:if|elif|else\s+if)\b").is_match(first);
+    if !starts_if {
+        if let Some(at) = first.find("||") {
+            if fails(&first[at..]) {
+                return (false, true);
+            }
+        }
+        if let Some(at) = first.find("&&") {
+            if fails(&first[at..]) {
+                return (true, false);
+            }
+        }
+        return (false, false);
+    }
+    let (mut then_f, mut else_f, mut in_else) = (false, false, false);
+    if rx!(r"\bthen\b").is_match(first) || !first.contains('(') {
+        // shell: what follows `then`, up to the `fi` of this `if`
+        let after = first.split_once("then").map(|x| x.1).unwrap_or("");
+        let mut depth = 0i32;
+        for (k, l) in lines.iter().enumerate().skip(i).take(80) {
+            let seg = if k == i { after } else { l };
+            for part in seg.split(';') {
+                let p = part.trim();
+                if rx!(r"^(?:if|case)\b").is_match(p) {
+                    depth += 1;
+                    continue;
+                }
+                if rx!(r"^(?:fi|esac)\b").is_match(p) {
+                    if depth == 0 {
+                        return (then_f, else_f);
+                    }
+                    depth -= 1;
+                    continue;
+                }
+                if depth == 0 && rx!(r"^(?:else|elif)\b").is_match(p) {
+                    in_else = true;
+                }
+                if depth == 0 && fails(p) {
+                    if in_else { else_f = true } else { then_f = true }
+                }
+            }
+        }
+        return (then_f, else_f);
+    }
+    // JavaScript: the braces of the `if`, then of an `else`
+    let Some(open) = first.find('{') else {
+        // one statement on the line of the test, after the test's closing parenthesis
+        let from = first.find('(').unwrap_or(0);
+        let mut depth = 0i32;
+        let mut end = first.len();
+        for (at, c) in first[from..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = from + at + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        return (fails(&first[end..]), false);
+    };
+    let (mut depth, mut started) = (0i32, false);
+    for (k, l) in lines.iter().enumerate().skip(i).take(80) {
+        let seg = if k == i { &first[open..] } else { l };
+        if depth == 0 && started {
+            // the block closed on an earlier line: an `else` may open on this one
+            if !seg.trim_start().starts_with("else") {
+                return (then_f, else_f);
+            }
+            in_else = true;
+        }
+        if depth <= 1 && fails(seg) {
+            if in_else { else_f = true } else { then_f = true }
+        }
+        for (at, c) in seg.char_indices() {
+            match c {
+                '{' => {
+                    depth += 1;
+                    started = true;
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let rest = seg[at + 1..].trim_start();
+                        if rest.starts_with("else") {
+                            in_else = true;
+                        } else if !rest.is_empty() {
+                            return (then_f, else_f);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (then_f, else_f)
+}
+
+/// A statement that fails the job: `exit 1`, `core.setFailed(...)`, `throw`.
+pub fn stops_job(s: &str) -> bool {
+    rx!(r"\bexit\s+[1-9]|setFailed\(|\bthrow\b|process\.exit\(\s*[1-9]").is_match(s)
+}
+
+/// Does a step's text stop the job for a fork's pull request? A test of the head repository
+/// against this one (or of `isCrossRepository`, `head.repo.fork`) whose fork side fails the job:
+/// `if [ "$HEAD" != "$GITHUB_REPOSITORY" ]; then exit 1`, or the same test with `==` and the
+/// failure under `else`. A test whose failing side is the repository's own branches does not
+/// count.
 pub fn refuses_forks(t: &str) -> bool {
-    if !t.contains("exit 1") && !t.contains("setFailed") && !t.contains("throw") {
+    if !stops_job(t) {
         return false;
     }
     let lines: Vec<&str> = t.lines().collect();
-    // variables set to the head repository's name
-    let names: Vec<String> = lines.iter().filter(|l| l.contains("full_name") || l.contains("nameWithOwner")).filter_map(|l| rx!(r"^\s*(?:export\s+|local\s+)?([A-Za-z_]\w*)=").find(l).and_then(|m| m.get(1).map(|s| s.to_string()))).collect();
+    let head_src = |l: &str| rx!(r"full_name|nameWithOwner|head\.repo\b|headRepository|head_repository").is_match(l) && !rx!(r"\b(?:if|elif)\b|==|!=").is_match(l);
+    let heads = vars_from(&lines, head_src);
+    let base_src = |l: &str| rx!(r"github\.repository\b|GITHUB_REPOSITORY|context\.repo\b").is_match(l) && !rx!(r"head|\b(?:if|elif)\b|==|!=").is_match(l);
+    let bases = vars_from(&lines, base_src);
+    let cross_src = |l: &str| rx!(r"isCrossRepository|head\.repo\.fork\b").is_match(l) && !rx!(r"\b(?:if|elif)\b|==|!=").is_match(l);
+    let crosses = vars_from(&lines, cross_src);
     for (i, l) in lines.iter().enumerate() {
-        let compares = (rx!(r"(?i)head_?repo|head\.repo\.full_name|head_repository|isCrossRepository").is_match(l) || names.iter().any(|n| l.contains(&format!("${n}\"")) || l.contains(&format!("${{{n}}}")) || l.contains(&format!("${n} "))))
-            && rx!(r"github\.repository\b|GITHUB_REPOSITORY|context\.repo|isCrossRepository").is_match(l)
-            && rx!(r"!=|!==|\bthen\b|\bif\b").is_match(l);
-        // the block the test opens, up to its `fi` or `}`
-        let block = lines[i..lines.len().min(i + 6)].iter().enumerate().take_while(|(k, n)| *k == 0 || !(n.trim() == "fi" || n.trim_start().starts_with('}'))).map(|(_, n)| *n);
-        if compares && block.into_iter().any(|n| rx!(r"\bexit\s+1\b|setFailed|\bthrow\b").is_match(n)) {
+        if !opens_test(l) {
+            continue;
+        }
+        let head = rx!(r"(?i)head_?repo|head\.repo\.full_name|head_repository|headRepository\.nameWithOwner").is_match(l) || heads.iter().any(|n| has_word(l, n));
+        let base = rx!(r"github\.repository\b|GITHUB_REPOSITORY|context\.repo\b").is_match(l) || bases.iter().any(|n| has_word(l, n));
+        let cross = rx!(r"isCrossRepository|head\.repo\.fork\b").is_match(l) || crosses.iter().any(|n| has_word(l, n));
+        let holds_for_fork = if head && base && rx!(r"!==?|==|\s=\s|\s-ne\s|\s-eq\s").is_match(l) {
+            negated_test(l)
+        } else if cross && !head {
+            // `if [ "$CROSS" == "true" ]`, `if (pr.head.repo.fork)`: flips for `!=`, `false`, `!`
+            let flips = [rx!(r"!==?|\s-ne\s").is_match(l), l.contains("false"), rx!(r"!\s*(?:\$?\{?[\w.]*(?:isCrossRepository|fork)|\$)").is_match(l) || rx!(r"\bif\s+!|\[\[?\s+!|\(\s*!").is_match(l)];
+            flips.iter().filter(|f| **f).count() % 2 == 0
+        } else {
+            continue;
+        };
+        let (then_f, else_f) = fail_sides(&lines, i, &stops_job);
+        if (holds_for_fork && then_f) || (!holds_for_fork && else_f) {
             return true;
         }
     }
     false
 }
 
-/// A step that, for an author who is not allowed, writes `NAME=false` to its outputs and
-/// stops (`exit 0`): the output's name.
-pub fn author_list_output(t: &str) -> Option<String> {
+/// A permission level or association that means write access.
+fn writer_word(l: &str) -> bool {
+    rx!(r#"['"\s(|^]?(?:admin|write|maintain|OWNER|MEMBER|COLLABORATOR)['"\s)|$]?"#).is_match(l) && rx!(r"\b(?:admin|write|maintain|OWNER|MEMBER|COLLABORATOR)\b").is_match(l)
+}
+
+/// How a step that looks up who is asking stops the job: `Some(true)` when the side of a test that
+/// fails is the one without write access (`if [ "$perm" != "admin" ]; then exit 1`,
+/// `if (!allowed.includes(level)) throw ...`), `Some(false)` when the step can fail but its tests
+/// do not show that (`if [ "$perm" == "none" ]; then exit 1` lets every reader through), None
+/// when it never fails the job.
+pub fn strict_check(t: &str) -> Option<bool> {
+    if !stops_job(t) {
+        return None;
+    }
+    let lines: Vec<&str> = t.lines().collect();
+    let writers_named = writer_word(t);
+    // `const allowed = ['admin', 'write'].includes(level)`, then `if (!allowed)`
+    let verdicts = vars_from(&lines, |l| writer_word(l) && rx!(r"\.(?:includes|indexOf|has|some)\(|===?|!==?").is_match(l) && !rx!(r"\bif\b").is_match(l));
+    for (i, l) in lines.iter().enumerate() {
+        if !opens_test(l) {
+            continue;
+        }
+        let list_test = rx!(r"\.(?:includes|indexOf|has|some)\(|\bgrep\b").is_match(l) && writers_named;
+        if !writer_word(l) && !list_test && !verdicts.iter().any(|v| has_word(l, v)) {
+            continue;
+        }
+        let (then_f, else_f) = fail_sides(&lines, i, &stops_job);
+        let neg = negated_test(l);
+        if (neg && then_f) || (!neg && else_f) {
+            return Some(true);
+        }
+    }
+    // `case "$perm" in admin|write) ;; *) exit 1 ;; esac`
+    if rx!(r"\bcase\b").is_match(t) && lines.iter().any(|l| writer_word(l) && l.contains(')')) && lines.iter().any(|l| l.trim_start().starts_with("*)") && stops_job(l)) {
+        return Some(true);
+    }
+    Some(false)
+}
+
+/// A step that looks up the permission of who is asking and writes `NAME=true` to its outputs
+/// only on the side of the test that has write access (`if [ "$p" == "admin" ]; then echo
+/// "go=true" >> "$GITHUB_OUTPUT"`): the output's name. A job or step that requires it is behind
+/// that check.
+pub fn writer_flag(t: &str) -> Option<String> {
+    if !t.contains("GITHUB_OUTPUT") || !rx!(r"collaborators|getCollaboratorPermissionLevel|author_association").is_match(t) {
+        return None;
+    }
+    let lines: Vec<&str> = t.lines().collect();
+    let mark = |s: &str| rx!(r"\b[\w-]+=true\b").is_match(s) && s.contains("GITHUB_OUTPUT");
+    for (i, l) in lines.iter().enumerate() {
+        if !opens_test(l) || !writer_word(l) {
+            continue;
+        }
+        let (then_m, else_m) = fail_sides(&lines, i, &mark);
+        let neg = negated_test(l);
+        if (!neg && then_m && !else_m) || (neg && else_m && !then_m) {
+            return lines[i..].iter().find_map(|x| rx!(r"\b([\w-]+)=true\b").find(x).filter(|_| x.contains("GITHUB_OUTPUT")).and_then(|m| m.get(1)).map(|s| s.to_string()));
+        }
+    }
+    None
+}
+
+/// A step that, for an author who is not allowed, writes `NAME=false` to its outputs and stops
+/// (`exit 0`): the output's name, and the one account it lets through when it compares the author
+/// with a single name. The failing side has to be the one of an author not on the list.
+pub fn author_list_output(t: &str) -> Option<(String, Option<String>)> {
     if !t.contains("GITHUB_OUTPUT") || !rx!(r"\bexit\s+0\b").is_match(t) {
         return None;
     }
-    if !rx!(r"author_association|\.user\.login|github\.actor|GITHUB_ACTOR|(?i:\bpr_?author\b|\bauthor\b)").is_match(t) || !rx!(r"(?i)allow|trusted|maintainer|collaborator|permission").is_match(t) {
+    if !rx!(r"author_association|\.user\.login|github\.actor|GITHUB_ACTOR|(?i:\bpr_?author\b|\bauthor\b)").is_match(t) || !rx!(r"(?i)allow|trusted|maintainer|collaborator|permission|author").is_match(t) {
         return None;
     }
-    rx!(r#"\b([A-Za-z_][\w-]*)=false['"]?\s*>>\s*['"]?\$\{?GITHUB_OUTPUT"#).find(t).and_then(|m| m.get(1).map(|s| s.to_string()))
+    let name = rx!(r#"\b([A-Za-z_][\w-]*)=false['"]?\s*>>\s*['"]?\$\{?GITHUB_OUTPUT"#).find(t).and_then(|m| m.get(1).map(|s| s.to_string()))?;
+    let lines: Vec<&str> = t.lines().collect();
+    let turns_away = |s: &str| s.contains(&format!("{name}=false")) || rx!(r"\bexit\s+0\b").is_match(s);
+    for (i, l) in lines.iter().enumerate() {
+        if !opens_test(l) || !rx!(r"author_association|\.user\.login|github\.actor|GITHUB_ACTOR|(?i:\bpr_?author\b|\bauthor\b|allow|trusted)").is_match(l) {
+            continue;
+        }
+        let (then_f, else_f) = fail_sides(&lines, i, &turns_away);
+        let neg = negated_test(l);
+        if (neg && then_f) || (!neg && else_f) {
+            // `!= "name"`, alone in the test: only that account is let through
+            let sole = rx!(r#"!=\s*['"]([\w\[\]-]+)['"]"#).find(l).and_then(|m| m.get(1)).filter(|_| !rx!(r"&&|\|\||\s-[ao]\s").is_match(l) && rx!(r"!=").find_all(l).len() == 1).map(|s| s.to_string());
+            return Some((name, sole));
+        }
+    }
+    None
+}
+
+/// A job condition that keeps a fork's pull request out: the head repository is this one
+/// (`head.repo.full_name == github.repository`), the head is not a fork
+/// (`!github.event.pull_request.head.repo.fork`, `!(github.event_name == 'pull_request_target' &&
+/// github.event.pull_request.head.repo.fork)`), in every branch of an `||` that is not another
+/// event (`github.event_name == 'push'`).
+pub fn if_refuses_forks(cond: &str) -> bool {
+    if cond.trim().is_empty() || !(cond.contains("head.repo") || rx!(r"outputs\.[\w-]*(?:fork|cross)").is_match(cond)) {
+        return false;
+    }
+    let branches = crate::expr::or_branches(cond);
+    // a requirement of the branch, as a whole term: not a part of an `||` inside it
+    !branches.is_empty()
+        && branches.iter().all(|b| {
+            crate::expr::requirements(b).iter().any(|t| {
+                let t = t.trim();
+                let t = t.strip_prefix('(').and_then(|x| x.strip_suffix(')')).map(|x| x.trim()).filter(|x| !x.contains('(')).unwrap_or(t);
+                rx!(r"^(?:github\.event\.pull_request\.head\.repo\.full_name\s*==\s*github\.repository|github\.repository\s*==\s*github\.event\.pull_request\.head\.repo\.full_name)$").is_match(t)
+                    || rx!(r"^(?:!\s*github\.event\.pull_request\.head\.repo\.fork|github\.event\.pull_request\.head\.repo\.fork\s*(?:==\s*false|!=\s*true))$").is_match(t)
+                    || rx!(r"^!\s*\(\s*(?:github\.event_name\s*==\s*'pull_request_target'\s*&&\s*)?github\.event\.pull_request\.head\.repo\.fork\s*\)$").is_match(t)
+                    || rx!(r"^[\w.-]*outputs\.[\w-]*(?:fork|cross)[\w-]*\s*(?:==\s*'false'|!=\s*'true')$").is_match(t)
+                    || rx!(r"^github\.event_name\s*==\s*'(?:push|schedule|workflow_dispatch|release|merge_group)'$").is_match(t)
+            })
+        })
 }
 
 /// A label that asks for a mechanical action on the branch, not for a review.
@@ -833,7 +1104,29 @@ mod tests {
         assert!(!env_line_is_test("          GO: x ${{ github.event.comment.body == '/go' }}", "GO"));
         assert!(refuses_forks("H=$(gh api x -q .head.repo.full_name)\nif [ \"$H\" != \"${{ github.repository }}\" ]; then\n  echo no\n  exit 1\nfi"));
         assert!(!refuses_forks("if [ \"$HEAD_REPO\" != \"$GITHUB_REPOSITORY\" ]; then\n  echo fork\nfi\nexit 1"));
-        assert_eq!(author_list_output("if ! grep -qx \"$PR_AUTHOR\" allowed.txt; then\n  echo \"go=false\" >> \"$GITHUB_OUTPUT\"\n  exit 0\nfi").as_deref(), Some("go"));
+        assert_eq!(author_list_output("if ! grep -qx \"$PR_AUTHOR\" allowed.txt; then\n  echo \"go=false\" >> \"$GITHUB_OUTPUT\"\n  exit 0\nfi"), Some(("go".to_string(), None)));
+        // the side that turns the author away has to be the one of someone not on the list
+        assert_eq!(author_list_output("if grep -qx \"$PR_AUTHOR\" allowed.txt; then\n  echo \"go=false\" >> \"$GITHUB_OUTPUT\"\n  exit 0\nfi"), None);
+        assert_eq!(author_list_output("if [ \"$author\" != \"solo\" ]; then\n  echo \"go=false\" >> \"$GITHUB_OUTPUT\"\n  exit 0\nfi"), Some(("go".to_string(), Some("solo".to_string()))));
+        // the fork's side of the test is the one that stops the job
+        assert!(!refuses_forks("if [ \"$HEAD_REPO\" == \"$GITHUB_REPOSITORY\" ]; then\n  echo same; exit 1\nfi"));
+        assert!(refuses_forks("if [ \"$HEAD_REPO\" == \"$GITHUB_REPOSITORY\" ]; then\n  echo same\nelse\n  exit 1\nfi"));
+        assert!(refuses_forks("const baseRepo = `${context.repo.owner}/${context.repo.repo}`;\nconst headRepo = pr.data.head.repo ? pr.data.head.repo.full_name : null;\nif (headRepo !== baseRepo) {\n  const body = [\n    'no',\n  ].join('\\n');\n  await post(body);\n  core.setFailed('fork');\n  return;\n}"));
+        assert!(refuses_forks("IS_FORK=$(gh pr view 1 --json isCrossRepository -q .isCrossRepository)\nif [ \"$IS_FORK\" = \"true\" ]; then exit 1; fi"));
+        assert!(!refuses_forks("IS_FORK=$(gh pr view 1 --json isCrossRepository -q .isCrossRepository)\nif [ \"$IS_FORK\" = \"false\" ]; then exit 1; fi"));
+        // a permission lookup holds when the side without write access is the one that stops
+        assert_eq!(strict_check("p=$(gh api x --jq .permission)\nif [ \"$p\" != \"admin\" ]; then exit 1; fi"), Some(true));
+        assert_eq!(strict_check("p=$(gh api x --jq .permission)\nif [ \"$p\" == \"none\" ]; then exit 1; fi"), Some(false));
+        assert_eq!(strict_check("const allowed = ['admin', 'write'];\nif (!allowed.includes(level)) {\n  throw new Error('no');\n}"), Some(true));
+        assert_eq!(strict_check("if (allowed.includes(level)) throw new Error(`no ${level}`);\nconst allowed = ['admin'];"), Some(false));
+        assert_eq!(strict_check("gh api x --jq .permission | grep -qE '^(admin|write)$' || exit 1"), Some(true));
+        assert_eq!(strict_check("echo ok"), None);
+        assert_eq!(strict_check("const allowed = ['admin', 'write'].includes(level.permission);\nif (!allowed) {\n  core.setFailed('no');\n  return;\n}"), Some(true));
+        assert!(if_refuses_forks("${{ !cancelled() && !(github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.fork) }}"));
+        assert!(if_refuses_forks("github.event.pull_request.head.repo.full_name == github.repository"));
+        assert!(!if_refuses_forks("github.event.pull_request.head.repo.fork"));
+        assert!(!if_refuses_forks("github.event.pull_request.head.repo.full_name == github.repository || contains(github.event.pull_request.labels.*.name, 'ok')"));
+        assert!(!if_refuses_forks("vars.X != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"));
         assert!(runs_workspace_code("python3 - <<'PY'", None).is_some() && runs_workspace_code("python3 -c 'import x'", None).is_some());
         assert!(runs_workspace_code("python3 -I - <<'PY'", None).is_none() && runs_workspace_code("python3 -c 'import x' incoming/a", Some("incoming")).is_none());
         assert!(runs_workspace_code("cd incoming && python3 -", Some("incoming")).is_some() && runs_workspace_code("bunx tool --dir incoming", Some("incoming")).is_none());

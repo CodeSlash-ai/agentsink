@@ -397,7 +397,15 @@ For the GHA rules:
   `working-directory:`, a script of that folder; for the tools that load from the folder they run
   in, naming the folder as an argument is not enough); a later checkout of the repository at the root ends it. One finding per job, at
   the first step that runs the code. A job behind a step that stops it for a pull request from a
-  fork (the head repository tested against this one, then `exit 1`) is not reported.
+  fork (the head repository tested against this one, then `exit 1` on the fork's side of the test,
+  in an earlier step or in a job it needs), or whose `if:` keeps forks out
+  (`!github.event.pull_request.head.repo.fork`, `head.repo.full_name == github.repository`), is not
+  reported. A test whose failing side is the repository's own branches, or that runs after the
+  code, does not count. A checkout into a folder named by an expression (`path: ${{ env.DIR }}`)
+  is a folder of its own, not the root.
+- On `issue_comment`, a checkout of an output set from the pull request's head looked up through
+  the API (`pulls.get` then `core.setOutput('sha', pr.head.sha)`, or `gh pr view --json
+  headRefOid`, directly or through one variable) is a checkout of the pull request's code.
 - For GHA003, artifacts fetched by `actions/download-artifact` with the triggering run's id,
   `dawidd6/action-download-artifact`, `gh run download`, and a zip saved by `actions/github-script`
   then unpacked with `unzip`. A step that only runs when the download failed
@@ -406,7 +414,8 @@ For the GHA rules:
 - actions/checkout v7 and later turn away a fork's pull request under `pull_request_target` and
   `workflow_run` unless `allow-unsafe-pr-checkout` is set (per the action's own documentation); after such a checkout (a version tag, or a commit hash with
   the version in the comment after it) GHA002 is two levels lower: a branch of the repository
-  itself still runs.
+  itself still runs. In a workflow only called, a ref that only those two events fill
+  (`github.event.workflow_run.head_sha`) counts as one of them.
 - An artifact unpacked at the root by a command that keeps files already there (`gh run
   download`, `unzip` without `-o`) can only add files, and a finding for code run after it is one
   level lower; `unzip` of named members unpacks only those.
@@ -421,7 +430,10 @@ For the GHA rules:
   are not an outsider's and nothing is reported; when one cannot be found, the finding is one
   level lower and says so.
 - A paste or `$GITHUB_ENV` write of the comment's own text is not reported when the job first
-  checks the person who commented (a permission lookup, `MAINTAINERS`): the comment is theirs.
+  checks the person who commented (a permission lookup, `MAINTAINERS`) and the side of that check
+  that stops the job is the one without write access (`!= "admin"` then `exit 1`): the comment is
+  theirs. A check that lets readers through (`== "none"` then `exit 1`) lowers the finding one
+  level instead, and a check in a later step than the paste does nothing.
 - An output named for a flag (`skip_tests`) is not text.
 - A called workflow with no `permissions:` block gets the token its caller's job allows; a
   caller that sets one rates the called job by it.
@@ -589,13 +601,16 @@ path, a label, a home-made authorisation job or an approval environment lowers i
 check (`gate`, `approve`, `check-permissions`, `authorize`) or one that is behind such a check,
 has an `if:` that lets only one named account start it (`github.actor == 'some-bot[bot]'`), has a
 step that writes `NAME=false` to its outputs and exits for authors who are not allowed (when an
-`if:` reads that output), has a step that stops the job on a permission lookup or looks the user up in `CODEOWNERS` or
+`if:` reads that output; one more level when it lets a single named account through), has a step that stops the job on a permission lookup or looks the user up in `CODEOWNERS` or
 `MAINTAINERS`, uses a command action that checks the commenter's permission or team membership, or sits in a reusable
 workflow whose caller needs a label. A job that needs a job waiting for a label is behind that
 label too; a workflow that follows (`workflow_run`) only workflows named for a gate is behind that
 gate; a `run:` script that, before the paste, stops for an actor who is not on a list of trusted
 people lowers the paste one level. For GHA002 a check on the commenter (`/ok-to-test` by a member) lowers it
 one level rather than clearing it: the code that runs is still the pull request author's.
+
+A check in a step counts only for what runs after that step, and a step that stops the job counts
+as a check only when it stops on the side of the test that is the outsider's.
 
 A permission lookup lowers a finding only when it can stop something: its step can fail on the
 answer, a later `if:` or a job output reads what it found, or it picks the agent's tools. A step

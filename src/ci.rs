@@ -257,7 +257,7 @@ pub fn run_script(
         sticky_label: None,
         run_logs: None,
         run_upstream: None,
-        classic_gate: None,
+        classic_gate: Vec::new(),
         run_branches_fixed: false,
         run_not_pr: false,
         soft_sticky: false,

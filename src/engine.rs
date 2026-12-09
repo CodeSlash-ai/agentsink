@@ -134,9 +134,11 @@ pub struct Ctx {
     /// On `workflow_run`: whether a workflow it follows runs for pull requests (and so for a
     /// fork's), `Some(false)` when every one it names is found and none does, None when unknown.
     pub run_upstream: Option<bool>,
-    /// For the GHA rules only: a check the job, a job it needs or the job that called this
-    /// workflow makes before going on (an environment, a gate job, a label, a bot-only `if:`).
-    pub classic_gate: Option<String>,
+    /// For the GHA rules only: the checks the job, a job it needs or the job that called this
+    /// workflow makes before going on (an environment, a gate job, a label, a bot-only `if:`, a
+    /// step that stops the job), each with the line from which it holds: 0 for the whole job, the
+    /// line of the next step for a step's check.
+    pub classic_gate: Vec<(String, usize)>,
     /// For the GHA rules only: `workflow_run` lists its branches by name, with no pattern, so
     /// the triggering run's branch is one of them.
     pub run_branches_fixed: bool,
@@ -172,7 +174,7 @@ struct Call {
     /// A check in the calling job that the scanner could not fully read (see `Ctx.soft`).
     soft: Option<String>,
     run_upstream: Option<bool>,
-    classic_gate: Option<String>,
+    classic_gate: Vec<(String, usize)>,
     run_branches_fixed: bool,
     run_not_pr: bool,
     perms: Option<Vec<String>>,
@@ -190,7 +192,10 @@ struct WfState {
     /// What earlier jobs uploaded: artifact name, then each tainted file by its path inside it.
     artifacts: Vec<(String, Vec<(String, Vec<Taint>)>)>,
     /// For the GHA rules: the check each job, or a job it needs, makes before going on.
-    classic_gates: HashMap<String, String>,
+    classic_gates: HashMap<String, Vec<String>>,
+    /// For the GHA rules: outputs a job sets to `true` only for someone with write access, with
+    /// the check's name; a job that needs it and requires the output is behind the check.
+    flag_gates: HashMap<String, Vec<(String, String)>>,
     /// Jobs whose text tests a label's name.
     label_checkers: BTreeSet<String>,
 }
@@ -1377,11 +1382,11 @@ impl Analyzer {
                     let names: Vec<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
                     (!names.is_empty() && names.iter().all(|n| crate::classic::gate_name(n))).then(|| format!("the workflow `{}` it follows", names[0]))
                 });
-                (own, None, BTreeSet::new(), BTreeSet::new(), OMap::new(), None, None, own_upstream, gate.flatten(), own_fixed, false, None)
+                (own, None, BTreeSet::new(), BTreeSet::new(), OMap::new(), None, None, own_upstream, gate.flatten().map(|g| (g, 0)).into_iter().collect::<Vec<_>>(), own_fixed, false, None)
             }
         };
         let unknown = !is_call && !triggers.is_empty() && triggers.iter().all(|(k, _)| k == "workflow_call");
-        let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new(), checkers: BTreeSet::new(), job_soft: HashMap::new(), job_if: HashMap::new(), artifacts: Vec::new(), classic_gates: HashMap::new(), label_checkers: BTreeSet::new() };
+        let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new(), checkers: BTreeSet::new(), job_soft: HashMap::new(), job_if: HashMap::new(), artifacts: Vec::new(), classic_gates: HashMap::new(), flag_gates: HashMap::new(), label_checkers: BTreeSet::new() };
         for (id, job) in wf.get("jobs").as_map().map(|m| m.iter().collect::<Vec<_>>()).unwrap_or_default() {
             let mut text = Vec::new();
             job.strings(&mut text);
@@ -1631,10 +1636,16 @@ impl Analyzer {
         cx.soft_sticky = cx.soft.as_deref().and_then(|s| s.strip_prefix("needs.")).and_then(|s| s.split(".outputs").next()).map(|j| st.label_checkers.contains(j)).unwrap_or(false)
             && cx.triggers.iter().any(|(k, types)| k == "pull_request_target" && types.as_ref().map(|ts| ts.iter().any(|t| t == "synchronize")).unwrap_or(true));
         cx.run_logs = run_logs;
-        cx.classic_gate = base.classic_gate.clone().or_else(|| self.classic_gate_of(jid, job, cond, st));
+        cx.classic_gate = base.classic_gate.clone();
+        let (own_gates, flags) = self.classic_gate_of(jid, job, cond, st);
+        cx.classic_gate.extend(own_gates);
+        if !flags.is_empty() {
+            st.flag_gates.insert(jid.to_lowercase(), flags);
+        }
         cx.run_not_pr = base.run_not_pr || crate::classic::run_not_pr(cond);
-        if let Some(g) = &cx.classic_gate {
-            st.classic_gates.insert(jid.to_lowercase(), g.clone());
+        // a job that needs this one runs after every step of it
+        if !cx.classic_gate.is_empty() {
+            st.classic_gates.insert(jid.to_lowercase(), cx.classic_gate.iter().map(|(g, _)| g.clone()).collect());
         }
         cx.needs_label = base.needs_label.clone();
         cx.sticky_label = base.sticky_label.clone();
@@ -1688,9 +1699,9 @@ impl Analyzer {
             }
         }
         // a job that waits for a label passes that wait on to the jobs that need it
-        if cx.classic_gate.is_none() {
+        if cx.classic_gate.is_empty() {
             if let Some(l) = cx.needs_label.as_ref().or(cx.sticky_label.as_ref()) {
-                st.classic_gates.insert(jid.to_lowercase(), format!("the label `{l}`"));
+                st.classic_gates.insert(jid.to_lowercase(), vec![format!("the label `{l}`")]);
             }
         }
         let mut lv = Level { env: wf_env.clone(), steps: OMap::new(), checked: BTreeSet::new(), asked: BTreeSet::new() };
@@ -1734,7 +1745,14 @@ impl Analyzer {
                 run_branches_fixed: cx.run_branches_fixed,
                 run_not_pr: cx.run_not_pr,
                 perms: if jc.implicit_perms { cx.call_perms.clone() } else { Some(jc.writes.clone()) },
-                classic_gate: cx.classic_gate.clone().or_else(|| cx.needs_label.as_ref().or(cx.sticky_label.as_ref()).map(|l| format!("the label `{l}`"))),
+                classic_gate: {
+                    // the called workflow runs after every step of this job
+                    let mut g: Vec<(String, usize)> = cx.classic_gate.iter().map(|(g, _)| (g.clone(), 0)).collect();
+                    if g.is_empty() {
+                        g.extend(cx.needs_label.as_ref().or(cx.sticky_label.as_ref()).map(|l| (format!("the label `{l}`"), 0)));
+                    }
+                    g
+                },
             };
             let outs = self.workflow(&target, &callee, Some(call), depth + 1);
             if !outs.is_empty() {
@@ -1907,6 +1925,12 @@ impl Analyzer {
                 .unwrap_or(false)
                 .then_some("a checkout of the pull request's branch")
         }?;
+        self.pr_files(how, after_run, cx, guard, ln)
+    }
+
+    /// The taint of a pull request's files put in the workspace by a checkout (`how`), on the
+    /// triggers where that meets a privileged job.
+    fn pr_files(&self, how: &str, after_run: bool, cx: &Ctx, guard: &Option<String>, ln: usize) -> Option<Taint> {
         // on pull_request alone a fork's run has no secrets and a read-only token
         if !cx.unknown_caller && cx.triggers.iter().all(|(k, _)| !expr::is_external(k) || expr::FORK_LIMITED.contains(&k.as_str())) {
             return None;
@@ -1927,6 +1951,73 @@ impl Analyzer {
         let mut t = self.event_taint(PR_FILES, text, &as_author, &guard, &cx.file, ln)?;
         t.events.retain(|e| !expr::FORK_LIMITED.contains(&e.as_str()) && (!after_run || e == "workflow_run"));
         (!t.events.is_empty()).then_some(t)
+    }
+
+    /// On `issue_comment`, a checkout whose ref is an output set from the pull request's head
+    /// looked up through the API (`pulls.get(...)` and `core.setOutput('sha', pr.head.sha)`, or
+    /// `gh pr view --json headRefOid`), directly or through one variable: the pull request's code.
+    /// For the GHA rules only.
+    fn api_head_checkout(&self, st: &Y, cx: &Ctx, guard: &Option<String>, ln: usize) -> Option<Taint> {
+        if !cx.triggers.iter().any(|(k, _)| k == "issue_comment") {
+            return None;
+        }
+        let refv = st.get("with").get("ref").text();
+        let out = rx!(r"(?:steps|needs)\.[\w-]+\.outputs\.([\w-]+)").find(refv).and_then(|m| m.get(1)).map(|s| s.to_string())?;
+        let repov = st.get("with").get("repository").text();
+        if !repov.trim().is_empty() && !rx!(r"(?i)head|fork|outputs|github\.repository\b").is_match(repov) {
+            return None;
+        }
+        let lines = self.classic_raw_lines(&cx.file, 1, usize::MAX);
+        if !self.classic_spend(lines.len() * 32) {
+            return None;
+        }
+        // the head's commit; its branch's name only with the head's repository (a name alone is
+        // a branch of this repository)
+        let named_repo = rx!(r"(?i)head|fork").is_match(repov);
+        let head = |l: &str| {
+            (rx!(r"\.head\.sha\b|headRefOid|\.head_sha\b").is_match(l) || (named_repo && rx!(r"\.head\.ref\b|headRefName").is_match(l)))
+                && !rx!(r"github\.event\.[\w.]*head").is_match(l)
+        };
+        let lookup = lines.iter().any(|l| rx!(r"pulls\.get\b|\bgh\s+pr\s+view\b|\bgh\s+api\b[^\n]*/pulls/").is_match(l));
+        if !lookup {
+            return None;
+        }
+        let set_js = [format!("setOutput('{out}'"), format!("setOutput(\"{out}\""), format!("setOutput(`{out}`")];
+        let set_sh = format!("{out}=");
+        // what the line gives the output: from its name up to the next output or the redirection
+        let value = |l: &str| -> Option<String> {
+            if let Some(p) = set_js.iter().find(|p| l.contains(p.as_str())) {
+                let rest = &l[l.find(p.as_str()).unwrap_or(0) + p.len()..];
+                return Some(rest.split(')').next().unwrap_or("").to_string());
+            }
+            if !l.contains("GITHUB_OUTPUT") {
+                return None;
+            }
+            let at = l.match_indices(&set_sh).find(|(at, _)| !l[..*at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-')).map(|(at, _)| at)?;
+            let rest = &l[at + set_sh.len()..];
+            let end = [rest.find(">>"), rest.find(", \""), rest.find(",\""), rest.find(';'), rest.find("\\n")].into_iter().flatten().min().unwrap_or(rest.len());
+            Some(rest[..end].to_string())
+        };
+        let found = lines.iter().enumerate().any(|(i, l)| {
+            let Some(v) = value(l) else { return false };
+            if head(&v) {
+                return true;
+            }
+            let l = v.as_str();
+            // one variable on the way: `sha=$SHA` with `SHA=$(gh pr view ... headRefOid ...)` above
+            // (`const sha = pr.head.sha` and `core.setOutput('sha', sha)` in JavaScript)
+            rx!(r"([A-Za-z_]\w*)").find_all(l).iter().filter_map(|m| m.get(1)).any(|v| {
+                lines[i.saturating_sub(40)..i].iter().any(|p| {
+                    let p = p.trim_start();
+                    let p = ["export ", "local ", "const ", "let ", "var "].iter().find_map(|k| p.strip_prefix(k)).unwrap_or(p);
+                    (p.starts_with(&format!("{v}=")) || p.starts_with(&format!("{v} ="))) && head(p)
+                })
+            })
+        });
+        if !found {
+            return None;
+        }
+        self.pr_files("actions/checkout of the pull request's head, looked up through the API,", false, cx, guard, ln)
     }
 
     /// In a `workflow_run` workflow, does this checkout take a pull request's head worked out at run
@@ -3168,12 +3259,23 @@ impl Analyzer {
         };
         // the job runs only after a check that stops it for a fork's pull request: the code it
         // checks out was pushed by someone with write access
-        if rule == "GHA002" && cx.classic_gate.as_deref() == Some(crate::classic::FORK_GATE) {
+        // a permission lookup in the job is read here with its place and its test (see
+        // `classic_gate_of`), not as a check of the whole job
+        let unsoft;
+        let cx = if cx.soft.as_deref() == Some("a collaborator-permission check inside the job") && cx.classic_gate.iter().any(|(g, _)| g.starts_with("a step that stops the job on a permission lookup")) {
+            unsoft = Ctx { soft: None, ..cx.clone() };
+            &unsoft
+        } else {
+            cx
+        };
+        // only the checks made before the line of the finding
+        let gates: Vec<&String> = cx.classic_gate.iter().filter(|(_, from)| *from <= ln).map(|(g, _)| g).collect();
+        if rule == "GHA002" && gates.iter().any(|g| g.as_str() == crate::classic::FORK_GATE) {
             return;
         }
         // the job checks the commenter before going on, and the text is that person's comment
         if rule != "GHA002"
-            && cx.classic_gate.as_deref().map(|g| g.contains(crate::classic::COMMENTER)).unwrap_or(false)
+            && gates.iter().any(|g| g.contains(crate::classic::COMMENTER))
             && taints.iter().all(|t| t.source == "github.event.comment.body" || t.source == "github.event.comment")
         {
             return;
@@ -3211,10 +3313,15 @@ impl Analyzer {
             notes.push(format!("The label `{}` asks for a mechanical action: whoever adds it is not asked to read the branch's name, which is where the code is.", cx.needs_label.as_deref().unwrap_or("")));
         }
         if cx.soft.is_none() && cx.needs_label.is_none() {
-            let gate = cx.classic_gate.clone().or_else(|| cx.sticky_label.as_ref().map(|l| format!("the label `{l}`")));
+            let gate = gates.first().map(|g| g.to_string()).or_else(|| cx.sticky_label.as_ref().map(|l| format!("the label `{l}`")));
             if let Some(g) = gate {
                 base = sev_shift(base, -1);
                 notes.push(format!("The job only runs past {g}; if that is a review by a maintainer, it holds only as long as they read what they let through."));
+            }
+            // a check that lets one named account through: an outsider is not that account
+            if let Some(g) = gates.iter().find(|g| g.starts_with(crate::classic::ONE_ACCOUNT)) {
+                base = sev_shift(base, -1);
+                notes.push(format!("The job goes on only for {}.", g.trim_start_matches("a step that lets only ").trim_end_matches(" through")));
             }
         }
         if rule == "GHA002" && cx.soft_sticky {
@@ -3243,21 +3350,26 @@ impl Analyzer {
         }
     }
 
-    /// The check a job makes before going on, as the GHA rules see it: an environment of any
+    /// The checks a job makes before going on, as the GHA rules see them: an environment of any
     /// name (its reviewers are not in the repository), a needed job that is named for a check or
-    /// went past one, a bot-only `if:`, or a step that stops the job on a permission lookup.
-    fn classic_gate_of(&self, jid: &str, job: &Y, cond: &str, st: &WfState) -> Option<String> {
+    /// went past one, a bot-only `if:` or one that keeps forks out, or a step that stops the job
+    /// (a permission lookup, a fork's head, a list of authors). Each comes with the line from
+    /// which it holds: 0 for the whole job, the line of the next step for a step's check, as what
+    /// runs before that step is not behind it.
+    fn classic_gate_of(&self, jid: &str, job: &Y, cond: &str, st: &WfState) -> (Vec<(String, usize)>, Vec<(String, String)>) {
+        let mut out: Vec<(String, usize)> = Vec::new();
+        let mut st_flags: Vec<(String, String)> = Vec::new();
         let env = job.get("environment");
         let env = if env.as_map().is_some() { env.get("name").text() } else { env.text() };
         if !env.trim().is_empty() {
-            return Some(format!("the environment `{}`", env.trim()));
+            out.push((format!("the environment `{}`", env.trim()), 0));
         }
         if crate::classic::gate_name(jid) && !job.get("uses").text().is_empty() {
-            return Some(format!("the job `{jid}`"));
+            out.push((format!("the job `{jid}`"), 0));
         }
         let uses = job.get("uses").text();
         if !uses.is_empty() && crate::classic::gate_name(uses.rsplit('/').next().unwrap_or("")) {
-            return Some(format!("`{uses}`"));
+            out.push((format!("`{uses}`"), 0));
         }
         let anyway = rx!(r"always\(\)|cancelled\(\)|failure\(\)").is_match(cond);
         for n in needs_of(job) {
@@ -3265,55 +3377,121 @@ impl Analyzer {
             if anyway && !cond.to_lowercase().contains(&format!("needs.{ln}.")) {
                 continue;
             }
-            if let Some(g) = st.classic_gates.get(&ln) {
-                return Some(g.clone());
+            if let Some(gs) = st.classic_gates.get(&ln) {
+                out.extend(gs.iter().map(|g| (g.clone(), 0)));
+            } else if crate::classic::gate_name(&n) {
+                out.push((format!("the job `{n}`"), 0));
             }
-            if crate::classic::gate_name(&n) {
-                return Some(format!("the job `{n}`"));
+            // an output that job sets only for someone with write access, which this job requires
+            for (flag, g) in st.flag_gates.get(&ln).map(|v| &v[..]).unwrap_or(&[]) {
+                let want = format!("needs.{ln}.outputs.{}", flag.to_lowercase());
+                let c = cond.to_lowercase();
+                if c.contains(&format!("{want} == 'true'")) || c.contains(&format!("{want} == true")) || c.trim().trim_start_matches("${{").trim_end_matches("}}").trim() == want {
+                    out.push((g.clone(), 0));
+                }
             }
+        }
+        if crate::classic::if_refuses_forks(cond) {
+            out.push((crate::classic::FORK_GATE.to_string(), 0));
         }
         if let Some(bot) = crate::classic::bot_only(cond) {
-            return Some(format!("an `if:` that only lets the account `{bot}` start the job"));
+            out.push((format!("an `if:` that only lets the account `{bot}` start the job"), 0));
         }
         let steps = job.get("steps").as_seq().map(|v| &v[..]).unwrap_or(&[]);
-        for step in steps {
+        let start = |s: &Y| [s.get("uses").line(), s.get("run").line(), s.line()].into_iter().find(|l| *l > 0).unwrap_or(0);
+        for (i, step) in steps.iter().enumerate() {
+            // what runs before the next step is not behind this step's check
+            let from = steps.get(i + 1).map(start).filter(|l| *l > 0).unwrap_or(usize::MAX);
             let mut text = Vec::new();
             step.get("run").strings(&mut text);
             step.get("with").get("script").strings(&mut text);
             step.get("env").strings(&mut text);
             let t = text.join("\n");
             if !self.classic_spend(t.len()) {
-                return None;
+                return (out, st_flags);
             }
             // who the check vouches for: the commenter (whose comment is then trusted text)
             let commenter = rx!(r"comment\.user\.login|github\.actor\b|sender\.login|GITHUB_ACTOR|triggering_actor").is_match(&t)
                 && !rx!(r"(?:issue|pull_request)\.user\.login|pr_?author|PR_AUTHOR").is_match(&t);
-            let whom = if commenter { crate::classic::COMMENTER } else { "the user" };
+            // a check vouches for the commenter only when the side of it that stops the job is
+            // the one of someone without write access
+            let strict = crate::classic::strict_check(&t);
             if t.contains("OWNERS") || t.contains("MAINTAINERS") {
                 if let Some(m) = rx!(r"\bgrep\b[^\n]*\b((?:CODE)?OWNERS|MAINTAINERS)\b").find(&t) {
-                    return Some(format!("a step that looks {whom} up in {}", m.get(1).unwrap_or("OWNERS")));
+                    let file = m.get(1).unwrap_or("OWNERS").to_string();
+                    let lines: Vec<&str> = t.lines().collect();
+                    // the grep's own test, and which side of it stops the job
+                    let held = lines.iter().enumerate().filter(|(_, l)| rx!(r"\bgrep\b").is_match(l) && l.contains(file.as_str()) && crate::classic::opens_test(l)).any(|(i, l)| {
+                        let (then_f, else_f) = crate::classic::fail_sides(&lines, i, &crate::classic::stops_job);
+                        let neg = crate::classic::negated_test(l);
+                        (neg && then_f) || (!neg && else_f)
+                    });
+                    // a step that only notes the answer (`IS_MAINTAINER=true` to $GITHUB_ENV) leaves
+                    // stopping to a later step, read as before
+                    let held = held || !crate::classic::stops_job(&t);
+                    let whom = if commenter && held { crate::classic::COMMENTER } else { "the user" };
+                    out.push((format!("a step that looks {whom} up in {file}"), from));
+                    continue;
                 }
             }
             if crate::classic::refuses_forks(&t) {
-                return Some(crate::classic::FORK_GATE.to_string());
+                out.push((crate::classic::FORK_GATE.to_string(), from));
             }
-            if let Some(name) = crate::classic::author_list_output(&t) {
+            // a step that runs only for a fork's pull request and stops the job there
+            let only_forks = rx!(r"outputs\.[\w-]*(?:fork|cross)[\w-]*\s*(?:==\s*'?true'?|!=\s*'?false'?)").is_match(step.get("if").text());
+            if only_forks && crate::classic::stops_job(&t) && !rx!(r"(?m)^\s*(?:if|elif)\b|\|\||&&").is_match(&t) {
+                out.push((crate::classic::FORK_GATE.to_string(), from));
+            }
+            if let Some((name, sole)) = crate::classic::author_list_output(&t) {
                 let sid = step.get("id").text();
                 let mut said = Vec::new();
                 job.strings(&mut said);
                 if !sid.is_empty() && said.iter().any(|x| x.contains(&format!("steps.{sid}.outputs.{name}"))) {
-                    return Some("a step that turns away authors who are not on a list".to_string());
+                    out.push((
+                        match sole {
+                            Some(login) => format!("{} `{login}` through", crate::classic::ONE_ACCOUNT),
+                            None => "a step that turns away authors who are not on a list".to_string(),
+                        },
+                        from,
+                    ));
                 }
             }
-            if t.contains("ermission") && rx!(r"collaborators|getCollaboratorPermissionLevel|author_association|check-user-permission").is_match(&t) && rx!(r"\bexit\s+1\b|setFailed|\bthrow\b").is_match(&t) {
-                return Some(if commenter { format!("a step that stops the job on a permission lookup of {whom}") } else { "a step that stops the job on a permission lookup".to_string() });
+            if t.contains("ermission") && rx!(r"collaborators|getCollaboratorPermissionLevel|author_association|check-user-permission").is_match(&t) && strict.is_some() {
+                out.push((
+                    if commenter && strict == Some(true) {
+                        format!("a step that stops the job on a permission lookup of {}", crate::classic::COMMENTER)
+                    } else {
+                        "a step that stops the job on a permission lookup".to_string()
+                    },
+                    from,
+                ));
+            }
+            if let Some(flag) = crate::classic::writer_flag(&t) {
+                let whom = if commenter { crate::classic::COMMENTER } else { "the user" };
+                let g = format!("a step that lets the job go on only when {whom} has write access");
+                // a later step of this job that requires the output
+                let sid = step.get("id").text().to_lowercase();
+                let want = format!("steps.{sid}.outputs.{}", flag.to_lowercase());
+                if !sid.is_empty() {
+                    if let Some(at) = steps[i + 1..].iter().find(|s| s.get("if").text().to_lowercase().contains(&format!("{want} == 'true'"))).map(start) {
+                        out.push((g.clone(), at));
+                    }
+                }
+                // a job that needs this one and requires the job's output
+                if let Some(m) = job.get("outputs").as_map() {
+                    for (name, v) in m.iter() {
+                        if !sid.is_empty() && v.text().to_lowercase().contains(&want) {
+                            st_flags.push((name.to_string(), g.clone()));
+                        }
+                    }
+                }
             }
             let u = step.get("uses").text().to_lowercase();
             if rx!(r"check-user-permission|permission-check|actor-permission|check-permissions|slash-command-action|^github/command@|teams?-membership|org-member").is_match(&u) {
-                return Some(format!("`{}`", step.get("uses").text()));
+                out.push((format!("`{}`", step.get("uses").text()), from));
             }
         }
-        None
+        (out, st_flags)
     }
 
     /// Does `env.NAME` hold only the result of a test (`${{ contains(...) }}`, a comparison)?
@@ -3614,6 +3792,8 @@ impl Analyzer {
                 j.name_checkout = true;
             }
         }
+        let api_head = if checkout.is_none() && uses.starts_with("actions/checkout") { self.api_head_checkout(st, cx, guard, ln) } else { None };
+        let checkout = checkout.or(api_head.as_ref());
         let checkout = checkout.filter(|_| !same_repo_only && !fixed_repo && !by_name).filter(|_| {
             if !run.is_empty() {
                 return checked_out_at.is_some();
@@ -3708,8 +3888,9 @@ impl Analyzer {
         if !self.classic_spend(copy) {
             return;
         }
-        let state = self.classic_jobs.borrow().last().map(|j| (j.tree.clone(), j.art_root.clone(), j.art_dirs.clone(), j.pwn_reported, j.art_run_reported, j.art_root_adds, j.tree_blocked, j.trusted_dirs.clone())).unwrap();
-        let (tree, art_root, art_dirs, pwn_done, art_done, art_adds, tree_blocked, trusted_dirs) = state;
+        let state = self.classic_jobs.borrow().last().map(|j| (j.tree.clone(), j.art_root.clone(), j.art_dirs.clone(), j.pwn_reported, j.art_run_reported, j.art_root_adds, j.tree_blocked, j.trusted_dirs.clone(), j.tree_ref.clone())).unwrap();
+        let (tree, art_root, art_dirs, pwn_done, art_done, art_adds, tree_blocked, trusted_dirs, tree_ref) = state;
+        let tree_ref = if tree.is_none() && checkout.is_some() { st.get("with").get("ref").text().to_string() } else { tree_ref };
         let tree = tree.or_else(|| checkout.map(|t| (t.clone(), None)).filter(|_| !run.is_empty()));
         if let (Some((t, dir)), false) = (&tree, pwn_done) {
             if let Some((cmd, at)) = runs_in(dir.as_deref()) {
@@ -3721,7 +3902,10 @@ impl Analyzer {
                     extra.push("Runs only when a trusted person comments, reviews or labels; the code it then runs is still the pull request author's, and may change after that person looked.".to_string());
                 }
                 let refused_on = |e: &String| e == "pull_request_target" || e == "workflow_run";
-                if tree_blocked && !t.events.is_empty() && t.events.iter().all(refused_on) && tree.as_ref().map(|(tt, _)| tt.hops.first().map(|h| h.line) == t.hops.first().map(|h| h.line)).unwrap_or(false) {
+                // where the events are not known (a workflow only called), a ref that only
+                // `pull_request_target` or `workflow_run` fills tells them
+                let by_ref = rx!(r"github\.event\.(?:workflow_run\.head_|pull_request\.head\.)").is_match(&tree_ref) && (cx.unknown_caller || t.events.iter().all(|e| refused_on(e) || e == "workflow_call"));
+                if tree_blocked && ((!t.events.is_empty() && t.events.iter().all(refused_on)) || by_ref) && tree.as_ref().map(|(tt, _)| tt.hops.first().map(|h| h.line) == t.hops.first().map(|h| h.line)).unwrap_or(false) {
                     shift -= 2;
                     extra.push("The checkout is actions/checkout v7 or later without `allow-unsafe-pr-checkout`, which turns away a fork's pull request under `pull_request_target` and `workflow_run`; a branch of this repository, pushed by someone with write access, still runs.".to_string());
                 }
@@ -3791,8 +3975,10 @@ impl Analyzer {
         let state = jobs.last_mut().unwrap();
         if let Some(t) = checkout {
             let path = st.get("with").get("path").text().trim().trim_start_matches("./").trim_end_matches('/').to_string();
-            let dir = if path.is_empty() || path == "." || path.contains('$') { None } else { Some(path) };
+            // a folder named by an expression is somewhere, not the root: kept as written
+            let dir = if path.is_empty() || path == "." { None } else { Some(path) };
             state.tree = Some((t.clone(), dir));
+            state.tree_ref = st.get("with").get("ref").text().to_string();
             let allow = st.get("with").get("allow-unsafe-pr-checkout").text();
             let pinned = rx!(r"^actions/checkout@[0-9a-f]{40}$").is_match(&uses);
             let uses_v = if pinned {
