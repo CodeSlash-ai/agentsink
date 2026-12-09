@@ -684,6 +684,13 @@ impl Analyzer {
         self.script_budget > 0 && self.script_work.get() > self.script_budget
     }
 
+    /// Would `work` in all stay within the budget? A remembered script answer is used only then:
+    /// a run that stays within it was never cut short, so it costs what it cost when remembered,
+    /// while one the budget stops part-way costs only the part it got through.
+    pub fn fits(&self, work: u64) -> bool {
+        self.script_budget == 0 || work <= self.script_budget
+    }
+
     pub fn sorted_findings(&self) -> Vec<Finding> {
         let mut out = self.findings.borrow().clone();
         out.sort_by(|a, b| {

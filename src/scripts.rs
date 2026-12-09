@@ -2009,7 +2009,7 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
     if !alone {
         let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) + 256;
         if quiet_in {
-            if let Some(cost) = QUIET.get(&quiet_key) {
+            if let Some(cost) = QUIET.get(&quiet_key).filter(|cost| host.an.fits(work_before + cost)) {
                 host.an.script_work.set(work_before + cost);
                 return;
             }
@@ -2050,7 +2050,9 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
     );
     let (res, produced) = loop {
         let key = if alone { (key.0.clone(), format!("{}|alone", key.1)) } else { key.clone() };
-        match SHELL_RUNS.take(&key) {
+        // a remembered answer that would take the workflow past its budget is worked out again,
+        // so that the budget stops it where it would have stopped had nothing been remembered
+        match SHELL_RUNS.take(&key).filter(|(_, _, run)| alone || host.an.fits(work_before + run.cost)) {
         Some((res, produced, run)) => {
             // what the run that worked it out consulted counts as consulted here too
             host.an.cx_reads.set(host.an.cx_reads.get() + run.reads);
