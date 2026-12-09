@@ -595,6 +595,8 @@ fn gha_gates_set_the_level() {
         ("gha_pwn_fork_check_after", "GHA002", "high"),
         ("gha_pwn_fork_check_inverted", "GHA002", "high"),
         ("gha_pwn_fork_check_one_term", "GHA002", "high"),
+        ("gha_pwn_fork_check_skipped_for_forks", "GHA002", "high"),
+        ("gha_pwn_fork_check_gate_job_may_fail", "GHA002", "high"),
         ("gha_pwn_fork_check_may_fail", "GHA002", "high"),
         ("gha_pwn_fork_check_skipped", "GHA002", "high"),
         ("gha_pwn_fork_check_commented_stop", "GHA002", "high"),

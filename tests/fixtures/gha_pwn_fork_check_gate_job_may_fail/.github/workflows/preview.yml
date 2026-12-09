@@ -1,0 +1,23 @@
+name: Preview
+on: pull_request_target
+permissions:
+  contents: write
+jobs:
+  permission-check:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            exit 1
+          fi
+  build:
+    needs: permission-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - run: npm install

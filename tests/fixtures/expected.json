@@ -1949,5 +1949,17 @@
     "rules": [
       "GHA001"
     ]
+  },
+  "gha_pwn_fork_check_skipped_for_forks": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_fork_check_gate_job_may_fail": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
   }
 }

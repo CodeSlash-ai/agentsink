@@ -467,6 +467,10 @@ pub fn step_if_holds(step_if: &str, job_if: &str, events: &[String]) -> bool {
                 }
                 // what an earlier step or job worked out, or the inputs a writer gave: the same
                 // values the rest of the job goes by
+                // an output named for a fork holds for forks only when the step runs for them
+                if rx!(r"(?i)outputs\.[\w-]*(?:fork|cross[_-]?repo)").is_match(&t) {
+                    return rx!(r"^[\w.-]+\s*(?:==\s*'?true'?|!=\s*'?false'?)$").is_match(&t);
+                }
                 if rx!(r"^!?\s*\(?\s*(?:(?:steps|needs)\.[\w-]+\.outputs\.[\w-]+|(?:github\.event\.)?inputs\.[\w-]+)\b[^&|]*$").is_match(&t) {
                     return true;
                 }
@@ -1322,6 +1326,8 @@ mod tests {
         assert!(!step_if_holds("github.event.comment.user.login == 'nobody'", "", &ev));
         assert!(step_if_holds("steps.f.outputs.should_run == 'true'", "", &ev));
         assert!(step_if_holds("inputs.pull-request != ''", "", &ev));
+        assert!(!step_if_holds("steps.pr.outputs.is_fork != 'true'", "", &ev));
+        assert!(step_if_holds("steps.pr.outputs.is_fork == 'true'", "", &ev));
         assert!(step_if_holds("success() && contains(github.event.comment.body, '/go')", "contains(github.event.comment.body, '/go')", &ev));
         assert!(every_branch_requires("needs.check.outputs.ok == 'true' && x", "needs.check.outputs.ok"));
         assert!(!every_branch_requires("needs.check.outputs.ok == 'true' || startsWith(github.event.comment.body, '/force')", "needs.check.outputs.ok"));

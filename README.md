@@ -623,8 +623,10 @@ one level rather than clearing it: the code that runs is still the pull request 
 A check in a step counts only for what runs after that step, and a step that stops the job counts
 as a check only when it stops on the side of the test that is the outsider's. For the GHA rules a
 step with `continue-on-error`, or with an `if:` that may skip it on the event (one that tests another
-event, a fixed account, or anything the job's own `if:` does not already require), checks nothing;
-nor does a needed job with `continue-on-error`, a stop inside a comment (`echo fork # exit 1`), a
+event, a fixed account or another field of the event that the job's own `if:` does not already
+require, or a fork-named output that forks fail), checks nothing; an `if:` on other outputs of the
+workflow's own steps and jobs, or on its inputs, is taken to hold. Nor does a needed job with
+`continue-on-error` check anything, whatever its name, and nor do a stop inside a comment (`echo fork # exit 1`), a
 permission lookup of a fixed account (`collaborators/someone/permission`), or an output of a
 checking job that one branch of the `if:` does without (`needs.check.outputs.ok == 'true' ||
 startsWith(github.event.comment.body, '/force')`).

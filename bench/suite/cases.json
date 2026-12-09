@@ -595,6 +595,16 @@
       "pair": null
     },
     {
+      "name": "gha_pwn_fork_check_gate_job_may_fail",
+      "path": "tests/fixtures/gha_pwn_fork_check_gate_job_may_fail",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A needed job named for a permission check that has continue-on-error, so its failure does not hold back the job that runs the pull request's code.",
+      "pair": null
+    },
+    {
       "name": "gha_pwn_fork_check_inverted",
       "path": "tests/fixtures/gha_pwn_fork_check_inverted",
       "label": "vulnerable",
@@ -643,6 +653,16 @@
       ],
       "what": "A fork check in a step whose if: is for another event, so it is skipped and the pull request's code runs.",
       "pair": "safe_gha_pwn_fork_check_event_if"
+    },
+    {
+      "name": "gha_pwn_fork_check_skipped_for_forks",
+      "path": "tests/fixtures/gha_pwn_fork_check_skipped_for_forks",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A fork check in a step whose if: skips it when an output says the pull request is from a fork.",
+      "pair": null
     },
     {
       "name": "gha_pwn_if_forks_only",

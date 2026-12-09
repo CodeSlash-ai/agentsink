@@ -1662,7 +1662,10 @@ impl Analyzer {
         }
         cx.run_not_pr = base.run_not_pr || crate::classic::run_not_pr(cond);
         // a job that needs this one runs after every step of it
-        if !cx.classic_gate.is_empty() && !may_fail {
+        if may_fail {
+            // no checks to pass on, not even the job's name
+            st.classic_gates.insert(jid.to_lowercase(), Vec::new());
+        } else if !cx.classic_gate.is_empty() {
             st.classic_gates.insert(jid.to_lowercase(), cx.classic_gate.iter().map(|(g, _)| g.clone()).collect());
         }
         cx.needs_label = base.needs_label.clone();
@@ -2154,7 +2157,7 @@ impl Analyzer {
         let softened;
         let cx = match (&cx.soft, &leans_on) {
             (None, Some(id)) => {
-                softened = Ctx { soft: Some(format!("steps.{id}.outputs")), ..cx.clone() };
+                softened = Ctx { soft: Some(format!("steps.{id}.outputs")), classic_unsoft: false, ..cx.clone() };
                 &softened
             }
             _ => cx,
