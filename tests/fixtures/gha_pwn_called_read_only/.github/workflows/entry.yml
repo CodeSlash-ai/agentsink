@@ -1,0 +1,9 @@
+name: Entry
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+jobs:
+  call:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-part.yml

@@ -37,6 +37,125 @@ pub struct JobState {
     pub api_outputs: Vec<(String, String, Taint)>,
     pub pwn_reported: bool,
     pub art_run_reported: bool,
+    /// An earlier step checked the pull request's branch out of this repository by its name.
+    pub name_checkout: bool,
+    /// Ids of the steps that downloaded the triggering run's artifacts.
+    pub art_ids: Vec<String>,
+}
+
+/// The gate of a job that stops for a fork's pull request.
+pub const FORK_GATE: &str = "a step that stops the job for a fork's pull request";
+
+/// Does a step's text stop the job for a fork's pull request: a test of the head repository
+/// against this one, with `exit 1` (or a failure) within the next lines?
+pub fn refuses_forks(t: &str) -> bool {
+    if !t.contains("exit 1") && !t.contains("setFailed") && !t.contains("throw") {
+        return false;
+    }
+    let lines: Vec<&str> = t.lines().collect();
+    // variables set to the head repository's name
+    let names: Vec<String> = lines.iter().filter(|l| l.contains("full_name") || l.contains("nameWithOwner")).filter_map(|l| rx!(r"^\s*(?:export\s+|local\s+)?([A-Za-z_]\w*)=").find(l).and_then(|m| m.get(1).map(|s| s.to_string()))).collect();
+    for (i, l) in lines.iter().enumerate() {
+        let compares = (rx!(r"(?i)head_?repo|head\.repo\.full_name|head_repository|isCrossRepository").is_match(l) || names.iter().any(|n| l.contains(&format!("${n}\"")) || l.contains(&format!("${{{n}}}")) || l.contains(&format!("${n} "))))
+            && rx!(r"github\.repository\b|GITHUB_REPOSITORY|context\.repo|isCrossRepository").is_match(l)
+            && rx!(r"!=|!==|\bthen\b|\bif\b").is_match(l);
+        // the block the test opens, up to its `fi` or `}`
+        let block = lines[i..lines.len().min(i + 6)].iter().enumerate().take_while(|(k, n)| *k == 0 || !(n.trim() == "fi" || n.trim_start().starts_with('}'))).map(|(_, n)| *n);
+        if compares && block.into_iter().any(|n| rx!(r"\bexit\s+1\b|setFailed|\bthrow\b").is_match(n)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A step that, for an author who is not allowed, writes `NAME=false` to its outputs and
+/// stops (`exit 0`): the output's name.
+pub fn author_list_output(t: &str) -> Option<String> {
+    if !t.contains("GITHUB_OUTPUT") || !rx!(r"\bexit\s+0\b").is_match(t) {
+        return None;
+    }
+    if !rx!(r"author_association|\.user\.login|github\.actor|GITHUB_ACTOR|(?i:\bpr_?author\b|\bauthor\b)").is_match(t) || !rx!(r"(?i)allow|trusted|maintainer|collaborator|permission").is_match(t) {
+        return None;
+    }
+    rx!(r#"\b([A-Za-z_][\w-]*)=false['"]?\s*>>\s*['"]?\$\{?GITHUB_OUTPUT"#).find(t).and_then(|m| m.get(1).map(|s| s.to_string()))
+}
+
+/// A label that asks for a mechanical action on the branch, not for a review.
+pub fn mechanical_label(l: &str) -> bool {
+    rx!(r"(?i)^(?:auto[-_ ]?)?(?:rebase|update[-_ ]?branch|update|sync|backport\b.*|merge|automerge)$").is_match(l.trim())
+}
+
+/// `KEY: ${{ ... }}` whose expressions give only a test's result (a comparison, `contains`).
+pub fn env_line_is_test(line: &str, key: &str) -> bool {
+    let Some(m) = rx!(r"^\s*([\w-]+)\s*:\s*(.+?)\s*$").find(line) else { return false };
+    if m.get(1) != Some(key) {
+        return false;
+    }
+    let v = m.get(2).unwrap_or("");
+    let ex = crate::expr::expressions(v);
+    if ex.is_empty() {
+        return false;
+    }
+    let mut rest = v.to_string();
+    for (_, b) in &ex {
+        rest = rest.replacen(&format!("${{{{{b}}}}}"), "", 1);
+    }
+    rest.trim_matches(|c: char| c == '\'' || c == '"' || c.is_whitespace()).is_empty() && ex.iter().all(|(_, b)| value_refs(b).is_empty())
+}
+
+/// Is a character class (the text between `[` and `]`, without a leading `^`) made of letters,
+/// digits, `_`, `-`, `.` and `/` only (and white space, where `ws`)?
+fn safe_class(c: &str, ws: bool) -> bool {
+    let mut rest = c.to_string();
+    for r in ["a-z", "A-Z", "0-9", "\\d", "\\w", "\\/", "\\.", "\\-", "\\_"] {
+        rest = rest.replace(r, "");
+    }
+    if ws {
+        rest = rest.replace("\\s", "").replace(' ', "");
+    }
+    !c.is_empty() && rest.chars().all(|ch| matches!(ch, '_' | '-' | '.' | '/'))
+}
+
+/// The script's statement at `lines[at]` (with the lines that carry on its chain, `.replace(...)`)
+/// cuts what it reads down to safe characters: `.replace(/[^a-z0-9-]/g, '')` (and, where the
+/// class keeps white space, a replace of the white space too), or a match whose every capture is
+/// a run of a safe class, the regex written inline or in a variable a few lines up.
+pub fn js_sanitized(lines: &[String], at: usize) -> bool {
+    let Some(first) = lines.get(at) else { return false };
+    let mut stmt = first.clone();
+    for l in lines.iter().skip(at + 1) {
+        if l.trim_start().starts_with('.') {
+            stmt.push_str(l.trim());
+        } else {
+            break;
+        }
+    }
+    for m in rx!(r"\.replace(?:All)?\(\s*/\[\^([^\]]*)\]\+?/([a-z]*)\s*,\s*(?:''|\x22\x22|``|'-'|\x22-\x22)").find_all(&stmt) {
+        let (class, flags) = (m.get(1).unwrap_or(""), m.get(2).unwrap_or(""));
+        if !flags.contains('g') {
+            continue;
+        }
+        let ws = class.contains("\\s") || class.contains(' ');
+        if safe_class(class, ws) && (!ws || rx!(r"\.replace(?:All)?\(\s*/\\s\+?/g\s*,\s*['\x22`][\w-]['\x22`]").is_match(&stmt)) {
+            return true;
+        }
+    }
+    let regex = if let Some(m) = rx!(r"\b([A-Za-z_]\w*)\.exec\(").find(&stmt) {
+        let name = m.get(1).unwrap_or("");
+        lines[..at].iter().rev().take(6).find_map(|l| {
+            rx!(r"\b([A-Za-z_]\w*)\s*=\s*/(.+)/[a-z]*\s*;?\s*$").find(l).filter(|d| d.get(1) == Some(name)).map(|d| d.get(2).unwrap_or("").to_string())
+        })
+    } else {
+        rx!(r"\.match\(\s*/(.+?)/[a-z]*\s*\)").find(&stmt).map(|m| m.get(1).unwrap_or("").to_string())
+    };
+    let Some(re) = regex else { return false };
+    let caps = rx!(r"(?<!\\)\((?!\?)([^()]*)\)").find_all(&re);
+    !caps.is_empty()
+        && !rx!(r"(?<!\\)\((?!\?)[^()]*\(").is_match(&re)
+        && caps.iter().all(|c| {
+            let g = c.get(1).unwrap_or("");
+            g == "\\d+" || rx!(r"^\[([^\]^]+)\][+*]$").find(g).map(|k| safe_class(k.get(1).unwrap_or(""), false)).unwrap_or(false)
+        })
 }
 
 pub const TITLE_PASTE: &str = "Outsider-controlled text is pasted into code by ${{ }} (expression injection)";
@@ -351,19 +470,67 @@ pub fn command_lines(script: &str) -> Vec<(usize, String)> {
 /// `git show` or `git diff`, and a checkout of single paths (`git checkout FETCH_HEAD -- docs/`)
 /// leave the files of the base where they are.
 pub fn pr_checkout_line(lines: &[(usize, String)]) -> Option<usize> {
+    pr_checkout_line_env(lines, &[])
+}
+
+/// Is `word` (a ref given to `git fetch` or `git checkout`) a pull request's branch named by
+/// its name (`$PR_HEAD` set from `headRefName`, `${{ github.head_ref }}`), not by a commit or a
+/// `refs/pull/` ref? Variables are looked up in the script's earlier lines, then in `env`.
+fn branch_by_name(word: &str, before: &[(usize, String)], env: &[(String, String)]) -> bool {
+    let w = word.trim_matches(|c| c == '"' || c == '\'');
+    let w = w.trim_start_matches('+').trim_start_matches("refs/heads/");
+    let w = w.split(':').next().unwrap_or("");
+    let named = |t: &str| rx!(r"headRefName|\bhead\.ref\b|\bhead_ref\b|\bheadRef\b|\bhead_branch\b").is_match(t) && !rx!(r"(?i)sha|oid|refs/pull|pull/|merge").is_match(t);
+    if w.contains("${{") {
+        return named(w) && crate::expr::expressions(w).len() == 1 && w.starts_with("${{") && w.ends_with("}}");
+    }
+    let Some(m) = rx!(r"^\$\{?([A-Za-z_]\w*)\}?$").find(w) else { return false };
+    let var = m.get(1).unwrap_or("");
+    let def = before.iter().rev().find_map(|(_, l)| {
+        rx!(r"^\s*(?:export\s+|local\s+)?([A-Za-z_]\w*)=(.*)$").find(l).filter(|d| d.get(1) == Some(var)).map(|d| d.get(2).unwrap_or("").to_string())
+    });
+    let def = def.or_else(|| env.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone()));
+    def.map(|d| named(&d)).unwrap_or(false)
+}
+
+/// [`pr_checkout_line`], with the step's and job's `env:` to look variables up in.
+pub fn pr_checkout_line_env(lines: &[(usize, String)], env: &[(String, String)]) -> Option<usize> {
     let pr_ref = r"(?:[\w./${}-]*(?:pull/|refs/pull|pr[-_]?head|\bpr\b|HEAD_SHA|HEAD_REF|PR_SHA|PR_HEAD|PR_REF|PR_BRANCH|head\.sha|head\.ref|head_ref|pr-sha|pr_sha)[\w./${}-]*)";
     let mut fetched_pr = false;
+    // a fetch from another remote (a fork's), after which a branch's name finds its commits
+    let mut other_remote = false;
     for (i, (_, l)) in lines.iter().enumerate() {
         if rx!(r"\bgh\s+pr\s+checkout\b").is_match(l) {
             return Some(i);
         }
+        if rx!(r"\bgit\s+remote\s+add\b").is_match(l) {
+            other_remote = true;
+        }
         if rx!(r"\bgit\s+fetch\b").is_match(l) {
             fetched_pr = rx!(&format!(r"\bgit\s+fetch\b[^;&|]*{pr_ref}")).is_match(l);
+            // the pull request's branch fetched by name from this repository: a fork's branch is
+            // not there, so the fetch fails, or finds this repository's own branch of that name
+            if let Some(m) = rx!(r"\bgit\s+fetch\b([^;&|]*)").find(l) {
+                let args: Vec<&str> = m.get(1).unwrap_or("").split_whitespace().filter(|w| !w.starts_with('-')).collect();
+                match args.split_first() {
+                    Some((remote, refs)) if *remote == "origin" => {
+                        if fetched_pr && !refs.is_empty() && refs.iter().all(|r| branch_by_name(r, &lines[..i], env)) {
+                            fetched_pr = false;
+                        }
+                    }
+                    Some(_) => other_remote = true,
+                    None => {}
+                }
+            }
         }
         for m in rx!(r"\bgit\s+(?:checkout|switch|reset\s+--hard|merge)(?![\w-])[^;&|]*").find_all(l) {
             let cmd = m.as_str();
             if rx!(r"\s--\s").is_match(cmd) || cmd.trim_end().ends_with(" --") {
                 continue; // single paths out of the ref
+            }
+            let words: Vec<&str> = cmd.split_whitespace().skip(2).filter(|w| !w.starts_with('-') && *w != "--hard").collect();
+            if !other_remote && !words.is_empty() && words.iter().all(|w| branch_by_name(w, &lines[..i], env)) {
+                continue; // a branch of this repository, by the pull request's branch's name
             }
             let names_pr = rx!(&format!(r"(?:\s|['\x22]){pr_ref}")).is_match(cmd);
             if names_pr || (fetched_pr && cmd.contains("FETCH_HEAD")) {
@@ -611,6 +778,39 @@ mod tests {
     }
 
     #[test]
+    fn sanitizers_and_gates() {
+        let ls = |s: &str| s.lines().map(|l| l.to_string()).collect::<Vec<_>>();
+        let a = ls("const slug = issue.title\n  .toLowerCase()\n  .replace(/[^a-z0-9\\s-]/g, '')\n  .replace(/\\s+/g, '-')\nconst x = 1");
+        assert!(js_sanitized(&a, 0));
+        let b = ls("const slug = issue.title\n  .replace(/[^a-z0-9\\s-]/g, '')\nconst x = 1");
+        assert!(!js_sanitized(&b, 0));
+        let c = ls("const slug = issue.title.replace(/[^a-z0-9-]/, '')");
+        assert!(!js_sanitized(&c, 0));
+        let d = ls("const regex = /^\\/go to ([a-zA-Z\\d\\/\\.\\-\\_]+)/;\nlet m = regex.exec(context.payload.comment.body);");
+        assert!(js_sanitized(&d, 1));
+        let e = ls("const regex = /^\\/go to (.+)/;\nlet m = regex.exec(context.payload.comment.body);");
+        assert!(!js_sanitized(&e, 1));
+        let f = ls("const m = context.payload.comment.body.match(/^\\/go ([\\w.-]+)$/)");
+        assert!(js_sanitized(&f, 0));
+        assert!(env_line_is_test("          GO: ${{ contains(fromJSON(env.list), github.event.sender.login) && github.event.comment.body == '/go' }}", "GO"));
+        assert!(!env_line_is_test("          GO: ${{ contains(fromJSON(env.list), github.event.sender.login) && github.event.comment.body }}", "GO"));
+        assert!(!env_line_is_test("          GO: x ${{ github.event.comment.body == '/go' }}", "GO"));
+        assert!(refuses_forks("H=$(gh api x -q .head.repo.full_name)\nif [ \"$H\" != \"${{ github.repository }}\" ]; then\n  echo no\n  exit 1\nfi"));
+        assert!(!refuses_forks("if [ \"$HEAD_REPO\" != \"$GITHUB_REPOSITORY\" ]; then\n  echo fork\nfi\nexit 1"));
+        assert_eq!(author_list_output("if ! grep -qx \"$PR_AUTHOR\" allowed.txt; then\n  echo \"go=false\" >> \"$GITHUB_OUTPUT\"\n  exit 0\nfi").as_deref(), Some("go"));
+        assert!(mechanical_label("rebase") && mechanical_label("auto-rebase") && !mechanical_label("safe to test"));
+    }
+
+    #[test]
+    fn non_ascii_expressions() {
+        assert_eq!(crate::expr::split_top("a || é", "||"), vec!["a".to_string(), "é".to_string()]);
+        assert_eq!(crate::expr::split_top("中文.body", "||"), vec!["中文.body".to_string()]);
+        let _ = value_refs("中文.body");
+        let _ = value_refs("github.event.issue.title || 'é' && é");
+        assert!(ref_names_head("${{ é }}é${{ github.event.pull_request.head.sha }}", &[]));
+    }
+
+    #[test]
     fn grep_cut() {
         let l = "          USERNAME=$(jq -r '.issue.body' \"$GITHUB_EVENT_PATH\" | grep -o '@[a-zA-Z0-9_-]\\+' | head -n 1)";
         assert!(grep_narrowed(l, "USERNAME"));
@@ -645,6 +845,10 @@ mod tests {
         assert!(checkout_blocks_forks("actions/checkout@v7", "") && !checkout_blocks_forks("actions/checkout@v7", "true") && !checkout_blocks_forks("actions/checkout@v4", "") && !checkout_blocks_forks("actions/checkout@3d3c42e5", ""));
         assert!(flattened_var("C=$(gh pr view 1 --json commits -q '.commits[].oid' | tr '\\n' ' ')", "C"));
         assert_eq!(pr_checkout_line(&lines("gh pr checkout 7\nmake")), Some(0));
+        assert_eq!(pr_checkout_line(&lines("PR_HEAD=$(gh pr view 7 --json headRefName -q .headRefName)\ngit fetch origin \"$PR_HEAD\"\ngit checkout \"$PR_HEAD\"")), None);
+        assert_eq!(pr_checkout_line(&lines("PR_HEAD=$(gh pr view 7 --json headRefOid -q .headRefOid)\ngit fetch origin \"$PR_HEAD\"\ngit checkout \"$PR_HEAD\"")), Some(2));
+        assert_eq!(pr_checkout_line(&lines("PR_HEAD=$(gh pr view 7 --json headRefName -q .headRefName)\ngit remote add fork \"$URL\"\ngit fetch fork \"$PR_HEAD\"\ngit checkout \"$PR_HEAD\"")), Some(3));
+        assert_eq!(pr_checkout_line_env(&lines("git fetch origin \"+refs/heads/$HEAD_REF:refs/remotes/origin/$HEAD_REF\"\ngit checkout \"$HEAD_REF\""), &[("HEAD_REF".to_string(), "${{ github.head_ref }}".to_string())]), None);
         assert_eq!(pr_checkout_line(&lines("git fetch origin pull/7/head:pr-head\ngit diff main...pr-head")), None);
         assert_eq!(pr_checkout_line(&lines("git fetch origin +refs/pull/7/head\ngit checkout FETCH_HEAD -- spec.emu img/")), None);
         assert_eq!(pr_checkout_line(&lines("git fetch origin pull/7/head\ngit checkout FETCH_HEAD")), Some(1));

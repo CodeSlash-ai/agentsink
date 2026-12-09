@@ -1,0 +1,30 @@
+name: Preview build
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: allow
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          if ! grep -qx "$PR_AUTHOR" .github/allowed-authors.txt; then
+            echo "Author is not on the allowed list"
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "go=true" >> "$GITHUB_OUTPUT"
+      - if: steps.allow.outputs.go == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - if: steps.allow.outputs.go == 'true'
+        run: npm ci && npm run build
+        env:
+          PREVIEW_KEY: ${{ secrets.PREVIEW_KEY }}

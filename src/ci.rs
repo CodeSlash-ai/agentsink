@@ -261,6 +261,7 @@ pub fn run_script(
         run_branches_fixed: false,
         run_not_pr: false,
         soft_sticky: false,
+        call_perms: None,
     };
     let (lv, guard) = (Level::default(), None);
     an.script_work.set(0);

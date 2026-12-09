@@ -1,0 +1,21 @@
+name: Report
+on:
+  workflow_run:
+    workflows: [Checks]
+    types: [completed]
+permissions:
+  statuses: write
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: fetch
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          name: report
+      - if: steps.fetch.outcome == 'failure'
+        uses: ./.github/actions/set-status
+      - run: python .github/scripts/report.py

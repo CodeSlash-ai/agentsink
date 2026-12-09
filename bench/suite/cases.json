@@ -195,6 +195,16 @@
       "pair": null
     },
     {
+      "name": "gha_artifact_fallback_step_line",
+      "path": "tests/fixtures/gha_artifact_fallback_step_line",
+      "label": "vulnerable",
+      "rules": [
+        "GHA003"
+      ],
+      "what": "workflow_run: a local action in a step that only runs when the download failed, then a script of the workspace; the finding points at the script.",
+      "pair": null
+    },
+    {
       "name": "gha_artifact_number_to_env",
       "path": "tests/fixtures/gha_artifact_number_to_env",
       "label": "vulnerable",
@@ -255,6 +265,36 @@
       "pair": null
     },
     {
+      "name": "gha_paste_branch_after_failure",
+      "path": "tests/fixtures/gha_paste_branch_after_failure",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "The same paste in a step with `if: failure()`: it runs after the failed checkout.",
+      "pair": "safe_gha_paste_after_branch_checkout"
+    },
+    {
+      "name": "gha_paste_branch_rebase_label",
+      "path": "tests/fixtures/gha_paste_branch_rebase_label",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "pull_request_target on a `rebase` label: the head branch's name pasted into run next to a personal token. A mechanical label, so still high.",
+      "pair": null
+    },
+    {
+      "name": "gha_paste_non_ascii_default",
+      "path": "tests/fixtures/gha_paste_non_ascii_default",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "An issue title with a non-ASCII default (`title || 'é'`) pasted into run: still the outsider's text.",
+      "pair": "safe_gha_paste_non_ascii"
+    },
+    {
       "name": "gha_paste_processed_result",
       "path": "tests/fixtures/gha_paste_processed_result",
       "label": "reportable",
@@ -263,6 +303,26 @@
       ],
       "what": "A github-script result cut from a comment is pasted into run; lowered because the script's processing is not read.",
       "pair": null
+    },
+    {
+      "name": "gha_paste_slug_uncut",
+      "path": "tests/fixtures/gha_paste_slug_uncut",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "The same slug without the white-space replace: spaces stay, so the paste can still split words in the shell.",
+      "pair": "safe_gha_paste_slug_cut"
+    },
+    {
+      "name": "gha_paste_test_then_text",
+      "path": "tests/fixtures/gha_paste_test_then_text",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "`contains(...) && github.event.comment.body` is the body itself when the test passes; carried through a step output into run.",
+      "pair": "safe_gha_paste_test_result"
     },
     {
       "name": "gha_pr_branch_fork_only",
@@ -285,6 +345,16 @@
       "pair": null
     },
     {
+      "name": "gha_pwn_author_list_output",
+      "path": "tests/fixtures/gha_pwn_author_list_output",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "pull_request_target: a step writes go=false and exits 0 for authors not on a list; the checkout and build read that output. A gate, so medium.",
+      "pair": null
+    },
+    {
       "name": "gha_pwn_behind_environment",
       "path": "tests/fixtures/gha_pwn_behind_environment",
       "label": "reportable",
@@ -292,6 +362,16 @@
         "GHA002"
       ],
       "what": "A pull request's code is installed and run with secrets, behind an environment whose reviewers approve each run: reported one level lower.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_called_read_only",
+      "path": "tests/fixtures/gha_pwn_called_read_only",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A called workflow with no permissions block, from a caller job that sets contents: read: rated as read-only, medium.",
       "pair": null
     },
     {
@@ -335,6 +415,16 @@
       "pair": null
     },
     {
+      "name": "gha_pwn_fetch_head_oid",
+      "path": "tests/fixtures/gha_pwn_fetch_head_oid",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "On issue_comment, pull/N/head fetched and its head commit (headRefOid) checked out, then pip install -e .",
+      "pair": "safe_gha_pwn_fetch_branch_by_name"
+    },
+    {
       "name": "gha_pwn_install_target",
       "path": "tests/fixtures/gha_pwn_install_target",
       "label": "vulnerable",
@@ -363,6 +453,16 @@
       ],
       "what": "PR code runs in a job that needs a job waiting for a label; the label lowers it.",
       "pair": null
+    },
+    {
+      "name": "gha_pwn_permission_only",
+      "path": "tests/fixtures/gha_pwn_permission_only",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "The same workflow with only the permission lookup: a fork's code still runs after a maintainer comments. Medium.",
+      "pair": "safe_gha_pwn_fork_exit"
     },
     {
       "name": "gha_pwn_run_docker_build",
@@ -1875,6 +1975,14 @@
       "pair": null
     },
     {
+      "name": "safe_gha_budget_spent",
+      "path": "tests/fixtures/safe_gha_budget_spent",
+      "label": "safe",
+      "rules": [],
+      "what": "400 artifact folders and 400 steps run the GHA rules past their work budget before a script restored from main runs; the rest is not checked and nothing is reported.",
+      "pair": null
+    },
+    {
       "name": "safe_gha_env_from_title",
       "path": "tests/fixtures/safe_gha_env_from_title",
       "label": "safe",
@@ -1897,6 +2005,38 @@
       "rules": [],
       "what": "A handle cut out of the issue body by grep -o to letters, digits, _ and -; and the number of a grouped expression.",
       "pair": null
+    },
+    {
+      "name": "safe_gha_paste_after_branch_checkout",
+      "path": "tests/fixtures/safe_gha_paste_after_branch_checkout",
+      "label": "safe",
+      "rules": [],
+      "what": "workflow_run: the head branch checked out of this repository by name, then pasted into run; a name carrying a payload is no branch here, so the checkout fails first.",
+      "pair": "gha_paste_branch_after_failure"
+    },
+    {
+      "name": "safe_gha_paste_non_ascii",
+      "path": "tests/fixtures/safe_gha_paste_non_ascii",
+      "label": "safe",
+      "rules": [],
+      "what": "Expressions with non-ASCII text outside quotes (`${{ é }}`, `${{ a || é }}`) in an `if:` and a run script: scanned without a crash, nothing to report.",
+      "pair": "gha_paste_non_ascii_default"
+    },
+    {
+      "name": "safe_gha_paste_slug_cut",
+      "path": "tests/fixtures/safe_gha_paste_slug_cut",
+      "label": "safe",
+      "rules": [],
+      "what": "github-script cuts the issue title to [a-z0-9-] (with the white space replaced) and captures a target with [a-zA-Z\\d/._-]+; both pasted into run.",
+      "pair": "gha_paste_slug_uncut"
+    },
+    {
+      "name": "safe_gha_paste_test_result",
+      "path": "tests/fixtures/safe_gha_paste_test_result",
+      "label": "safe",
+      "rules": [],
+      "what": "Env values that hold only a test's result (`contains(...) && body == '/approve'`) carried through a shell variable and a step output into run: true or false, not text.",
+      "pair": "gha_paste_test_then_text"
     },
     {
       "name": "safe_gha_pwn_branch_by_name",
@@ -1923,12 +2063,28 @@
       "pair": "gha_pwn_comment_pull_ref"
     },
     {
+      "name": "safe_gha_pwn_fetch_branch_by_name",
+      "path": "tests/fixtures/safe_gha_pwn_fetch_branch_by_name",
+      "label": "safe",
+      "rules": [],
+      "what": "On issue_comment, the pull request's branch fetched from origin by its name (headRefName): a fork's branch is not there, so no fork code is checked out.",
+      "pair": "gha_pwn_fetch_head_oid"
+    },
+    {
       "name": "safe_gha_pwn_fetch_only",
       "path": "tests/fixtures/safe_gha_pwn_fetch_only",
       "label": "safe",
       "rules": [],
       "what": "The pull request's head is fetched and diffed, and one data file taken from it; the scripts that run are the base's.",
       "pair": null
+    },
+    {
+      "name": "safe_gha_pwn_fork_exit",
+      "path": "tests/fixtures/safe_gha_pwn_fork_exit",
+      "label": "safe",
+      "rules": [],
+      "what": "issue_comment: a needed job stops on a permission lookup and on a pull request from a fork; the build of refs/pull/N/head only runs for branches of this repository.",
+      "pair": "gha_pwn_permission_only"
     },
     {
       "name": "safe_gha_pwn_head_sha_alternative",

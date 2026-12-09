@@ -1,0 +1,8 @@
+name: Notes
+on: issues
+jobs:
+  note:
+    if: ${{ é }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ é }} ${{ a || é }} ${{ 中文.body }}"

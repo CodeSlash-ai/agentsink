@@ -573,3 +573,11 @@ fn suggested_check_on_a_comment_covers_the_thread_the_action_reads() {
     assert!(live(&after, "AWI001").is_empty());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn artifact_finding_points_past_a_fallback_step() {
+    // the local action runs only when the download failed; the script after it is the sink
+    let (_, findings) = scan(&fix("gha_artifact_fallback_step_line"), &Options::default());
+    let f = findings.iter().find(|f| f.rule == "GHA003").expect("GHA003");
+    assert_eq!(f.line, 21);
+}

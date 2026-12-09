@@ -1,0 +1,33 @@
+name: Branch for issue
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: write
+jobs:
+  branch:
+    runs-on: ubuntu-latest
+    steps:
+      - id: name
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const slug = issue.title
+              .toLowerCase()
+              .replace(/[^a-z0-9\s-]/g, '')
+              .replace(/\s+/g, '-')
+              .substring(0, 40);
+            core.setOutput('branch', `task/${issue.number}-${slug}`);
+      - id: target
+        uses: actions/github-script@v7
+        with:
+          result-encoding: string
+          script: |
+            const pick = /^\/target ([a-zA-Z\d\/\.\-\_]+)/;
+            const found = pick.exec(context.payload.issue.body);
+            if (found == null) throw "no target";
+            return found[1];
+      - run: |
+          git checkout -b "${{ steps.name.outputs.branch }}"
+          echo "target ${{ steps.target.outputs.result }}"

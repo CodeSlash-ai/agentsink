@@ -1,0 +1,20 @@
+name: Approve on command
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  pull-requests: write
+jobs:
+  approve:
+    if: github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    env:
+      keepers: '["keeper-one", "keeper-two"]'
+    steps:
+      - id: vet
+        env:
+          ASKED: ${{ contains(fromJSON(env.keepers), github.event.sender.login) && github.event.comment.body }}
+        run: |
+          echo "asked=$ASKED" >> "$GITHUB_OUTPUT"
+      - run: |
+          echo "asked: ${{ steps.vet.outputs.asked }}"

@@ -1,0 +1,23 @@
+name: Approve on command
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  pull-requests: write
+jobs:
+  approve:
+    if: github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    env:
+      keepers: '["keeper-one", "keeper-two"]'
+    steps:
+      - id: vet
+        env:
+          IS_KEEPER: ${{ contains(fromJSON(env.keepers), github.event.sender.login) }}
+          GO: ${{ contains(fromJSON(env.keepers), github.event.sender.login) && github.event.comment.body == '/approve' }}
+        run: |
+          echo "is_keeper=$IS_KEEPER" >> "$GITHUB_OUTPUT"
+          echo "go=$GO" >> "$GITHUB_OUTPUT"
+      - run: |
+          echo "keeper: ${{ steps.vet.outputs.is_keeper }}"
+          echo "go: ${{ steps.vet.outputs.go }}"

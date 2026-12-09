@@ -1633,5 +1633,93 @@
   "safe_gha_pwn_head_sha_alternative": {
     "vulnerable": false,
     "rules": []
+  },
+  "safe_gha_paste_non_ascii": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_paste_non_ascii_default": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "safe_gha_paste_test_result": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_paste_test_then_text": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "safe_gha_pwn_fetch_branch_by_name": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_fetch_head_oid": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "safe_gha_paste_after_branch_checkout": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_paste_branch_after_failure": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_pwn_author_list_output": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "safe_gha_paste_slug_cut": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_paste_slug_uncut": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "safe_gha_pwn_fork_exit": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_permission_only": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_artifact_fallback_step_line": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "gha_pwn_called_read_only": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_paste_branch_rebase_label": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "safe_gha_budget_spent": {
+    "vulnerable": false,
+    "rules": []
   }
 }

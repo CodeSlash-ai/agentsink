@@ -1,0 +1,24 @@
+name: Speed check
+on:
+  issue_comment:
+    types: [created]
+jobs:
+  speed:
+    if: github.event.issue.pull_request && contains(github.event.comment.body, '/speed')
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Switch to the head
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NUM=${{ github.event.issue.number }}
+          HEAD_SHA=$(gh pr view $NUM --json headRefOid -q .headRefOid)
+          git fetch origin "pull/$NUM/head"
+          git checkout "$HEAD_SHA"
+      - run: pip install -e ".[dev]"
+      - run: python bench/run.py

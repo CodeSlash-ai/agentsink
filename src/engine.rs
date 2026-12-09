@@ -146,6 +146,9 @@ pub struct Ctx {
     /// For the GHA rules only: the check the job waits for (`soft`) lets a label through, on a
     /// trigger that runs again when the author pushes: the label stays on what comes after.
     pub soft_sticky: bool,
+    /// For the GHA rules only: in a called workflow, the write scopes the calling job's own
+    /// `permissions:` block grants (the token here gets no more than that).
+    pub call_perms: Option<Vec<String>>,
 }
 
 /// What changes as steps run.
@@ -172,6 +175,7 @@ struct Call {
     classic_gate: Option<String>,
     run_branches_fixed: bool,
     run_not_pr: bool,
+    perms: Option<Vec<String>>,
 }
 
 struct WfState {
@@ -1359,8 +1363,8 @@ impl Analyzer {
             let names = b.as_seq().map(|v| v.iter().map(|x| x.text().to_string()).collect::<Vec<_>>()).unwrap_or_default();
             !names.is_empty() && names.iter().all(|n| !n.is_empty() && !n.contains(['*', '?', '[', '!', '+']))
         };
-        let (triggers, guard, gated, gated_author, inputs, call_secrets, call_soft, run_upstream, classic_gate, run_branches_fixed, call_not_pr) = match call {
-            Some(c) => (c.triggers, c.guard, c.gated, c.gated_author, c.inputs, Some(c.secrets), c.soft, c.run_upstream, c.classic_gate, c.run_branches_fixed, c.run_not_pr),
+        let (triggers, guard, gated, gated_author, inputs, call_secrets, call_soft, run_upstream, classic_gate, run_branches_fixed, call_not_pr, call_perms) = match call {
+            Some(c) => (c.triggers, c.guard, c.gated, c.gated_author, c.inputs, Some(c.secrets), c.soft, c.run_upstream, c.classic_gate, c.run_branches_fixed, c.run_not_pr, c.perms),
             None => {
                 // it follows only workflows named for a gate (an approval, a trusted check): what
                 // starts it has passed that gate, which this scanner does not read
@@ -1373,7 +1377,7 @@ impl Analyzer {
                     let names: Vec<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
                     (!names.is_empty() && names.iter().all(|n| crate::classic::gate_name(n))).then(|| format!("the workflow `{}` it follows", names[0]))
                 });
-                (own, None, BTreeSet::new(), BTreeSet::new(), OMap::new(), None, None, own_upstream, gate.flatten(), own_fixed, false)
+                (own, None, BTreeSet::new(), BTreeSet::new(), OMap::new(), None, None, own_upstream, gate.flatten(), own_fixed, false, None)
             }
         };
         let unknown = !is_call && !triggers.is_empty() && triggers.iter().all(|(k, _)| k == "workflow_call");
@@ -1384,7 +1388,7 @@ impl Analyzer {
             if text.iter().any(|s| expr::checks_person(s)) {
                 st.checkers.insert(id.to_lowercase());
             }
-            if text.iter().any(|s| rx!(r"label\??\.name|labels\b[^\n]{0,80}\bname\b").is_match(s)) {
+            if self.classic_spend(text.iter().map(|s| s.len() + 16).sum()) && text.iter().any(|s| rx!(r"label\??\.name|labels\b[^\n]{0,80}\bname\b").is_match(s)) {
                 st.label_checkers.insert(id.to_lowercase());
             }
         }
@@ -1407,6 +1411,7 @@ impl Analyzer {
             run_branches_fixed,
             run_not_pr: call_not_pr,
             soft_sticky: false,
+            call_perms,
         };
         let mut wf_level = Level::default();
         self.env_into(wf.get("env"), &base, &Level::default(), &mut wf_level.env, &None);
@@ -1728,6 +1733,7 @@ impl Analyzer {
                 run_upstream: cx.run_upstream,
                 run_branches_fixed: cx.run_branches_fixed,
                 run_not_pr: cx.run_not_pr,
+                perms: if jc.implicit_perms { cx.call_perms.clone() } else { Some(jc.writes.clone()) },
                 classic_gate: cx.classic_gate.clone().or_else(|| cx.needs_label.as_ref().or(cx.sticky_label.as_ref()).map(|l| format!("the label `{l}`"))),
             };
             let outs = self.workflow(&target, &callee, Some(call), depth + 1);
@@ -3137,6 +3143,34 @@ impl Analyzer {
     /// of the triggering run count only when that run can come from a pull request.
     #[allow(clippy::too_many_arguments)]
     fn classic_report(&self, rule: &'static str, title: &str, message: String, taints: Vec<Taint>, cx: &Ctx, jc: &JobCtx, ln: usize, fix: &str, shift: i32, extra: Vec<String>) {
+        // past the work budget a check may have stopped half way (a filter or a gate not read):
+        // what it would say is not reported
+        if self.classic_work.get() > crate::classic::WORK_BUDGET {
+            return;
+        }
+        // a called workflow with no `permissions:` of its own gets what the calling job allows
+        let capped;
+        let jc = match (&cx.call_perms, jc.implicit_perms) {
+            (Some(w), true) => {
+                capped = JobCtx {
+                    writes: w.clone(),
+                    implicit_perms: false,
+                    secrets: jc.secrets.clone(),
+                    text: String::new(),
+                    consts: Vec::new(),
+                    creds: Vec::new(),
+                    env_text: HashMap::new(),
+                    id_token: jc.id_token,
+                };
+                &capped
+            }
+            _ => jc,
+        };
+        // the job runs only after a check that stops it for a fork's pull request: the code it
+        // checks out was pushed by someone with write access
+        if rule == "GHA002" && cx.classic_gate.as_deref() == Some(crate::classic::FORK_GATE) {
+            return;
+        }
         let (mut base, mut notes) = self.classic_power(jc);
         let from_run = |t: &Taint| !t.events.is_empty() && t.events.iter().all(|e| e == "workflow_run");
         let taints: Vec<Taint> = taints.into_iter().filter(|t| !(from_run(t) && (cx.run_upstream == Some(false) || cx.run_not_pr))).collect();
@@ -3157,6 +3191,17 @@ impl Analyzer {
         }) {
             base = sev_shift(base, -1);
             notes.push("The text went through a script's own processing on the way here (a github-script's result, or several commands of a shell script); the scanner does not see what that keeps of it, so check that it can still carry quotes or newlines.".to_string());
+        }
+        // a label that asks for a mechanical action (`rebase`) on a branch whose name is pasted
+        // into a script holding a personal token: whoever adds it is asked to start the job, not
+        // to read the branch's name, where the code is
+        if rule == "GHA001"
+            && cx.needs_label.as_deref().map(crate::classic::mechanical_label).unwrap_or(false)
+            && taints.iter().all(|t| rx!(r"(?:\.head\.ref|\bhead_ref|\.head_branch)$").is_match(&t.source))
+            && jc.secrets.iter().any(|s| !s.eq_ignore_ascii_case("GITHUB_TOKEN") && !model_key(s))
+        {
+            base = sev_shift(base, 1);
+            notes.push(format!("The label `{}` asks for a mechanical action: whoever adds it is not asked to read the branch's name, which is where the code is.", cx.needs_label.as_deref().unwrap_or("")));
         }
         if cx.soft.is_none() && cx.needs_label.is_none() {
             let gate = cx.classic_gate.clone().or_else(|| cx.sticky_label.as_ref().map(|l| format!("the label `{l}`")));
@@ -3238,6 +3283,17 @@ impl Analyzer {
                     return Some(format!("a step that looks the user up in {}", m.get(1).unwrap_or("OWNERS")));
                 }
             }
+            if crate::classic::refuses_forks(&t) {
+                return Some(crate::classic::FORK_GATE.to_string());
+            }
+            if let Some(name) = crate::classic::author_list_output(&t) {
+                let sid = step.get("id").text();
+                let mut said = Vec::new();
+                job.strings(&mut said);
+                if !sid.is_empty() && said.iter().any(|x| x.contains(&format!("steps.{sid}.outputs.{name}"))) {
+                    return Some("a step that turns away authors who are not on a list".to_string());
+                }
+            }
             if t.contains("ermission") && rx!(r"collaborators|getCollaboratorPermissionLevel|author_association|check-user-permission").is_match(&t) && rx!(r"\bexit\s+1\b|setFailed|\bthrow\b").is_match(&t) {
                 return Some("a step that stops the job on a permission lookup".to_string());
             }
@@ -3268,12 +3324,16 @@ impl Analyzer {
             return;
         }
         let shut = crate::classic::shut_lines(s, comment);
-        let (art_outs, api_outs) = self
+        let (art_outs, api_outs, name_checkout) = self
             .classic_jobs
             .borrow()
             .last()
-            .map(|j| (j.art_outputs.clone(), j.api_outputs.clone()))
+            .map(|j| (j.art_outputs.clone(), j.api_outputs.clone(), j.name_checkout))
             .unwrap_or_default();
+        // an earlier step checked the branch out of this repository by its name: a name that
+        // carries a payload is not a branch there, so the checkout failed and this step is not
+        // reached (unless it runs after a failure)
+        let after_name_checkout = name_checkout && !rx!(r"always\(\)|failure\(\)|cancelled\(\)").is_match(st.get("if").text()) && st.get("continue-on-error").text().is_empty();
         let (mut paste, mut art): (Vec<Taint>, Vec<Taint>) = (Vec::new(), Vec::new());
         let (mut paste_ln, mut art_ln) = (0, 0);
         let mut paste_off = 0usize;
@@ -3333,9 +3393,34 @@ impl Analyzer {
                     let narrowed = t.hops.iter().filter(|h| h.file == cx.file).take(6).any(|h| {
                         let Some(v) = h.text.strip_prefix("read from shell variable $") else { return false };
                         let v = v.trim();
-                        self.classic_spend(30 * 128) && self.classic_raw_lines(&cx.file, h.line.saturating_sub(30).max(1), h.line).iter().any(|l| crate::classic::grep_narrowed(l, v))
+                        let ls = self.classic_raw_lines(&cx.file, h.line.saturating_sub(30).max(1), h.line);
+                        // past the budget the check stops: nothing is reported
+                        !self.classic_spend(ls.iter().map(|l| l.len() + 16).sum()) || ls.iter().any(|l| crate::classic::grep_narrowed(l, v))
                     });
                     if narrowed {
+                        continue;
+                    }
+                    if after_name_checkout && rx!(r"^github\.(?:head_ref|event\.workflow_run\.head_branch|event\.pull_request\.head\.ref)$").is_match(&t.source) {
+                        continue;
+                    }
+                    // stored in an environment variable that holds only a test's result
+                    // (`${{ contains(...) && x == '/go' }}`): true or false, not the text
+                    let tested = t.hops.iter().filter(|h| h.file == cx.file).take(8).any(|h| {
+                        let Some(k) = h.text.strip_prefix("stored in environment variable ") else { return false };
+                        let ls = self.classic_raw_lines(&cx.file, h.line, h.line);
+                        !self.classic_spend(ls.iter().map(|l| l.len() + 16).sum()) || ls.first().map(|l| crate::classic::env_line_is_test(l, k.trim())).unwrap_or(false)
+                    });
+                    if tested {
+                        continue;
+                    }
+                    // read from the event in a script that cut it down to a class of safe
+                    // characters (`.replace(/[^a-z0-9-]/g, '')`, a capture of `[\w./-]+`)
+                    let cut = t.hops.first().filter(|h| h.file == cx.file && h.text.ends_with("read here from the event payload")).map(|h| {
+                        let ls = self.classic_raw_lines(&cx.file, h.line.saturating_sub(8).max(1), h.line + 10);
+                        let at = h.line - h.line.saturating_sub(8).max(1);
+                        !self.classic_spend(ls.iter().map(|l| l.len() + 16).sum()) || crate::classic::js_sanitized(&ls, at)
+                    });
+                    if cut.unwrap_or(false) {
                         continue;
                     }
                     if crate::classic::textless_name(r.rsplit('.').next().unwrap_or("")) && !r.starts_with("github.") {
@@ -3483,7 +3568,13 @@ impl Analyzer {
         // a checkout the agent rules count, as the GHA rules see it: a run step has to put the
         // head in the working tree, and a ref written per event has to give the head on a
         // privileged one
-        let checked_out_at = if checkout.is_some() && !run.is_empty() { crate::classic::pr_checkout_line(&lines) } else { None };
+        let checked_out_at = if checkout.is_some() && !run.is_empty() {
+            let mut env: Vec<(String, String)> = st.get("env").as_map().map(|m| m.iter().map(|(k, v)| (k.to_string(), v.text().to_string())).collect()).unwrap_or_default();
+            env.extend(jc.env_text.iter().map(|(k, v)| (k.clone(), v.clone())));
+            crate::classic::pr_checkout_line_env(&lines, &env)
+        } else {
+            None
+        };
         let step_if = st.get("if").text();
         let same_repo_only = rx!(r"fork\w*\s*(?:!=\s*'?true|==\s*'?false)|full_name\s*==\s*github\.repository\b|github\.repository\s*==\s*[\w.]*head[\w.]*full_name").is_match(step_if);
         // a checkout of a repository the workflow names (a secret, a variable, a fixed `env:`)
@@ -3507,6 +3598,11 @@ impl Analyzer {
                 && !rx!(r"sha|refs/pull|pull/|merge").is_match(refv)
                 && !rx!(r"head_repository|head\.repo|outputs|inputs|needs|env\.").is_match(&repov)
         };
+        if by_name && st.get("continue-on-error").text().is_empty() && step_if.trim().is_empty() {
+            if let Some(j) = self.classic_jobs.borrow_mut().last_mut() {
+                j.name_checkout = true;
+            }
+        }
         let checkout = checkout.filter(|_| !same_repo_only && !fixed_repo && !by_name).filter(|_| {
             if !run.is_empty() {
                 return checked_out_at.is_some();
@@ -3539,10 +3635,17 @@ impl Analyzer {
         let runs_in = |dir: Option<&str>| -> Option<(String, usize)> {
             let dir = dir.filter(|d| !(wd == *d || wd.starts_with(&format!("{d}/"))));
             for (k, (i, l)) in lines.iter().enumerate().skip(from_idx) {
+                if !self.classic_spend(l.len() + 16) {
+                    return None; // past the budget: the check stops, it does not report
+                }
                 if let Some(cmd) = crate::classic::runs_workspace_code(l, dir) {
                     // the script was put back from a trusted ref first
                     // (`git checkout origin/main -- tools/run.sh`)
-                    let restored = self.classic_spend(k * 64) && cmd.split_whitespace().filter(|w| w.contains('/')).any(|w| {
+                    let before: usize = lines[..k].iter().map(|(_, p)| p.len() + 16).sum();
+                    if !self.classic_spend(before.saturating_mul(cmd.split_whitespace().filter(|w| w.contains('/')).count().max(1))) {
+                        return None;
+                    }
+                    let restored = cmd.split_whitespace().filter(|w| w.contains('/')).any(|w| {
                         let base = w.rsplit('/').next().unwrap_or(w);
                         lines[..k].iter().any(|(_, p)| {
                             (rx!(r"\bgit\s+(?:checkout|restore)\b[^;&|]*\s--\s").is_match(p) && p.contains(w))
@@ -3582,6 +3685,10 @@ impl Analyzer {
             }
             None
         };
+        let copy = self.classic_jobs.borrow().last().map(|j| 64 * (1 + j.art_dirs.len() + j.trusted_dirs.len())).unwrap_or(64);
+        if !self.classic_spend(copy) {
+            return;
+        }
         let state = self.classic_jobs.borrow().last().map(|j| (j.tree.clone(), j.art_root.clone(), j.art_dirs.clone(), j.pwn_reported, j.art_run_reported, j.art_root_adds, j.tree_blocked, j.trusted_dirs.clone())).unwrap();
         let (tree, art_root, art_dirs, pwn_done, art_done, art_adds, tree_blocked, trusted_dirs) = state;
         let tree = tree.or_else(|| checkout.map(|t| (t.clone(), None)).filter(|_| !run.is_empty()));
@@ -3604,7 +3711,10 @@ impl Analyzer {
                 self.classic_jobs.borrow_mut().last_mut().unwrap().pwn_reported = true;
             }
         }
-        if !art_done {
+        // a step that runs only when the download failed: nothing was unpacked
+        let art_ids = self.classic_jobs.borrow().last().map(|j| j.art_ids.clone()).unwrap_or_default();
+        let fallback = rx!(r"steps\.([\w-]+)\.(?:outcome|conclusion)\s*==\s*'failure'").find_all(&step_if).iter().any(|m| art_ids.iter().any(|a| Some(a.as_str()) == m.get(1)));
+        if !art_done && !fallback {
             let mut hit: Option<(Taint, String, usize)> = None;
             let mut adds_only = false;
             if let Some(t) = &art_root {
@@ -3722,6 +3832,9 @@ impl Analyzer {
                 st.get("with").get("path").text().trim().to_string()
             };
             let dir = artifact_path(&dir);
+            if !sid.is_empty() {
+                state.art_ids.push(sid.clone());
+            }
             if dir.is_empty() || dir == "." {
                 state.art_root = Some(t);
                 state.art_root_adds = uses.is_empty();

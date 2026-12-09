@@ -1,0 +1,9 @@
+name: Notes
+on: issues
+permissions:
+  issues: write
+jobs:
+  note:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ github.event.issue.title || 'é' }}"

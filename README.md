@@ -336,7 +336,8 @@ For the GHA rules:
   one takes a token with write access). Commit messages of a push count, two levels lower.
 - Only a value that is the text counts: `${{ contains(github.event.comment.body, '/ok') }}`, a
   comparison, the condition of `a && b || c`, and an `env:` variable set to such a test yield
-  `true` or `false`, not the text.
+  `true` or `false`, not the text; so does an `env:` variable set that way and carried on
+  through a shell variable and a step output.
 - A one-line value (a title, a branch name) on a comment line or in a here-document whose
   delimiter is quoted cannot get out, and is not reported there; a body or a commit message can.
 - `actions/github-script` that reads the pull request or issue back (`pulls.get`, `issues.get`)
@@ -363,6 +364,13 @@ For the GHA rules:
 - A value cut down on its way by `grep -o` to a class of letters, digits, `_` and `-`
   (`'@[a-zA-Z0-9_-]\+'`), and a field named for a number of a grouped expression
   (`(github.event.pull_request || github.event.issue).number`), are not reported.
+- In `actions/github-script`, text read from the event and cut down in the same statement by
+  `.replace(/[^a-z0-9-]/g, '')` (a class of letters, digits, `_`, `-`, `.` and `/`; where it
+  keeps white space, a replace of the white space follows) or by a match whose every capture is a
+  run of such a class (`/^\/go ([\w./-]+)/`) is not reported.
+- A paste of the pull request's branch name after a checkout of that branch by name from the
+  repository itself is not reported: a name that carries a payload is no branch there, so the
+  checkout fails and the step is not reached (unless it runs on `failure()` or `always()`).
 - An artifact that `dawidd6/action-download-artifact` keeps zipped (`skip_unpack: true`) is
   unpacked only by a later `unzip`, and only the members it names.
 - For GHA002 a `docker/build-push-action` or `docker/bake-action` whose context is the checkout
@@ -373,7 +381,9 @@ For the GHA rules:
   put the head in the working tree (`gh pr checkout`, or `git checkout`, `switch` or `reset
   --hard` of the pull request's ref or of `FETCH_HEAD` after fetching it); fetching it, `git show`
   or `git diff` of it, or checking out single paths from it (`git checkout FETCH_HEAD -- docs/`)
-  is not running it. A `ref:` written per event (`event_name == 'pull_request' && head.sha ||
+  is not running it; nor is fetching the pull request's branch by its name (`headRefName`,
+  `github.head_ref`) from `origin` and checking that name out, since a fork's branch is not
+  there. A `ref:` written per event (`event_name == 'pull_request' && head.sha ||
   base.sha`) counts only if it gives the head on a privileged event, and
   `github.event.pull_request.head.sha` counts only on the pull request events that carry it (on
   `issue_comment` it is empty and the default branch is checked out; as one alternative among
@@ -384,10 +394,12 @@ For the GHA rules:
   (`is_fork != 'true'`) is not the outsider's. A checkout into a folder of its
   own (`path:`) counts only for commands that go there (`cd`, `working-directory:`, a script of
   that folder); a later checkout of the repository at the root ends it. One finding per job, at
-  the first step that runs the code.
+  the first step that runs the code. A job behind a step that stops it for a pull request from a
+  fork (the head repository tested against this one, then `exit 1`) is not reported.
 - For GHA003, artifacts fetched by `actions/download-artifact` with the triggering run's id,
   `dawidd6/action-download-artifact`, `gh run download`, and a zip saved by `actions/github-script`
-  then unpacked with `unzip`. Files of an artifact are followed through the shell into
+  then unpacked with `unzip`. A step that only runs when the download failed
+  (`steps.<id>.outcome == 'failure'`) has nothing unpacked. Files of an artifact are followed through the shell into
   `$GITHUB_ENV`, step outputs and `${{ }}`.
 - actions/checkout v7 and later turn away a fork's pull request under `pull_request_target` and
   `workflow_run` unless `allow-unsafe-pr-checkout` is set (per the action's own documentation); after such a checkout (a version tag, or a commit hash with
@@ -406,6 +418,13 @@ For the GHA rules:
   none of them runs for pull requests, the triggering run's branch, commit message and artifacts
   are not an outsider's and nothing is reported; when one cannot be found, the finding is one
   level lower and says so.
+- A called workflow with no `permissions:` block gets the token its caller's job allows; a
+  caller that sets one rates the called job by it.
+- A label that asks for a mechanical action (`rebase`, `update-branch`, `backport`) does not lower
+  a paste of the branch's name in a job with a personal token: whoever adds it is not asked to
+  read the name.
+- Past their work budget for a file, the GHA rules stop and report nothing more for it (with a
+  note): a check cut short is not taken as failed.
 
 ## Other CI systems (experimental)
 
@@ -564,7 +583,8 @@ path, a label, a home-made authorisation job or an approval environment lowers i
 `environment:` of any name (its reviewers are set outside the repository), needs a job named for a
 check (`gate`, `approve`, `check-permissions`, `authorize`) or one that is behind such a check,
 has an `if:` that lets only one named account start it (`github.actor == 'some-bot[bot]'`), has a
-step that stops the job on a permission lookup or looks the user up in `CODEOWNERS` or
+step that writes `NAME=false` to its outputs and exits for authors who are not allowed (when an
+`if:` reads that output), has a step that stops the job on a permission lookup or looks the user up in `CODEOWNERS` or
 `MAINTAINERS`, uses a command action that checks the commenter's permission or team membership, or sits in a reusable
 workflow whose caller needs a label. A job that needs a job waiting for a label is behind that
 label too; a workflow that follows (`workflow_run`) only workflows named for a gate is behind that
