@@ -78,8 +78,11 @@ impl Rx {
         Rx(Engine::Fancy(re))
     }
     /// A pattern that matches any of the words as they are written: the same answer as asking
-    /// `text.contains(word)` of each word, in one pass over the text.
+    /// `text.contains(word)` of each word, in one pass over the text. No words: no match.
     pub fn literals(words: &[&str]) -> Rx {
+        if words.is_empty() {
+            return Rx::new(r"[^\s\S]"); // no word: a class with nothing in it, which never matches
+        }
         let alt: Vec<String> = words.iter().map(|w| w.chars().map(|c| if r"\.+*?()|[]{}^$#&-~".contains(c) { format!("\\{c}") } else { c.to_string() }).collect()).collect();
         Rx::new(&alt.join("|"))
     }
@@ -177,4 +180,19 @@ macro_rules! rx {
         static CELL: std::sync::OnceLock<$crate::rx::Rx> = std::sync::OnceLock::new();
         CELL.get_or_init(|| $crate::rx::Rx::new($pat))
     }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Rx;
+
+    #[test]
+    fn no_words_match_nothing() {
+        let none = Rx::literals(&[]);
+        for text in ["", "a", " \n\t", "anything at all"] {
+            assert!(!none.is_match(text), "{text:?}");
+        }
+        assert!(Rx::literals(&["b.c"]).is_match("ab.cd"));
+        assert!(!Rx::literals(&["b.c"]).is_match("abxcd"));
+    }
 }

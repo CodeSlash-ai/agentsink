@@ -39,6 +39,14 @@ fn flush_into(t: &mut Totals) {
     }
 }
 
+/// Hand this thread's times to the totals now: a thread that ends may otherwise do it only
+/// after `print` has run.
+pub fn flush() {
+    if on() {
+        LOCAL.with(|l| flush_into(&mut l.borrow_mut().totals));
+    }
+}
+
 pub fn on() -> bool {
     match ON.load(Ordering::Relaxed) {
         0 => false,

@@ -122,6 +122,7 @@ pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Findin
                         let file = &files[at];
                         part.run_part(std::slice::from_ref(file), called, at);
                     }
+                    prof::flush();
                     part.take()
                 })
             })
