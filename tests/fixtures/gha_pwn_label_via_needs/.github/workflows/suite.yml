@@ -1,0 +1,20 @@
+name: Suite
+on:
+  pull_request_target:
+    types: [labeled]
+permissions:
+  contents: write
+jobs:
+  approved:
+    if: github.event.label.name == 'run-suite'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo approved
+  suite:
+    needs: approved
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - run: npm ci && npm test

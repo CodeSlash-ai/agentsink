@@ -1,0 +1,17 @@
+name: After checks
+on:
+  workflow_run:
+    workflows: [checks]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      ref:
+        type: string
+permissions:
+  contents: write
+jobs:
+  manual:
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ github.event.workflow_run.head_sha || inputs.ref }}

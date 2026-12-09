@@ -1,0 +1,20 @@
+name: Notes
+on:
+  workflow_run:
+    workflows: [Lint]
+    types: [completed]
+permissions:
+  pull-requests: write
+jobs:
+  notes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dawidd6/action-download-artifact@v6
+        with:
+          run_id: ${{ github.event.workflow_run.id }}
+          name: notes
+          skip_unpack: true
+      - run: |
+          unzip -p notes.zip diff.txt > diff.txt
+          python scripts/post_notes.py diff.txt

@@ -1,0 +1,10 @@
+name: Approval gate
+on:
+  pull_request_review:
+    types: [submitted]
+jobs:
+  gate:
+    if: github.event.review.state == 'approved'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok

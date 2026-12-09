@@ -1,0 +1,19 @@
+name: Command
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          TRUSTED: ${{ vars.TRUSTED_PEOPLE }}
+        run: |
+          if ! echo "$TRUSTED" | grep -qx "${{ github.event.sender.login }}"; then
+            echo "not allowed"
+            exit 0
+          fi
+          NOTE="${{ github.event.comment.body }}"
+          echo "$NOTE" >> notes.md

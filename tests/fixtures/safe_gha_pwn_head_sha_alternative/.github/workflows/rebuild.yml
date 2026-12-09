@@ -1,0 +1,15 @@
+name: Rebuild on request
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+jobs:
+  rebuild:
+    if: startsWith(github.event.comment.body, '/rebuild')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - run: make

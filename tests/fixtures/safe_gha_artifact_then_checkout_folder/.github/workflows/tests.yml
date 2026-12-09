@@ -1,0 +1,11 @@
+name: Tests
+on: [pull_request]
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo '{}' > results.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results
+          path: results.json

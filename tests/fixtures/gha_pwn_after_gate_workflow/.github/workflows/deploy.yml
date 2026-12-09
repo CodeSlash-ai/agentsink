@@ -1,0 +1,15 @@
+name: Preview deploy
+on:
+  workflow_run:
+    workflows: [Approval gate]
+    types: [completed]
+permissions:
+  contents: write
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - run: npm ci && npm run deploy

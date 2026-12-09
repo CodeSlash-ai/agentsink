@@ -1585,5 +1585,53 @@
   "safe_gha_mention_cut": {
     "vulnerable": false,
     "rules": []
+  },
+  "safe_gha_pwn_branch_by_name": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_gha_pwn_repo_from_secret": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_gha_artifact_then_checkout_folder": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_paste_processed_result": {
+    "vulnerable": false,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_pwn_label_via_needs": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_after_gate_workflow": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_paste_after_allow_list": {
+    "vulnerable": false,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "safe_gha_pwn_called_on_dispatch_only": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_gha_artifact_kept_zipped": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_gha_pwn_head_sha_alternative": {
+    "vulnerable": false,
+    "rules": []
   }
 }

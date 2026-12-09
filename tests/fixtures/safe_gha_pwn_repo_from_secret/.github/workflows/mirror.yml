@@ -1,0 +1,18 @@
+name: Mirror build
+on:
+  pull_request_target:
+permissions:
+  contents: write
+env:
+  MIRROR_OWNER: example-bots
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      MIRROR_REPO: ${{ secrets.MIRROR_REPO }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.MIRROR_OWNER }}/${{ env.MIRROR_REPO }}
+          ref: ${{ github.event.pull_request.head.ref }}
+      - run: make build

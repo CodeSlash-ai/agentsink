@@ -245,6 +245,26 @@
       "pair": "safe_gha_title_env"
     },
     {
+      "name": "gha_paste_after_allow_list",
+      "path": "tests/fixtures/gha_paste_after_allow_list",
+      "label": "reportable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "The script exits for senders not on a trusted list before the paste; lowered one level.",
+      "pair": null
+    },
+    {
+      "name": "gha_paste_processed_result",
+      "path": "tests/fixtures/gha_paste_processed_result",
+      "label": "reportable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "A github-script result cut from a comment is pasted into run; lowered because the script's processing is not read.",
+      "pair": null
+    },
+    {
       "name": "gha_pr_branch_fork_only",
       "path": "tests/fixtures/gha_pr_branch_fork_only",
       "label": "reportable",
@@ -252,6 +272,16 @@
         "GHA001"
       ],
       "what": "A branch name pasted into run: on pull_request only: a fork's run has no secrets (low).",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_after_gate_workflow",
+      "path": "tests/fixtures/gha_pwn_after_gate_workflow",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "workflow_run after a workflow named for an approval gate; lowered one level.",
       "pair": null
     },
     {
@@ -322,6 +352,16 @@
         "GHA002"
       ],
       "what": "A permission check that also lets a labelled pull request through, on pull_request_target with synchronize: later pushes run pip install -e . with a secret.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_label_via_needs",
+      "path": "tests/fixtures/gha_pwn_label_via_needs",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "PR code runs in a job that needs a job waiting for a label; the label lowers it.",
       "pair": null
     },
     {
@@ -1795,6 +1835,14 @@
       "pair": "p2a_gh_fetch"
     },
     {
+      "name": "safe_gha_artifact_kept_zipped",
+      "path": "tests/fixtures/safe_gha_artifact_kept_zipped",
+      "label": "safe",
+      "rules": [],
+      "what": "dawidd6 download with skip_unpack; only named members are unzipped to stdout.",
+      "pair": null
+    },
+    {
       "name": "safe_gha_artifact_lookup_checked",
       "path": "tests/fixtures/safe_gha_artifact_lookup_checked",
       "label": "safe",
@@ -1817,6 +1865,14 @@
       "rules": [],
       "what": "The same, but the workflow it follows only runs on push.",
       "pair": "gha_artifact_unpacked_over_code"
+    },
+    {
+      "name": "safe_gha_artifact_then_checkout_folder",
+      "path": "tests/fixtures/safe_gha_artifact_then_checkout_folder",
+      "label": "safe",
+      "rules": [],
+      "what": "The artifact lands at the root, but the script run comes from a folder a later checkout fills.",
+      "pair": null
     },
     {
       "name": "safe_gha_env_from_title",
@@ -1843,6 +1899,22 @@
       "pair": null
     },
     {
+      "name": "safe_gha_pwn_branch_by_name",
+      "path": "tests/fixtures/safe_gha_pwn_branch_by_name",
+      "label": "safe",
+      "rules": [],
+      "what": "workflow_run checks out the triggering branch by name from this repository: a fork's branch is not there.",
+      "pair": null
+    },
+    {
+      "name": "safe_gha_pwn_called_on_dispatch_only",
+      "path": "tests/fixtures/safe_gha_pwn_called_on_dispatch_only",
+      "label": "safe",
+      "rules": [],
+      "what": "The calling job runs only on workflow_dispatch, so the callee's checkout of the run's head never happens on workflow_run.",
+      "pair": null
+    },
+    {
       "name": "safe_gha_pwn_comment_head_sha",
       "path": "tests/fixtures/safe_gha_pwn_comment_head_sha",
       "label": "safe",
@@ -1856,6 +1928,14 @@
       "label": "safe",
       "rules": [],
       "what": "The pull request's head is fetched and diffed, and one data file taken from it; the scripts that run are the base's.",
+      "pair": null
+    },
+    {
+      "name": "safe_gha_pwn_head_sha_alternative",
+      "path": "tests/fixtures/safe_gha_pwn_head_sha_alternative",
+      "label": "safe",
+      "rules": [],
+      "what": "On issue_comment, pull_request.head.sha is empty, so `|| github.sha` checks out the default branch.",
       "pair": null
     },
     {
@@ -1880,6 +1960,14 @@
       "label": "safe",
       "rules": [],
       "what": "A checkout ref that gives the head only on pull_request and the base on pull_request_target; installing it runs the base's code.",
+      "pair": null
+    },
+    {
+      "name": "safe_gha_pwn_repo_from_secret",
+      "path": "tests/fixtures/safe_gha_pwn_repo_from_secret",
+      "label": "safe",
+      "rules": [],
+      "what": "pull_request_target checks out a repository named by a fixed env value and a secret, not the fork.",
       "pair": null
     },
     {

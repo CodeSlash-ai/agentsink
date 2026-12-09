@@ -630,7 +630,16 @@ that copies the author's association into an output or the prompt and names no r
   into code; only `${{ }}` pastes in the workflow and action files are read. A check of the
   value inside the script (a regular expression, a number test) before the paste is not seen.
   Names are taken at their word: an output called `pr_number` that holds a title is missed, and one
-  called `branch` that holds a checked number is reported.
+  called `branch` that holds a checked number is reported. Some lowerings are blunt: text that
+  passed three or more shell variables or files, a script that mentions a trusted list and exits
+  before the paste, and a `workflow_run` of a workflow named for a gate are each one level lower
+  whether or not the processing, list or gate holds. A step that writes `$GITHUB_OUTPUT` through a
+  here-document taints every output of the step, so a base branch or a number written beside a
+  title is reported. `jq` picks of `.base.ref` or `.head.ref` written to `$GITHUB_ENV` are reported
+  though a branch name cannot hold a newline.
+- `github.event.workflow_run.pull_requests[*]` is empty for a fork's pull request, so a checkout
+  of its head is not counted; a checkout of `workflow_run.head_branch` by name is the base
+  repository's branch of that name, not counted either (its `head_sha` is).
 - GHA002 knows install, build and test commands by name; a project's own tool that loads code
   from the checkout under another name is missed, and a command is not known to stop short of
   running code (`make -n`). It does not look into the checked-out files, so it cannot tell that a
