@@ -111,7 +111,7 @@ pub(crate) fn split_top(expr: &str, op: &str) -> Vec<String> {
                 depth += 1;
             } else if ch == b')' {
                 depth -= 1;
-            } else if depth == 0 && expr[i..].starts_with(op) {
+            } else if depth == 0 && bytes[i..].starts_with(op.as_bytes()) {
                 parts.push(expr[start..i].trim().to_string());
                 start = i + op.len();
                 i += op.len();
