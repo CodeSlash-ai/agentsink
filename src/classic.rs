@@ -270,11 +270,37 @@ pub fn refuses_forks(t: &str) -> bool {
             continue;
         };
         let (then_f, else_f) = fail_sides(&lines, i, &stops_job);
-        if (holds_for_fork && then_f) || (!holds_for_fork && else_f) {
+        // `if (isFork && !pr.maintainer_can_modify) fail` lets a fork through when the other term
+        // is false; `if (!isFork || ok) {} else fail` does the same on the other side
+        let (and, or) = joins(l);
+        if (holds_for_fork && then_f && !and) || (!holds_for_fork && else_f && !or) {
             return true;
         }
     }
     false
+}
+
+/// Whether the condition of a test line joins terms with and (`&&`, `-a`) or or (`||`, `-o`),
+/// not counting a one-line stop after it (`[ ... ] || exit 1`).
+fn joins(l: &str) -> (bool, bool) {
+    let mut c = l;
+    if let Some(m) = rx!(r";?\s*then\b").find(c) {
+        c = &c[..m.start];
+    }
+    if let Some(m) = rx!(r"(?:\|\||&&)\s*(?:\{|\(|exit\b|return\b|throw\b|echo\b|core\.|printf\b|false\b|gh\b)").find(c) {
+        c = &c[..m.start];
+    }
+    // a term naming the event (`[ "$GITHUB_EVENT_NAME" = "pull_request_target" ] && ...`) holds
+    // for the event the finding is about, so it does not let a fork through
+    let mut terms = 0;
+    let mut at = 0;
+    for (s, e) in rx!(r"&&|\s-a\s").spans(c).into_iter().chain([(c.len(), c.len())]) {
+        if !rx!(r"(?i)event_?name").is_match(&c[at..s]) {
+            terms += 1;
+        }
+        at = e;
+    }
+    (terms > 1, rx!(r"\|\||\s-o\s").is_match(c))
 }
 
 /// A permission level or association that means write access.
@@ -1183,6 +1209,11 @@ mod tests {
         assert!(refuses_forks("is_fork=$(jq -r '.head.repo.fork' <<<\"$pr\")\nif [ \"$is_fork\" = \"true\" ]; then\n  gh pr comment x\n  exit 1\nfi"));
         assert!(refuses_forks("const isFork = !pr.data.head.repo || pr.data.head.repo.full_name !== pr.data.base.repo.full_name;\nif (isFork) {\n  core.setFailed('fork');\n  return;\n}"));
         assert!(refuses_forks("if (pr.head.repo.full_name !== `${context.repo.owner}/${context.repo.repo}`) {\n  throw new Error('no');\n}"));
+        assert!(!refuses_forks("const isFork = pr.head.repo.full_name !== pr.base.repo.full_name;\nif (isFork && !pr.maintainer_can_modify) {\n  core.setFailed('no');\n  return;\n}"));
+        assert!(refuses_forks("const isFork = pr.head.repo.full_name !== pr.base.repo.full_name;\nif (isFork || !ok) {\n  core.setFailed('no');\n  return;\n}"));
+        assert!(!refuses_forks("if [ \"$HEAD_REPO\" == \"$GITHUB_REPOSITORY\" ] || [ \"$OK\" = 1 ]; then\n  echo go\nelse\n  exit 1\nfi"));
+        assert!(refuses_forks("[ \"$HEAD_REPO\" == \"$GITHUB_REPOSITORY\" ] || exit 1"));
+        assert!(refuses_forks("if [ \"$GITHUB_EVENT_NAME\" = \"pull_request_target\" ] && [ \"$HEAD_REPO\" != \"$GITHUB_REPOSITORY\" ]; then\n  exit 1\nfi"));
         assert!(refuses_forks("jq -e '.head.repo.full_name == env.GITHUB_REPOSITORY' <<< \"${pr}\" > /dev/null || {\n  echo no; exit 1;\n}"));
         assert!(turns_away_untrusted("[[ \" $TRUSTED \" =~ \" $GITHUB_ACTOR \" ]] || exit 0"));
         assert_eq!(strict_check("const allowed = ['admin', 'write'].includes(level.permission);\nif (!allowed) {\n  core.setFailed('no');\n  return;\n}"), Some(true));

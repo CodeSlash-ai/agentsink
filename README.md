@@ -403,7 +403,8 @@ For the GHA rules:
   output named for a fork that has to be `'false'`), or that comes after a step that runs only for a
   fork's pull request (`if: steps.pr.outputs.is_fork == 'true'`) and stops the job, is not
   reported. A test whose failing side is the repository's own branches, or that runs after the
-  code, does not count. A checkout into a folder named by an expression (`path: ${{ env.DIR }}`)
+  code, does not count, and nor does one that fails a fork only together with another term
+  (`if (isFork && !pr.maintainer_can_modify)`). A checkout into a folder named by an expression (`path: ${{ env.DIR }}`)
   is a folder of its own, not the root.
 - On `issue_comment`, a checkout of an output set from the pull request's head looked up through
   the API (`pulls.get` then `core.setOutput('sha', pr.head.sha)`, or `gh pr view --json

@@ -545,6 +545,16 @@
       "pair": null
     },
     {
+      "name": "gha_pwn_fork_check_one_term",
+      "path": "tests/fixtures/gha_pwn_fork_check_one_term",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A step that stops the job for a fork only when maintainers cannot edit it, so a fork they can edit runs its code.",
+      "pair": null
+    },
+    {
       "name": "gha_pwn_if_forks_only",
       "path": "tests/fixtures/gha_pwn_if_forks_only",
       "label": "vulnerable",

@@ -593,6 +593,7 @@ fn gha_gates_set_the_level() {
         ("gha_paste_comment_before_check", "GHA001", "high"),
         ("gha_pwn_fork_check_after", "GHA002", "high"),
         ("gha_pwn_fork_check_inverted", "GHA002", "high"),
+        ("gha_pwn_fork_check_one_term", "GHA002", "high"),
         ("gha_pwn_writer_flag", "GHA002", "medium"),
         ("gha_paste_trusted_list_exit", "GHA001", "medium"),
         ("gha_paste_trusted_list_inverted", "GHA001", "high"),

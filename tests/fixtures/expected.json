@@ -1885,5 +1885,11 @@
     "rules": [
       "GHA001"
     ]
+  },
+  "gha_pwn_fork_check_one_term": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
   }
 }
