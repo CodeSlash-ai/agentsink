@@ -187,7 +187,7 @@ pub struct Analyzer {
 }
 
 fn canon(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| normalize(p))
+    crate::cache::canonical(p).unwrap_or_else(|| normalize(p))
 }
 
 /// Lexical clean-up of a path that may not exist.
@@ -405,6 +405,8 @@ impl Analyzer {
     pub fn run_part(&self, files: &[PathBuf], called: &[PathBuf], first: usize) {
         for (i, f) in files.iter().enumerate() {
             self.origin.set(first + i);
+            let started = std::time::Instant::now();
+            let _t = crate::prof::phase("file");
             let Some(wf) = load(f) else { continue };
             if wf.get("jobs").as_map().is_none() {
                 continue;
@@ -422,6 +424,9 @@ impl Analyzer {
                 }
             }
             self.workflow(f, &wf, None, 0);
+            if crate::prof::on() {
+                crate::prof::file(started.elapsed(), format!("{} work={}", self.rel(f), self.script_work.get()));
+            }
             if std::env::var("AGENTSINK_WORK").is_ok() {
                 eprintln!("WORK {} {}", self.script_work.get(), f.display());
             }
@@ -620,12 +625,20 @@ impl Analyzer {
     /// `open` when an outsider can start that workflow. None when no workflow is named.
     fn named_runs(&self, strings: &[&str]) -> Option<(bool, String)> {
         let names = self.workflow_names();
+        // each way of naming a workflow, with the first workflow it names
+        let mut by_piece: HashMap<&str, usize> = HashMap::new();
+        for (i, (name, file, _)) in names.iter().enumerate() {
+            let stem = file.strip_suffix(".yml").or(file.strip_suffix(".yaml"));
+            for key in [Some(name.as_str()).filter(|n| !n.is_empty()), Some(file.as_str()), stem].into_iter().flatten() {
+                by_piece.entry(key).or_insert(i);
+            }
+        }
         let lookup = |piece: &str| -> Option<(bool, String)> {
             let piece = piece.trim();
             if piece.len() < 2 || piece.len() > 80 {
                 return None;
             }
-            names.iter().find(|(name, file, _)| (piece == name && !name.is_empty()) || piece == file || file.strip_suffix(".yml").or(file.strip_suffix(".yaml")) == Some(piece)).map(|(name, file, open)| (*open, if name.is_empty() { file.clone() } else { name.clone() }))
+            by_piece.get(piece).map(|i| &names[*i]).map(|(name, file, open)| (*open, if name.is_empty() { file.clone() } else { name.clone() }))
         };
         // the command says which workflow: `--workflow X`, `-w X`, `workflows/<file>/runs`
         let mut said = false;
@@ -1248,6 +1261,7 @@ impl Analyzer {
     // ---------------------------------------------------------------- workflow
 
     fn workflow(&self, path: &Path, wf: &Y, call: Option<Call>, depth: usize) -> TMap {
+        let _prof = crate::prof::phase("workflow");
         let file = self.rel(path);
         self.mark_scanned(&file);
         let own = triggers_of(wf);
@@ -1332,6 +1346,7 @@ impl Analyzer {
 
     #[allow(clippy::too_many_arguments)]
     fn job(&self, jid: &str, job: &Y, wf: &Y, base: &Ctx, wf_env: &TMap, st: &mut WfState, call_secrets: Option<&BTreeSet<String>>, depth: usize) {
+        let _prof = crate::prof::phase("job");
         let (writes, implicit_perms) = perms(job, wf);
         let mut strings = Vec::new();
         job.strings(&mut strings);
@@ -1822,6 +1837,7 @@ impl Analyzer {
     }
 
     fn step(&self, st: &Y, cx: &Ctx, lv: &mut Level, files: &mut TMap, jc: &JobCtx, depth: usize) {
+        let _prof = crate::prof::phase("step");
         // a step whose `if:` requires an environment variable to have a value the workflow never gives it
         let switched_off = || {
             expr::requirements(st.get("if").text()).iter().find_map(|t| {
@@ -2184,6 +2200,7 @@ impl Analyzer {
 
     #[allow(clippy::too_many_arguments)]
     fn run_step(&self, st: &Y, sid: &str, env: &TMap, cx: &Ctx, lv: &mut Level, files: &mut TMap, jc: &JobCtx, guard: &Option<String>, depth: usize) {
+        let _prof = crate::prof::phase("run_step");
         let run = st.get("run").as_ystr().unwrap();
         let workdir = st.get("working-directory").text().to_string();
         // actions/ai-inference also leaves its answer in a file and gives the path as `response-file`:
@@ -2652,6 +2669,7 @@ impl Analyzer {
 
     #[allow(clippy::too_many_arguments)]
     fn composite(&self, uses: &str, with: Option<&YMap>, sid: &str, env: &TMap, cx: &Ctx, lv: &mut Level, files: &mut TMap, jc: &JobCtx, guard: &Option<String>, depth: usize) {
+        let _prof = crate::prof::phase("composite");
         let base = self.local(uses);
         let action_file = base.as_ref().and_then(|b| ["action.yml", "action.yaml"].iter().map(|n| b.join(n)).find(|p| p.is_file()));
         let action = action_file.as_ref().and_then(|f| load_shared(f));

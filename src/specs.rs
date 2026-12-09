@@ -201,7 +201,8 @@ const CLI_WORDS: [&str; 13] =
     ["claude", "gemini", "codex", "aider", "goose", "opencode", "copilot", "cursor-agent", "amp", "qwen", "iflow", "openhands", "llm"];
 
 pub fn cli_in(line: &str) -> Option<String> {
-    if !CLI_WORDS.iter().any(|w| line.contains(w)) {
+    static ANY: std::sync::OnceLock<crate::rx::Rx> = std::sync::OnceLock::new();
+    if !ANY.get_or_init(|| crate::rx::Rx::literals(&CLI_WORDS)).is_match(line) {
         return own_agent(line);
     }
     let found = cli_scan(line);

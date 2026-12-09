@@ -331,6 +331,22 @@ pub fn author_gated_events(cond: &str, triggers: &BTreeSet<String>) -> BTreeSet<
 
 /// Reason text when an `if:` only lets trusted users through on every external event, else None.
 pub fn trust_gate(cond: &str, triggers: &BTreeSet<String>) -> Option<String> {
+    // asked again for every step that a composite action or a called workflow brings along
+    type Seen = std::collections::HashMap<(String, BTreeSet<String>), Option<String>>;
+    thread_local! { static SEEN: std::cell::RefCell<Seen> = Default::default(); }
+    if cond.trim().is_empty() {
+        return None;
+    }
+    let key = (cond.to_string(), triggers.clone());
+    if let Some(hit) = SEEN.with(|s| s.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let out = trust_gate_uncached(cond, triggers);
+    SEEN.with(|s| s.borrow_mut().insert(key, out.clone()));
+    out
+}
+
+fn trust_gate_uncached(cond: &str, triggers: &BTreeSet<String>) -> Option<String> {
     let b = body(cond);
     if b.is_empty() {
         return None;
@@ -377,6 +393,20 @@ pub fn or_branches(cond: &str) -> Vec<String> {
 /// The requirements of a condition: its top-level `&&` terms. Empty when the condition is an
 /// `||` at the top, where no single term has to hold.
 pub fn requirements(cond: &str) -> Vec<String> {
+    // most steps have no `if:` at all, and the rest are asked about several times
+    if cond.trim().is_empty() {
+        return vec![String::new()];
+    }
+    thread_local! { static SEEN: std::cell::RefCell<std::collections::HashMap<String, Vec<String>>> = Default::default(); }
+    if let Some(hit) = SEEN.with(|s| s.borrow().get(cond).cloned()) {
+        return hit;
+    }
+    let out = requirements_uncached(cond);
+    SEEN.with(|s| s.borrow_mut().insert(cond.to_string(), out.clone()));
+    out
+}
+
+fn requirements_uncached(cond: &str) -> Vec<String> {
     let b = body(cond);
     let e = strip_parens(&b);
     if split_top(e, "||").len() > 1 {

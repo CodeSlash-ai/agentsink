@@ -105,3 +105,23 @@ impl<K: Eq + Hash + Clone, V: Clone> Shared<K, V> {
         self.state().lock().unwrap_or_else(|e| e.into_inner()).done.insert(key, value);
     }
 }
+
+thread_local! {
+    static CANONICAL: std::cell::RefCell<HashMap<std::path::PathBuf, Option<std::path::PathBuf>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// `std::fs::canonicalize`, asked of the file system once per path and thread: the files of a
+/// repository do not change while it is scanned, and the same paths are resolved many times.
+pub fn canonical(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Some(hit) = CANONICAL.with(|c| c.borrow().get(path).cloned()) {
+        return hit;
+    }
+    let found = std::fs::canonicalize(path).ok();
+    CANONICAL.with(|c| c.borrow_mut().insert(path.to_path_buf(), found.clone()));
+    found
+}
+
+/// Forget the paths resolved on this thread: a new scan may find the files changed.
+pub fn forget_paths() {
+    CANONICAL.with(|c| c.borrow_mut().clear());
+}

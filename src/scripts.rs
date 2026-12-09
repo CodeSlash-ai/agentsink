@@ -44,6 +44,8 @@ fn read(path: &Path) -> Option<String> {
 pub struct Index {
     pub roots: Vec<PathBuf>,
     data: RefCell<Option<Arc<IndexData>>>,
+    /// Tokens looked up already, with the folders they were looked for in.
+    resolved: RefCell<HashMap<(String, bool, Vec<PathBuf>, Option<PathBuf>), Option<PathBuf>>>,
 }
 
 struct IndexData {
@@ -54,7 +56,7 @@ static INDEXES: Shared<Vec<PathBuf>, Arc<IndexData>> = Shared::new();
 
 impl Index {
     pub fn new(roots: Vec<PathBuf>) -> Index {
-        Index { roots, data: RefCell::new(None) }
+        Index { roots, data: RefCell::new(None), resolved: RefCell::new(HashMap::new()) }
     }
 
     /// The script files under the roots and the same list by file name, walked once per scan
@@ -64,6 +66,7 @@ impl Index {
             return d.clone();
         }
         let d = INDEXES.get_or(&self.roots, || {
+            let _prof = crate::prof::phase("index_walk");
             let mut found: Vec<PathBuf> = Vec::new();
             for root in &self.roots {
                 let mut stack = vec![root.clone()];
@@ -127,12 +130,23 @@ impl Index {
     }
 
     fn existing(&self, cand: &Path) -> Option<PathBuf> {
-        let c = std::fs::canonicalize(cand).ok()?;
+        let c = crate::cache::canonical(cand)?;
         (c.is_file() && self.inside(&c)).then_some(c)
     }
 
     /// File a script token points at. A path that begins with a variable is matched by its tail.
     pub fn resolve(&self, token: &str, tail_only: bool, dirs: &[PathBuf], action_dir: Option<&Path>) -> Option<PathBuf> {
+        // the same script is named on many lines, from the same folders
+        let key = (token.to_string(), tail_only, dirs.to_vec(), action_dir.map(|a| a.to_path_buf()));
+        if let Some(hit) = self.resolved.borrow().get(&key) {
+            return hit.clone();
+        }
+        let found = self.resolve_uncached(token, tail_only, dirs, action_dir);
+        self.resolved.borrow_mut().insert(key, found.clone());
+        found
+    }
+
+    fn resolve_uncached(&self, token: &str, tail_only: bool, dirs: &[PathBuf], action_dir: Option<&Path>) -> Option<PathBuf> {
         let mut tok = token.trim_matches(|c| c == '"' || c == '\'').to_string();
         if let Some(a) = action_dir {
             tok = rx!(r"\$\{\{\s*github\.action_path\s*\}\}|\$\{?GITHUB_ACTION_PATH\}?").replace_all(&tok, |_| a.to_string_lossy().to_string());
@@ -215,7 +229,8 @@ static LANDS_IN: Shared<PathBuf, (BTreeSet<&'static str>, Option<(PathBuf, usize
 /// What a program and the local modules it imports approve, merge or push (see `landing`), and
 /// where the weightiest of those is done.
 fn lands_in(path: &Path, index: &Index) -> (BTreeSet<&'static str>, Option<(PathBuf, usize)>) {
-    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let _prof = crate::prof::phase("lands_in");
+    let key = crate::cache::canonical(path).unwrap_or_else(|| path.to_path_buf());
     LANDS_IN.get_or(&key, || {
         let mut found: BTreeSet<&'static str> = BTreeSet::new();
         let mut place: Option<(PathBuf, usize, usize)> = None;
@@ -237,7 +252,7 @@ fn lands_in(path: &Path, index: &Index) -> (BTreeSet<&'static str>, Option<(Path
                 }
                 found.insert(what);
             }
-            todo.extend(local_imports(&p, &text).into_iter().filter_map(|i| std::fs::canonicalize(i).ok()));
+            todo.extend(local_imports(&p, &text).into_iter().filter_map(|i| crate::cache::canonical(&i)));
         }
         (found, place.map(|(p, l, _)| (p, l)))
     })
@@ -847,6 +862,7 @@ fn js_body(lines: &[&str], most: usize) -> String {
 }
 
 fn local_imports(path: &Path, text: &str) -> Vec<PathBuf> {
+    let _prof = crate::prof::phase("local_imports");
     let mut out = Vec::new();
     let dir = path.parent().unwrap_or(Path::new("."));
     if ext_of(path) == "py" {
@@ -923,25 +939,27 @@ struct Picked {
 
 impl Picked {
     fn of(text: &str, words: &[&str]) -> Picked {
+        Picked::from(&Code::of(text), words)
+    }
+    /// The code lines that contain one of the words. A word holds no line break, so the lines
+    /// with a word in them are the lines that the matches of all the words together fall in.
+    fn from(code: &Code, words: &[&str]) -> Picked {
         let mut p = Picked { text: String::new(), lines: Vec::new() };
-        let mut doc = false;
-        for (i, l) in text.lines().enumerate() {
-            let t = l.trim_start();
-            // comments and docstrings describe commands; they do not run them
-            let fence = if t.contains("'\"\"\"'") || t.contains("\"'''\"") {
-                let bare = t.replace("'\"\"\"'", "").replace("\"'''\"", "");
-                bare.matches("\"\"\"").count() + bare.matches("'''").count()
-            } else {
-                t.matches("\"\"\"").count() + t.matches("'''").count()
-            };
-            let was_doc = doc;
-            if fence % 2 == 1 {
-                doc = !doc;
+        let mut hit = vec![false; code.lines.len()];
+        let mut at = 0;
+        for (start, end) in words_rx(words).spans(code.text) {
+            while at + 1 < code.lines.len() && code.lines[at + 1].0 <= start {
+                at += 1;
             }
-            if was_doc || fence > 0 || t.starts_with('#') || t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
-                continue;
+            match code.lines.get(at) {
+                Some((from, l, _)) if *from <= start && end <= from + l.len() => hit[at] = true,
+                // not inside a line as `lines()` gives it: ask that line itself
+                Some((_, l, _)) => hit[at] = hit[at] || words.iter().any(|w| l.contains(w)),
+                None => {}
             }
-            if words.iter().any(|w| l.contains(w)) {
+        }
+        for (i, (_, l, keep)) in code.lines.iter().enumerate() {
+            if *keep && hit[i] {
                 p.text.push_str(l);
                 p.text.push('\n');
                 p.lines.push(i + 1);
@@ -953,6 +971,44 @@ impl Picked {
         let idx = self.text[..pos].matches('\n').count();
         self.lines.get(idx).copied().unwrap_or(1)
     }
+}
+
+/// The lines of a program, each with where it starts in the text and whether it is code: comments
+/// and docstrings describe commands; they do not run them. Worked out once for all the word lists.
+struct Code<'a> {
+    text: &'a str,
+    lines: Vec<(usize, &'a str, bool)>,
+}
+
+impl<'a> Code<'a> {
+    fn of(text: &'a str) -> Code<'a> {
+        let base = text.as_ptr() as usize;
+        let mut lines = Vec::new();
+        let mut doc = false;
+        for l in text.lines() {
+            let t = l.trim_start();
+            let fence = if t.contains("'\"\"\"'") || t.contains("\"'''\"") {
+                let bare = t.replace("'\"\"\"'", "").replace("\"'''\"", "");
+                bare.matches("\"\"\"").count() + bare.matches("'''").count()
+            } else {
+                t.matches("\"\"\"").count() + t.matches("'''").count()
+            };
+            let was_doc = doc;
+            if fence % 2 == 1 {
+                doc = !doc;
+            }
+            let code = !(was_doc || fence > 0 || t.starts_with('#') || t.starts_with("//") || t.starts_with('*') || t.starts_with("/*"));
+            lines.push((l.as_ptr() as usize - base, l, code));
+        }
+        Code { text, lines }
+    }
+}
+
+/// One pattern that matches any of the words, as they are written.
+fn words_rx(words: &[&str]) -> Arc<crate::rx::Rx> {
+    static ALL: Shared<Vec<String>, Arc<crate::rx::Rx>> = Shared::new();
+    let key: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+    ALL.get_or(&key, || Arc::new(crate::rx::Rx::literals(words)))
 }
 
 fn has(text: &str, words: &[&str]) -> bool {
@@ -973,6 +1029,7 @@ fn own_summary_uncached(path: &Path) -> (Summary, Vec<PathBuf>) {
 
 /// What a piece of program text does: the code of a file, or code written inline in a workflow.
 fn summary_of_text(path: &Path, text: String) -> (Summary, Vec<PathBuf>) {
+    let _prof = crate::prof::phase("summary_of_text");
     let mut s = Summary::default();
     let path = path.to_path_buf();
     for m in rx!(r#"os\.environ(?:\.get\(|\[)\s*["'](\w+)["']|os\.getenv\(\s*["'](\w+)["']|process\.env\.(\w+)|process\.env\[\s*["'](\w+)["']"#)
@@ -998,10 +1055,11 @@ fn summary_of_text(path: &Path, text: String) -> (Summary, Vec<PathBuf>) {
     s.unsafe_flags = has(&text, &["dangerously-skip-permissions", "--yolo", "danger-full-access", "bypassPermissions", "dangerously-bypass"]);
 
     let names: Vec<&str> = NAMES.split('|').collect();
-    let cli_lines = Picked::of(&text, &names);
-    let sdk_lines = Picked::of(&text, &["claude", "agents"]);
-    let fw_lines = Picked::of(&text, FRAMEWORK_WORDS);
-    let model_lines = Picked::of(&text, MODEL_WORDS);
+    let code = Code::of(&text);
+    let cli_lines = Picked::from(&code, &names);
+    let sdk_lines = Picked::from(&code, &["claude", "agents"]);
+    let fw_lines = Picked::from(&code, FRAMEWORK_WORDS);
+    let model_lines = Picked::from(&code, MODEL_WORDS);
     let cli = rx!(&format!(
         concat!(
             r#"\[\s*["']({n})["']\s*(?:,\s*["'](?:-|exec\b|run\b)|\]\s*\+)"#, // ["claude", "-p", ...]
@@ -1114,7 +1172,7 @@ fn unnamed_agent(text: &str) -> Option<usize> {
 }
 
 pub fn summarize(path: &Path, index: &Index, seen: &mut Vec<PathBuf>) -> Summary {
-    let Ok(path) = std::fs::canonicalize(path) else { return Summary::default() };
+    let Some(path) = crate::cache::canonical(path) else { return Summary::default() };
     if seen.contains(&path) || seen.len() >= MAX_IMPORTS || !index.inside(&path) {
         return Summary::default();
     }
@@ -1178,6 +1236,7 @@ fn file_words(path: &Path) -> Arc<FileWords> {
 }
 
 fn file_words_uncached(path: &Path) -> Arc<FileWords> {
+    let _prof = crate::prof::phase("file_words");
     let text = read(path).unwrap_or_default();
     // each distinct word is copied once: most words in a script repeat many times
     let distinct: std::collections::HashSet<&str> = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
@@ -1192,11 +1251,19 @@ fn file_words_uncached(path: &Path) -> Arc<FileWords> {
 /// A variable or file it never names cannot change what reading it finds.
 struct Reach {
     files: Vec<Arc<FileWords>>,
+    /// Words asked about already: a script is asked about the same names on every call.
+    asked: std::sync::Mutex<HashMap<String, bool>>,
 }
 
 impl Reach {
     fn has(&self, word: &str) -> bool {
-        self.files.iter().any(|f| f.words.contains(word))
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(known) = asked.get(word) {
+            return *known;
+        }
+        let found = self.files.iter().any(|f| f.words.contains(word));
+        asked.insert(word.to_string(), found);
+        found
     }
 
     fn names(&self, key: &str) -> bool {
@@ -1220,6 +1287,7 @@ fn reach_of(path: &Path, index: &Index) -> Arc<Reach> {
 }
 
 fn reach_uncached(path: &Path, index: &Index) -> Arc<Reach> {
+    let _prof = crate::prof::phase("reach");
     let mut files = Vec::new();
     let mut done: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     done.insert(path.to_path_buf());
@@ -1235,11 +1303,20 @@ fn reach_uncached(path: &Path, index: &Index) -> Arc<Reach> {
         }
         files.push(fw);
     }
-    Arc::new(Reach { files })
+    Arc::new(Reach { files, asked: std::sync::Mutex::new(HashMap::new()) })
 }
 
 fn one_signature(ts: &[Taint]) -> String {
-    ts.iter().map(|t| format!("<{}|{}|{:?}|{:?}>", t.source, t.via_agent, t.guard, t.events)).collect()
+    let mut out = String::new();
+    for t in ts {
+        push_signature(&mut out, t);
+    }
+    out
+}
+
+fn push_signature(out: &mut String, t: &Taint) {
+    use std::fmt::Write;
+    let _ = write!(out, "<{}|{}|{:?}|{:?}>", t.source, t.via_agent, t.guard, t.events);
 }
 
 fn signature_in(map: &TMap, reach: Option<&Reach>) -> String {
@@ -1250,7 +1327,7 @@ fn signature_in(map: &TMap, reach: Option<&Reach>) -> String {
         }
         out.push_str(k);
         for t in ts {
-            out.push_str(&format!("<{}|{}|{:?}|{:?}>", t.source, t.via_agent, t.guard, t.events));
+            push_signature(&mut out, t);
         }
         out.push(';');
     }
@@ -1258,7 +1335,7 @@ fn signature_in(map: &TMap, reach: Option<&Reach>) -> String {
 }
 
 fn summary_of(path: &Path, index: &Index) -> Summary {
-    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = crate::cache::canonical(path).unwrap_or_else(|| path.to_path_buf());
     SUMMARIES.get_or(&key, || graded(summarize(path, index, &mut Vec::new())))
 }
 
@@ -1269,7 +1346,7 @@ static SUB_SUMMARIES: Shared<(PathBuf, String), Option<Summary>> = Shared::new()
 /// picks its work from a command word and `sub` is one of them; otherwise the whole file's.
 fn summary_for(path: &Path, index: &Index, sub: Option<&str>) -> Summary {
     let Some(sub) = sub else { return summary_of(path, index) };
-    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let key = crate::cache::canonical(path).unwrap_or_else(|| path.to_path_buf());
     // most programs take no command word at all: asked once per file, not once per argument
     let dispatches = DISPATCHES.get_or(&key, || {
         read(&key).map(|t| t.contains("sys.argv[1]") || t.contains("add_subparsers(") || t.contains("process.argv[2]")).unwrap_or(false)
@@ -1868,11 +1945,14 @@ fn only_subcommand(text: &str, sub: &str) -> Option<String> {
 
 /// A script as one of its subcommands sees it, worked out once.
 static PRUNED: Shared<(PathBuf, String), Option<std::sync::Arc<String>>> = Shared::new();
+/// A script as one of its subcommands sees it, with what reading it needs worked out, once.
+static PREPARED: Shared<(PathBuf, Option<String>), Arc<(String, shell::Prepared)>> = Shared::new();
 /// Scripts that branch on their first argument, found once per file.
 static BRANCHING: Shared<PathBuf, bool> = Shared::new();
 
 #[allow(clippy::too_many_arguments)]
 fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: &mut TMap, passed: &[Vec<Taint>], sub: Option<&str>, out: &mut Nested) {
+    let _prof = crate::prof::phase("shell_script");
     host.an.note_script(rel);
     // which subcommand, when the script is several programs in one file
     let sub = sub.filter(|s| rx!(r"^[A-Za-z][\w-]*$").is_match(s)).filter(|_| {
@@ -1969,11 +2049,17 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
             host.in_script = Some(rel.to_string());
             host.script_dir = path.parent().map(|p| p.to_path_buf());
             host.stack.push(path.to_path_buf());
-            let text = read(path).unwrap_or_default();
-            let text = match sub {
-                Some(sc) => PRUNED.get_or(&(path.to_path_buf(), sc.to_string()), || only_subcommand(&text, sc).map(std::sync::Arc::new)).map(|t| (*t).clone()).unwrap_or(text),
-                None => text,
-            };
+            // the script as this subcommand sees it, read and split into lines once
+            let prepared = PREPARED.get_or(&(path.to_path_buf(), sub.map(|s| s.to_string())), || {
+                let text = read(path).unwrap_or_default();
+                let text = match sub {
+                    Some(sc) => PRUNED.get_or(&(path.to_path_buf(), sc.to_string()), || only_subcommand(&text, sc).map(std::sync::Arc::new)).map(|t| (*t).clone()).unwrap_or(text),
+                    None => text,
+                };
+                let prep = shell::prepare(&text);
+                Arc::new((text, prep))
+            });
+            let (text, prep) = &*prepared;
             // only the files the script (or what it calls) can name go in: the rest cannot matter
             // to it, and hundreds of them would each be looked for on every line
             let mut named: TMap = OMap::new();
@@ -1984,7 +2070,7 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
                 named.insert(k.clone(), v.clone());
             }
             let before: Vec<(String, String)> = named.iter().map(|(k, v)| (k.clone(), one_signature(v))).collect();
-            let mut res = shell::analyze(&text, &|off| off + 1, &env, host, rel, &named);
+            let mut res = shell::analyze_prepared(text, prep, &|off| off + 1, &env, host, rel, &named);
             // keep only the files this run wrote or changed: the rest belong to this caller alone
             let mut wrote: TMap = OMap::new();
             for (k, v) in res.files.iter() {

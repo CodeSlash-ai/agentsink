@@ -13,16 +13,21 @@ enum Engine {
 }
 
 static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-thread_local! { static CACHES: std::cell::RefCell<Vec<Option<regex_automata::meta::Cache>>> = std::cell::RefCell::new(Vec::new()); }
+type Scratch = (regex_automata::meta::Cache, regex_automata::util::captures::Captures);
+thread_local! { static CACHES: std::cell::RefCell<Vec<Option<Scratch>>> = std::cell::RefCell::new(Vec::new()); }
 
-fn with_cache<R>(re: &Plain, id: usize, f: impl FnOnce(&mut regex_automata::meta::Cache) -> R) -> R {
+fn with_scratch<R>(re: &Plain, id: usize, f: impl FnOnce(&mut Scratch) -> R) -> R {
     CACHES.with(|c| {
         let mut all = c.borrow_mut();
         if all.len() <= id {
             all.resize_with(id + 1, || None);
         }
-        f(all[id].get_or_insert_with(|| re.create_cache()))
+        f(all[id].get_or_insert_with(|| (re.create_cache(), re.create_captures())))
     })
+}
+
+fn with_cache<R>(re: &Plain, id: usize, f: impl FnOnce(&mut regex_automata::meta::Cache) -> R) -> R {
+    with_scratch(re, id, |(cache, _)| f(cache))
 }
 
 pub struct Rx(Engine);
@@ -59,6 +64,7 @@ fn needs_backtracking(pat: &str) -> bool {
 
 impl Rx {
     pub fn new(pat: &str) -> Rx {
+        let _prof = crate::prof::phase("rx_compile");
         if !needs_backtracking(pat) {
             if let Ok(re) = Plain::new(pat) {
                 return Rx(Engine::Plain(re, NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
@@ -70,6 +76,12 @@ impl Rx {
             .build()
             .unwrap_or_else(|e| panic!("bad regex {pat}: {e}"));
         Rx(Engine::Fancy(re))
+    }
+    /// A pattern that matches any of the words as they are written: the same answer as asking
+    /// `text.contains(word)` of each word, in one pass over the text.
+    pub fn literals(words: &[&str]) -> Rx {
+        let alt: Vec<String> = words.iter().map(|w| w.chars().map(|c| if r"\.+*?()|[]{}^$#&-~".contains(c) { format!("\\{c}") } else { c.to_string() }).collect()).collect();
+        Rx::new(&alt.join("|"))
     }
     pub fn is_match(&self, text: &str) -> bool {
         match &self.0 {
@@ -86,14 +98,15 @@ impl Rx {
                 if pos > text.len() {
                     return None;
                 }
-                let mut caps = re.create_captures();
-                with_cache(re, *id, |cache| re.search_captures_with(cache, &Input::new(text).span(pos..text.len()), &mut caps));
-                let whole = caps.get_match()?;
-                Some(M {
-                    start: whole.start(),
-                    end: whole.end(),
-                    groups: (0..caps.group_len()).map(|i| caps.get_group(i).map(|g| (g.start, g.end))).collect(),
-                    text,
+                with_scratch(re, *id, |(cache, caps)| {
+                    re.search_captures_with(cache, &Input::new(text).span(pos..text.len()), caps);
+                    let whole = caps.get_match()?;
+                    Some(M {
+                        start: whole.start(),
+                        end: whole.end(),
+                        groups: (0..caps.group_len()).map(|i| caps.get_group(i).map(|g| (g.start, g.end))).collect(),
+                        text,
+                    })
                 })
             }
             Engine::Fancy(re) => {
@@ -120,6 +133,20 @@ impl Rx {
                 None => break,
             }
         }
+        out
+    }
+    /// Start and end of every match, as `find_all` finds them, without the groups.
+    pub fn spans(&self, text: &str) -> Vec<(usize, usize)> {
+        let Engine::Plain(re, id) = &self.0 else { return self.find_all(text).iter().map(|m| (m.start, m.end)).collect() };
+        let mut out = Vec::new();
+        let mut pos = 0;
+        with_cache(re, *id, |cache| {
+            while pos <= text.len() {
+                let Some(m) = re.search_with(cache, &Input::new(text).span(pos..text.len())) else { break };
+                pos = if m.end() > m.start() { m.end() } else { next_char(text, m.end()) };
+                out.push((m.start(), m.end()));
+            }
+        });
         out
     }
     pub fn replace_all(&self, text: &str, mut f: impl FnMut(&M) -> String) -> String {

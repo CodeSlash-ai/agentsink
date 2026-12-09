@@ -160,12 +160,15 @@ fn run(args: Vec<String>) -> i32 {
     } else {
         Vec::new()
     };
+    let report_t = agentsink::prof::phase("report");
     let out = match format.as_str() {
         "json" => report::as_json_with(&shown, &stats, &suggestions),
         "sarif" => report::as_sarif(&shown),
         "github" => report::as_github(&shown),
         _ => report::as_text_with(&shown, &stats, &suggestions),
     };
+    drop(report_t);
+    agentsink::prof::print();
     match output {
         Some(file) => {
             if let Err(e) = std::fs::write(&file, format!("{out}\n")) {

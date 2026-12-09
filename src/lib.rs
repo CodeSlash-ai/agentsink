@@ -14,6 +14,7 @@ pub mod gitlab;
 pub mod model;
 pub mod omap;
 pub mod pins;
+pub mod prof;
 pub mod report;
 pub mod scripts;
 pub mod shell;
@@ -66,9 +67,13 @@ pub const MAX_THREADS: usize = 16;
 pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Finding>) {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let root = opts.root.clone().unwrap_or_else(|| root_for(&path));
+    cache::forget_paths();
     let mut an = engine::Analyzer::new(&root, &opts.repos, opts.name.as_deref());
     an.follow_scripts = opts.follow_scripts;
-    let files = if path.is_file() { vec![path.clone()] } else { an.workflow_files() };
+    let files = {
+        let _t = prof::phase("discover");
+        if path.is_file() { vec![path.clone()] } else { an.workflow_files() }
+    };
     // --threads, else AGENTSINK_THREADS, else one per CPU this process may use (the count respects
     // cgroup limits and CPU affinity) up to MAX_THREADS; never more threads than files
     let asked = opts.threads.or_else(|| std::env::var("AGENTSINK_THREADS").ok().and_then(|v| v.parse::<usize>().ok())).filter(|n| *n > 0);
@@ -77,15 +82,30 @@ pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Findin
         .min(files.len());
     if files.len() < PARALLEL_FROM || threads < 2 {
         let count = files.len();
-        an.run(Some(files));
-        ci::scan(&an, &path, count);
+        {
+            let _t = prof::phase("analyse");
+            an.run(Some(files));
+        }
+        {
+            let _t = prof::phase("ci");
+            ci::scan(&an, &path, count);
+        }
+        let _t = prof::phase("sort_anchor");
         let mut findings = an.sorted_findings();
         baseline::set_anchors(&root, &mut findings);
         return (an, findings);
     }
     // Many workflow files: each thread analyses every n-th one with its own analyzer.
-    let called = an.called_workflows(&files);
-    let (files, called, root_ref) = (&files, &called, &root);
+    let called = {
+        let _t = prof::phase("called_workflows");
+        an.called_workflows(&files)
+    };
+    let analyse = prof::phase("analyse");
+    // the largest files first, so that no thread starts a long file when the others are done
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    let size = |i: &usize| std::fs::metadata(&files[*i]).map(|m| m.len()).unwrap_or(0);
+    order.sort_by_cached_key(|i| std::cmp::Reverse(size(i)));
+    let (files, called, root_ref, order) = (&files, &called, &root, &order);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let next = &next;
     let parts: Vec<_> = std::thread::scope(|s| {
@@ -97,8 +117,8 @@ pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Findin
                     // take the next file nobody has started: a thread that drew quick files does more of them
                     let _ = i;
                     loop {
-                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(file) = files.get(at) else { break };
+                        let Some(&at) = order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
+                        let file = &files[at];
                         part.run_part(std::slice::from_ref(file), called, at);
                     }
                     part.take()
@@ -107,11 +127,16 @@ pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Findin
             .collect();
         handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
+    drop(analyse);
     for (findings, unresolved, scanned, agent_steps) in parts {
         an.absorb(findings, unresolved, scanned, agent_steps);
     }
     // pipeline files of other CI systems (experimental), after the workflows
-    ci::scan(&an, &path, files.len());
+    {
+        let _t = prof::phase("ci");
+        ci::scan(&an, &path, files.len());
+    }
+    let _t = prof::phase("sort_anchor");
     let mut findings = an.sorted_findings();
     baseline::set_anchors(&root, &mut findings);
     (an, findings)

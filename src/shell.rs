@@ -91,7 +91,13 @@ pub(crate) fn logical_lines(script: &str) -> Vec<(usize, String)> {
             buf.push(' ');
             continue;
         }
-        let whole = format!("{buf}{raw}");
+        let whole = if buf.is_empty() {
+            raw.to_string()
+        } else {
+            let mut w = std::mem::take(&mut buf);
+            w.push_str(raw);
+            w
+        };
         // a jq or yq program in single quotes that runs on over the next lines is one command
         if open_program(&whole) {
             buf = whole;
@@ -425,10 +431,16 @@ impl Lookup {
         // name together say whether the set changed
         let last = &files.items[n - 1].0;
         if self.mark.0 != n || self.mark.1 != *last {
+            // names added at the end since the last look: only those need placing
+            let from = if self.mark.0 > 0 && n > self.mark.0 && files.items[self.mark.0 - 1].0 == self.mark.1 {
+                self.mark.0
+            } else {
+                self.by_word.clear();
+                self.always.clear();
+                0
+            };
             self.mark = (n, last.clone());
-            self.by_word.clear();
-            self.always.clear();
-            for (i, (name, _)) in files.items.iter().enumerate() {
+            for (i, (name, _)) in files.items.iter().enumerate().skip(from) {
                 match runs_of(name).max_by_key(|w| w.len()) {
                     Some(w) if !name.ends_with('/') => self.by_word.entry(w.to_string()).or_default().push(i),
                     _ => self.always.push(i),
@@ -483,6 +495,20 @@ fn line_taints(host: &mut dyn Host, text: &str, ln: usize, tv: &TMap, files: &TM
     (direct, via_var)
 }
 
+/// What reading a script works out before it knows what is tainted: its logical lines, the
+/// variables it names, whether it starts an agent with its checks off, and (when first needed)
+/// the variables its comparisons pin. A script file called from many places is read many times.
+pub struct Prepared {
+    lines: Vec<(usize, String)>,
+    names: Vec<String>,
+    unsafe_flags: bool,
+    pins: std::sync::OnceLock<Vec<Vec<(String, bool)>>>,
+}
+
+pub fn prepare(script: &str) -> Prepared {
+    Prepared { lines: logical_lines(script), names: var_names(script), unsafe_flags: specs::cli_unsafe(script), pins: std::sync::OnceLock::new() }
+}
+
 /// Follow tainted text through one script.
 ///
 /// `env`: tainted variables visible to the script. `line_of`: file line of the script's n-th line.
@@ -494,6 +520,20 @@ pub fn analyze(
     file: &str,
     files_in: &TMap,
 ) -> ScriptResult {
+    analyze_prepared(script, &prepare(script), line_of, env, host, file, files_in)
+}
+
+/// `analyze`, with what `prepare` found in the script.
+pub fn analyze_prepared(
+    script: &str,
+    prep: &Prepared,
+    line_of: &dyn Fn(usize) -> usize,
+    env: &TMap,
+    host: &mut dyn Host,
+    file: &str,
+    files_in: &TMap,
+) -> ScriptResult {
+    let _prof = crate::prof::phase("shell_analyze");
     let mut res = ScriptResult::default();
     let mut tv: TMap = OMap::new();
     for (k, v) in env.iter() {
@@ -502,21 +542,20 @@ pub fn analyze(
         }
     }
     let mut files: TMap = files_in.clone();
-    let lines = logical_lines(script);
+    let lines = &prep.lines;
     let mut look = Lookup::default();
     // Everything tainted the script mentions anywhere: the fallback input of an agent whose own
     // line shows no tainted text (prompt built in a heredoc, a file, or an earlier variable).
     let anywhere = {
         let direct = host.expr_taints(script, line_of(0));
         let empty: Vec<Taint> = Vec::new();
-        let names = var_names(script);
         let mut groups: Vec<&[Taint]> = vec![&direct];
-        for n in &names {
+        for n in &prep.names {
             groups.push(env.get(n).unwrap_or(&empty));
         }
         merge(groups)
     };
-    let unsafe_flags = specs::cli_unsafe(script);
+    let unsafe_flags = prep.unsafe_flags;
     // Text fetched at run time on the lines read so far.
     let mut fetched: Vec<Taint> = Vec::new();
 
@@ -533,7 +572,7 @@ pub fn analyze(
     let mut blocks: Vec<bool> = Vec::new();
     // variables the script has compared with a fixed list: no one's choice of text where that held
     // worked out only once some variable holds outside text: most scripts never get there
-    let mut pins: Option<Vec<Vec<(String, bool)>>> = None;
+    let mut pins: Option<&Vec<Vec<(String, bool)>>> = None;
 
     for (idx, (offset, text)) in lines.iter().enumerate() {
         let stripped = text.trim();
@@ -577,9 +616,9 @@ pub fn analyze(
         }
         let mut set_aside: Vec<(String, Vec<Taint>)> = Vec::new();
         if pins.is_none() && tv.values().any(|ts| !ts.is_empty()) {
-            pins = Some(crate::pins::pinned(&lines));
+            pins = Some(prep.pins.get_or_init(|| crate::pins::pinned(lines)));
         }
-        for (var, literal) in pins.as_ref().map(|p| &p[idx][..]).unwrap_or(&[]) {
+        for (var, literal) in pins.map(|p| &p[idx][..]).unwrap_or(&[]) {
             // a number or a hash carries no text, but whoever wrote it still picks which one a
             // command that writes is pointed at
             if !literal

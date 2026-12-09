@@ -227,7 +227,11 @@ pub fn load_shared(path: &Path) -> Option<std::rc::Rc<Y>> {
 }
 
 pub fn load(path: &Path) -> Option<Y> {
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = {
+        let _t = crate::prof::phase("yaml_read");
+        std::fs::read(path).ok()?
+    };
+    let _t = crate::prof::phase("yaml_parse");
     parse(&String::from_utf8_lossy(&bytes))
 }
 
