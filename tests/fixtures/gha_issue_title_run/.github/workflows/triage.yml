@@ -1,0 +1,16 @@
+name: Sort new tickets
+on:
+  issues:
+    types: [opened]
+permissions:
+  issues: write
+jobs:
+  sort:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tag by title
+        run: |
+          echo "New ticket: ${{ github.event.issue.title }}"
+          gh issue edit ${{ github.event.issue.number }} --add-label inbox
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -67,6 +67,8 @@ pub struct JobCtx {
     pub creds: Vec<String>,
     /// The workflow's and the job's `env:` as written, the job's over the workflow's.
     pub env_text: HashMap<String, String>,
+    /// The token can be exchanged for an OIDC identity token (`id-token: write`).
+    pub id_token: bool,
 }
 
 impl JobCtx {
@@ -129,6 +131,9 @@ pub struct Ctx {
     /// The workflow whose run logs this job reads, when it names one, and whether an outsider
     /// can start that workflow.
     pub run_logs: Option<(bool, String)>,
+    /// On `workflow_run`: whether a workflow it follows runs for pull requests (and so for a
+    /// fork's), `Some(false)` when every one it names is found and none does, None when unknown.
+    pub run_upstream: Option<bool>,
 }
 
 /// What changes as steps run.
@@ -151,6 +156,7 @@ struct Call {
     gated_author: BTreeSet<String>,
     /// A check in the calling job that the scanner could not fully read (see `Ctx.soft`).
     soft: Option<String>,
+    run_upstream: Option<bool>,
 }
 
 struct WfState {
@@ -186,6 +192,11 @@ pub struct Analyzer {
     stamped: Cell<(usize, usize)>,
     pub index: scripts::Index,
     pub follow_scripts: bool,
+    /// Units of text the GHA rules have looked at for the workflow in hand (see
+    /// `classic::WORK_BUDGET`); past the budget they stop looking.
+    pub classic_work: Cell<u64>,
+    /// What the GHA rules remember about each job whose steps are being read, innermost last.
+    classic_jobs: RefCell<Vec<crate::classic::JobState>>,
 }
 
 fn canon(p: &Path) -> PathBuf {
@@ -352,6 +363,8 @@ impl Analyzer {
             origin: Cell::new(0),
             index: scripts::Index::new(roots),
             follow_scripts: true,
+            classic_work: Cell::new(0),
+            classic_jobs: RefCell::new(Vec::new()),
         }
     }
 
@@ -420,6 +433,7 @@ impl Analyzer {
                 continue; // analysed through its callers, with their triggers and inputs
             }
             self.script_work.set(0);
+            self.classic_work.set(0);
             if f.to_string_lossy().ends_with(".lock.yml") {
                 if let Ok(text) = std::fs::read_to_string(f) {
                     let names: Vec<String> = triggers.iter().map(|(k, _)| k.to_string()).collect();
@@ -587,10 +601,11 @@ impl Analyzer {
         !verdicts.is_empty() && verdicts.iter().all(|v| *v)
     }
 
-    /// Workflows of this repository: display name, file name, and whether someone without write
-    /// access can start one (by opening an issue or a pull request, or commenting).
-    fn workflow_names(&self) -> std::sync::Arc<Vec<(String, String, bool)>> {
-        static NAMES: crate::cache::Shared<PathBuf, std::sync::Arc<Vec<(String, String, bool)>>> = crate::cache::Shared::new();
+    /// Workflows of this repository: display name, file name, whether someone without write
+    /// access can start one (by opening an issue or a pull request, or commenting), and whether a
+    /// pull request starts it.
+    fn workflow_names(&self) -> std::sync::Arc<Vec<(String, String, bool, bool)>> {
+        static NAMES: crate::cache::Shared<PathBuf, std::sync::Arc<Vec<(String, String, bool, bool)>>> = crate::cache::Shared::new();
         NAMES.get_or(&self.root, || {
             let mut out = Vec::new();
             for path in self.workflow_files() {
@@ -619,11 +634,36 @@ impl Analyzer {
                     "discussion", "discussion_comment", "workflow_run", "merge_group", "fork", "watch", "gollum", "check_run", "check_suite",
                 ];
                 let open = events.iter().any(|e| OPEN.contains(&e.as_str()));
+                let pr = events.iter().any(|e| matches!(e.as_str(), "pull_request" | "pull_request_target" | "pull_request_review" | "pull_request_review_comment"));
                 let file = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-                out.push((name, file, open));
+                out.push((name, file, open, pr));
             }
             std::sync::Arc::new(out)
         })
+    }
+
+    /// On `workflow_run`: does a workflow it follows run for pull requests? `Some(false)` only
+    /// when every workflow it names is found in this repository and none does; None when one is
+    /// not found (another repository, a pattern) or none is named.
+    fn run_upstream(&self, wf: &Y) -> Option<bool> {
+        let names: Vec<String> = match wf.get("on").get("workflow_run").get("workflows") {
+            Y::Seq(items, _) => items.iter().map(|x| x.text().trim().to_string()).collect(),
+            Y::Str(s) => vec![s.s.trim().to_string()],
+            _ => return None,
+        };
+        if names.is_empty() {
+            return None;
+        }
+        let known = self.workflow_names();
+        let mut all = true;
+        for n in &names {
+            match known.iter().find(|(name, file, _, _)| (!name.is_empty() && name == n) || file == n) {
+                Some((_, _, _, true)) => return Some(true),
+                Some(_) => {}
+                None => all = false,
+            }
+        }
+        all.then_some(false)
     }
 
     /// The workflow whose runs a job reads the logs of, when the job names it: `Some((open, name))`,
@@ -632,7 +672,7 @@ impl Analyzer {
         let names = self.workflow_names();
         // each way of naming a workflow, with the first workflow it names
         let mut by_piece: HashMap<&str, usize> = HashMap::new();
-        for (i, (name, file, _)) in names.iter().enumerate() {
+        for (i, (name, file, _, _)) in names.iter().enumerate() {
             let stem = file.strip_suffix(".yml").or(file.strip_suffix(".yaml"));
             for key in [Some(name.as_str()).filter(|n| !n.is_empty()), Some(file.as_str()), stem].into_iter().flatten() {
                 by_piece.entry(key).or_insert(i);
@@ -643,7 +683,7 @@ impl Analyzer {
             if piece.len() < 2 || piece.len() > 80 {
                 return None;
             }
-            by_piece.get(piece).map(|i| &names[*i]).map(|(name, file, open)| (*open, if name.is_empty() { file.clone() } else { name.clone() }))
+            by_piece.get(piece).map(|i| &names[*i]).map(|(name, file, open, _)| (*open, if name.is_empty() { file.clone() } else { name.clone() }))
         };
         // the command says which workflow: `--workflow X`, `-w X`, `workflows/<file>/runs`
         let mut said = false;
@@ -1290,9 +1330,10 @@ impl Analyzer {
         self.mark_scanned(&file);
         let own = triggers_of(wf);
         let is_call = call.is_some();
-        let (triggers, guard, gated, gated_author, inputs, call_secrets, call_soft) = match call {
-            Some(c) => (c.triggers, c.guard, c.gated, c.gated_author, c.inputs, Some(c.secrets), c.soft),
-            None => (own, None, BTreeSet::new(), BTreeSet::new(), OMap::new(), None, None),
+        let own_upstream = if own.contains("workflow_run") { self.run_upstream(wf) } else { None };
+        let (triggers, guard, gated, gated_author, inputs, call_secrets, call_soft, run_upstream) = match call {
+            Some(c) => (c.triggers, c.guard, c.gated, c.gated_author, c.inputs, Some(c.secrets), c.soft, c.run_upstream),
+            None => (own, None, BTreeSet::new(), BTreeSet::new(), OMap::new(), None, None, own_upstream),
         };
         let unknown = !is_call && !triggers.is_empty() && triggers.iter().all(|(k, _)| k == "workflow_call");
         let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new(), checkers: BTreeSet::new(), job_soft: HashMap::new(), job_if: HashMap::new(), artifacts: Vec::new() };
@@ -1317,6 +1358,7 @@ impl Analyzer {
             needs_label: None,
             sticky_label: None,
             run_logs: None,
+            run_upstream,
         };
         let mut wf_level = Level::default();
         self.env_into(wf.get("env"), &base, &Level::default(), &mut wf_level.env, &None);
@@ -1433,7 +1475,15 @@ impl Analyzer {
             .filter_map(|l| l.as_map())
             .flat_map(|m| m.iter().map(|(k, v)| (k.to_string(), v.text().to_string())))
             .collect();
-        let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone(), text: strings.join("\n"), consts, creds, env_text };
+        let id_token = {
+            let p = job.as_map().and_then(|m| m.get("permissions")).or_else(|| wf.as_map().and_then(|m| m.get("permissions")));
+            match p {
+                Some(Y::Str(s)) => s.s == "write-all",
+                Some(p @ Y::Map(_)) => p.get("id-token").text() == "write",
+                _ => false,
+            }
+        };
+        let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone(), text: strings.join("\n"), consts, creds, env_text, id_token };
         // run logs the job reads, or sends an agent to read: which workflow's? Its name is looked
         // for where a name can stand: the command, a variable, a matrix value, the prompt (not in
         // the names of steps, which can say anything)
@@ -1614,6 +1664,7 @@ impl Analyzer {
                 gated: cx.gated.clone(),
                 gated_author: cx.gated_author.clone(),
                 soft: cx.soft.clone(),
+                run_upstream: cx.run_upstream,
             };
             let outs = self.workflow(&target, &callee, Some(call), depth + 1);
             if !outs.is_empty() {
@@ -1665,7 +1716,9 @@ impl Analyzer {
                 }
             }
         }
+        self.classic_jobs.borrow_mut().push(crate::classic::JobState::default());
         self.steps(job.get("steps"), &cx, &mut lv, &mut files, &jc, depth);
+        self.classic_jobs.borrow_mut().pop();
         for step in job.get("steps").as_seq().map(|v| &v[..]).unwrap_or(&[]) {
             if !step.get("uses").text().to_lowercase().starts_with("actions/upload-artifact") {
                 continue;
@@ -1929,7 +1982,10 @@ impl Analyzer {
         };
         let first_line = [st.get("uses").line(), st.get("run").line(), st.line()].into_iter().find(|l| *l > 0).unwrap_or(0);
         self.summons(st, cx, &guard, first_line);
-        if let Some(t) = self.untrusted_checkout(st, cx, jc, &guard, first_line) {
+        let checkout = self.untrusted_checkout(st, cx, jc, &guard, first_line);
+        let artifact = self.untrusted_artifact(st, cx, &guard, first_line);
+        self.classic_step(st, cx, jc, &guard, checkout.as_ref(), artifact.as_ref(), first_line);
+        if let Some(t) = checkout {
             let sub = st.get("with").get("path").text().trim_matches(|c| c == '.' || c == '/');
             if sub.is_empty() || sub.contains('$') {
                 files.remove(SUBDIR);
@@ -1938,7 +1994,7 @@ impl Analyzer {
             }
             files.insert(WORKSPACE, vec![t]);
         }
-        if let Some(t) = self.untrusted_artifact(st, cx, &guard, first_line) {
+        if let Some(t) = artifact {
             // the folder it was unpacked into, for steps that read single files out of it
             let dir = st.get("with").get("path").text().trim_start_matches("./").trim_end_matches('/').to_string();
             if !dir.is_empty() && !dir.contains('$') && dir != "." {
@@ -1984,6 +2040,18 @@ impl Analyzer {
         let uses = st.get("uses").text();
         let ln = [st.get("uses").line(), st.get("run").line(), st.line()].into_iter().find(|l| *l > 0).unwrap_or(0);
 
+        let ul = uses.to_lowercase();
+        if ul.starts_with("actions/github-script") {
+            if let Some(script) = with.and_then(|m| m.get("script")) {
+                self.classic_paste(script, "//", "the JavaScript of actions/github-script", st, cx, lv, jc, &guard);
+            }
+        } else if let Some((action, input, comment)) = crate::classic::CODE_INPUTS.iter().find(|(a, _, _)| ul.starts_with(&format!("{a}@"))) {
+            if let Some((key, v)) = with.and_then(|m| m.iter().find(|(k, _)| k.to_lowercase() == *input)) {
+                self.classic_paste(v, comment, &format!("the `{key}` input of {action}, which it runs as a script"), st, cx, lv, jc, &guard);
+            }
+        } else if uses.is_empty() && st.get("run").is_str() {
+            self.classic_paste(st.get("run"), "#", "the script of this `run:` step", st, cx, lv, jc, &guard);
+        }
         if !uses.is_empty() {
             if let Some(spec) = specs::match_action(uses) {
                 self.agent_action(spec, with, &sid, &step_env, cx, lv, files, jc, &guard, ln);
@@ -2357,6 +2425,7 @@ impl Analyzer {
         for sink in &res.sinks {
             self.report_sink(sink.kind, &sink.detail, &sink.taints, cx, jc, sink.file.as_deref().unwrap_or(&cx.file), sink.line);
         }
+        self.classic_env(run, &res.sinks, cx, jc);
         if !sid.is_empty() && !res.outputs.is_empty() {
             let mut outs: TMap = OMap::new();
             for (k, v) in res.outputs.iter() {
@@ -2961,4 +3030,384 @@ fn plain_commands(run: &str) -> bool {
             Some(w) => KNOWN.contains(&w) || w.ends_with(')') || w.starts_with('#'),
         }
     })
+}
+
+/// The GHA rules (`classic.rs`): flaws with no AI agent in them, found with the same sources,
+/// gates and grading as the agent rules.
+impl Analyzer {
+    /// Charge `n` units of the GHA rules' work for this workflow file; false once it is spent.
+    fn classic_spend(&self, n: usize) -> bool {
+        let before = self.classic_work.get();
+        let used = before.saturating_add(n as u64);
+        self.classic_work.set(used);
+        if used <= crate::classic::WORK_BUDGET {
+            return true;
+        }
+        if before <= crate::classic::WORK_BUDGET {
+            let file = self.files_scanned.borrow().last().cloned().unwrap_or_default();
+            self.unresolved.borrow_mut().insert(format!("the rest of {file} for the GHA rules, past their work budget"));
+        }
+        false
+    }
+
+    /// How bad it is to run an outsider's code in this job: high with a secret, a write token or
+    /// an OIDC token, or with no `permissions:` block (the default may be write); medium with a
+    /// read-only token and nothing else.
+    fn classic_power(&self, jc: &JobCtx) -> (&'static str, Vec<String>) {
+        let mut notes = jc.notes();
+        if jc.id_token {
+            notes.push("The job can ask for an OIDC identity token (`id-token: write`), which cloud accounts and registries may trust.".to_string());
+        }
+        if !jc.writes.is_empty() || !jc.secrets.is_empty() || jc.id_token {
+            ("high", notes)
+        } else if jc.implicit_perms {
+            notes.push("With no `permissions:` block the token gets the repository's default access: write for repositories set up before February 2023 unless changed, read-only since. Rated as write; check the setting.".to_string());
+            ("high", notes)
+        } else {
+            notes.push("The token is read-only and the job holds no secrets; code run here can still poison the Actions cache and act as the workflow.".to_string());
+            ("medium", notes)
+        }
+    }
+
+    /// Report a GHA finding through the agent rules' grading. On `workflow_run`, text and files
+    /// of the triggering run count only when that run can come from a pull request.
+    #[allow(clippy::too_many_arguments)]
+    fn classic_report(&self, rule: &'static str, title: &str, message: String, taints: Vec<Taint>, cx: &Ctx, jc: &JobCtx, ln: usize, fix: &str, shift: i32, extra: Vec<String>) {
+        let (mut base, mut notes) = self.classic_power(jc);
+        let from_run = |t: &Taint| !t.events.is_empty() && t.events.iter().all(|e| e == "workflow_run");
+        let taints: Vec<Taint> = taints.into_iter().filter(|t| !(from_run(t) && cx.run_upstream == Some(false))).collect();
+        if taints.is_empty() || ln == 0 {
+            return;
+        }
+        if taints.iter().all(from_run) && cx.run_upstream.is_none() {
+            base = sev_shift(base, -1);
+            notes.push("The workflow it follows was not found in this repository (or is named by a pattern), so whether a fork's pull request can start it is not known.".to_string());
+        }
+        base = sev_shift(base, shift);
+        notes.extend(extra);
+        self.report(rule, base, title, message, &taints, cx, &cx.file, ln, fix, notes, "high");
+    }
+
+    /// Does `env.NAME` hold only the result of a test (`${{ contains(...) }}`, a comparison)?
+    fn env_is_test(&self, name: &str, st: &Y, jc: &JobCtx) -> bool {
+        let own = st.get("env").as_map().and_then(|m| m.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.text().to_string()));
+        let def = own.or_else(|| jc.env_text.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()));
+        let Some(def) = def else { return false };
+        let exprs = expr::expressions(&def);
+        !exprs.is_empty() && exprs.iter().all(|(_, b)| crate::classic::value_refs(b).is_empty())
+    }
+
+    /// GHA001 (and GHA003 for an artifact's contents): text an outsider controls pasted by
+    /// `${{ }}` into code. One finding per step and rule.
+    #[allow(clippy::too_many_arguments)]
+    fn classic_paste(&self, code: &Y, comment: &str, what: &str, st: &Y, cx: &Ctx, lv: &Level, jc: &JobCtx, guard: &Option<String>) {
+        let Some(y) = code.as_ystr() else { return };
+        let s = &y.s;
+        if !s.contains("${{") || !self.classic_spend(s.len()) {
+            return;
+        }
+        let shut = crate::classic::shut_lines(s, comment);
+        let (art_outs, api_outs) = self
+            .classic_jobs
+            .borrow()
+            .last()
+            .map(|j| (j.art_outputs.clone(), j.api_outputs.clone()))
+            .unwrap_or_default();
+        let (mut paste, mut art): (Vec<Taint>, Vec<Taint>) = (Vec::new(), Vec::new());
+        let (mut paste_ln, mut art_ln) = (0, 0);
+        let (mut idx, mut last) = (0usize, 0usize);
+        for (off, body) in expr::expressions(s) {
+            idx += s[last..off].matches('\n').count();
+            last = off;
+            let ln = y.line_of(idx);
+            let quiet = shut.get(idx).copied().unwrap_or(false);
+            for (r, json) in crate::classic::value_refs(body) {
+                if let Some(name) = r.strip_prefix("env.") {
+                    if self.env_is_test(name, st, jc) {
+                        continue;
+                    }
+                }
+                let mut ts = guarded(self.ref_taints(&r, cx, lv, ln), guard);
+                if let Some(rest) = r.strip_prefix("steps.") {
+                    let mut parts = rest.split('.');
+                    let (id, kind, out) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                    if kind == "outputs" {
+                        ts.extend(art_outs.iter().filter(|(i, _)| i == id).map(|(_, t)| t.clone()));
+                        ts.extend(api_outs.iter().filter(|(i, o, _)| i == id && o == out).map(|(_, _, t)| t.clone()));
+                    }
+                }
+                for t in ts {
+                    if t.via_agent {
+                        continue;
+                    }
+                    let artifact = t.source == ARTIFACT;
+                    if !artifact && !crate::classic::outsider_source(&t.source) {
+                        continue;
+                    }
+                    if quiet && (json || crate::classic::single_line(&t.source)) {
+                        continue;
+                    }
+                    let t = t.then(format!("pasted by ${{{{ }}}} into {what}"), &cx.file, ln);
+                    if artifact {
+                        art_ln = if art_ln == 0 { ln } else { art_ln };
+                        art.push(t);
+                    } else {
+                        paste_ln = if paste_ln == 0 { ln } else { paste_ln };
+                        paste.push(t);
+                    }
+                }
+            }
+        }
+        if !paste.is_empty() {
+            let ts = merge([&paste[..]]);
+            let msg = format!("Text an outsider controls is pasted by ${{{{ }}}} into {what}, where it is read as code: whoever writes it can run commands in this job.");
+            self.classic_report("GHA001", crate::classic::TITLE_PASTE, msg, ts, cx, jc, paste_ln, crate::classic::FIX_PASTE, 0, Vec::new());
+        }
+        if !art.is_empty() {
+            let ts = merge([&art[..]]);
+            let msg = format!("What an artifact of the triggering run holds is pasted by ${{{{ }}}} into {what}, where it is read as code.");
+            self.classic_report("GHA003", crate::classic::TITLE_ARTIFACT, msg, ts, cx, jc, art_ln, crate::classic::FIX_ARTIFACT, 0, Vec::new());
+        }
+    }
+
+    /// GHA004 (GHA003 for an artifact's contents): text that can hold a newline written to
+    /// `$GITHUB_ENV` through a shell variable or a file, where a second line sets another
+    /// variable (`BASH_ENV`, `NODE_OPTIONS`) for every later step. A paste by `${{ }}` on the
+    /// same line is GHA001's.
+    fn classic_env(&self, run: &crate::yaml::YStr, sinks: &[shell::Sink], cx: &Ctx, jc: &JobCtx) {
+        let mut lines: Option<Vec<&str>> = None;
+        let (mut env, mut art): (Vec<Taint>, Vec<Taint>) = (Vec::new(), Vec::new());
+        let (mut env_ln, mut art_ln) = (0, 0);
+        for sink in sinks.iter().filter(|s| s.kind == "env-injection" && s.file.is_none()) {
+            let ts: Vec<&Taint> = sink
+                .taints
+                .iter()
+                .filter(|t| !t.via_agent && (t.source == ARTIFACT || (crate::classic::outsider_source(&t.source) && !crate::classic::single_line(&t.source))))
+                .collect();
+            if ts.is_empty() {
+                continue;
+            }
+            if lines.is_none() {
+                if !self.classic_spend(run.s.len()) || rx!(r#"<<\s*['"]?\$"#).is_match(&run.s) {
+                    return; // past the budget, or a delimiter nobody can guess
+                }
+                lines = Some(run.s.split('\n').collect());
+            }
+            let idx = sink.line.saturating_sub(run.line + usize::from(run.block));
+            let text = lines.as_ref().and_then(|l| l.get(idx)).copied().unwrap_or("");
+            if text.contains("${{") || rx!(r"\btr\s+-d\b|\bjq\s+(?:-\w+\s+)*-c\b|--compact-output|\bbase64\b|\bhead\s+-(?:n\s*)?1\b").is_match(text) {
+                continue;
+            }
+            for t in ts {
+                let t = t.then("written to $GITHUB_ENV, where a second line sets any variable for the later steps", &cx.file, sink.line);
+                if t.source == ARTIFACT {
+                    art_ln = if art_ln == 0 { sink.line } else { art_ln };
+                    art.push(t);
+                } else {
+                    env_ln = if env_ln == 0 { sink.line } else { env_ln };
+                    env.push(t);
+                }
+            }
+        }
+        if !env.is_empty() {
+            let msg = "Text an outsider controls, which can hold a newline, is written to $GITHUB_ENV: a line of its own (`BASH_ENV=...`, `NODE_OPTIONS=...`) sets a variable that runs code in every later step.".to_string();
+            self.classic_report("GHA004", crate::classic::TITLE_ENV, msg, merge([&env[..]]), cx, jc, env_ln, crate::classic::FIX_ENV, 0, Vec::new());
+        }
+        if !art.is_empty() {
+            let msg = "What an artifact of the triggering run holds is written to $GITHUB_ENV: a line of its own (`BASH_ENV=...`, `NODE_OPTIONS=...`) sets a variable that runs code in every later step.".to_string();
+            self.classic_report("GHA003", crate::classic::TITLE_ARTIFACT, msg, merge([&art[..]]), cx, jc, art_ln, crate::classic::FIX_ARTIFACT, 0, Vec::new());
+        }
+    }
+
+    /// GHA002 and GHA003 by step: what the step runs out of the workspace, given what earlier
+    /// steps of the job put there, then what this step puts there.
+    #[allow(clippy::too_many_arguments)]
+    fn classic_step(&self, st: &Y, cx: &Ctx, jc: &JobCtx, guard: &Option<String>, checkout: Option<&Taint>, artifact: Option<&Taint>, ln: usize) {
+        if self.classic_jobs.borrow().is_empty() || ln == 0 {
+            return;
+        }
+        let uses = st.get("uses").text().to_lowercase();
+        let run = st.get("run").text();
+        if !self.classic_spend(run.len() + 64) {
+            return;
+        }
+        let wd = {
+            let w = st.get("working-directory").text();
+            if w.is_empty() { st.get("with").get("working-directory").text() } else { w }
+        }
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string();
+        let sid = st.get("id").text().to_lowercase();
+        let lines = if run.is_empty() { Vec::new() } else { crate::classic::command_lines(run) };
+        let ystr = st.get("run").as_ystr();
+        let line_at = |i: usize| ystr.map(|y| y.line_of(i)).unwrap_or(ln);
+        // a run step that itself checks the pull request out: only what comes after that counts
+        let from_idx = if checkout.is_some() && !run.is_empty() {
+            lines.iter().position(|(_, l)| l.contains("checkout") || l.contains("FETCH_HEAD") || l.contains("git fetch")).map(|p| p + 1).unwrap_or(lines.len())
+        } else {
+            0
+        };
+        // what the step runs: (command, line), for the workspace's root and for a folder
+        let runs_in = |dir: Option<&str>| -> Option<(String, usize)> {
+            let dir = dir.filter(|d| !(wd == *d || wd.starts_with(&format!("{d}/"))));
+            for (i, l) in lines.iter().skip(from_idx) {
+                if let Some(cmd) = crate::classic::runs_workspace_code(l, dir) {
+                    return Some((format!("`{cmd}`"), line_at(*i)));
+                }
+            }
+            if uses.starts_with("./") {
+                let inside = match dir {
+                    None => true,
+                    Some(d) => uses.trim_start_matches("./").starts_with(&format!("{d}/")),
+                };
+                if inside {
+                    return Some((format!("the local action `{}`", st.get("uses").text()), ln));
+                }
+            }
+            let runner = ["bahmutov/npm-install@", "cypress-io/github-action@", "pre-commit/action@", "borales/actions-yarn@"];
+            if dir.is_none() && runner.iter().any(|a| uses.starts_with(a)) {
+                return Some((format!("`{}`", st.get("uses").text().split('@').next().unwrap_or("")), ln));
+            }
+            None
+        };
+        let state = self.classic_jobs.borrow().last().map(|j| (j.tree.clone(), j.art_root.clone(), j.art_dirs.clone(), j.pwn_reported, j.art_run_reported)).unwrap();
+        let (tree, art_root, art_dirs, pwn_done, art_done) = state;
+        let tree = tree.or_else(|| checkout.map(|t| (t.clone(), None)).filter(|_| !run.is_empty()));
+        if let (Some((t, dir)), false) = (&tree, pwn_done) {
+            if let Some((cmd, at)) = runs_in(dir.as_deref()) {
+                let mut t = t.clone();
+                t.source = "code of the pull request's branch".to_string();
+                let (mut shift, mut extra) = (0, Vec::new());
+                if !t.events.is_empty() && t.events.is_subset(&cx.gated) {
+                    shift = -1;
+                    extra.push("Runs only when a trusted person comments, reviews or labels; the code it then runs is still the pull request author's, and may change after that person looked.".to_string());
+                }
+                let msg = format!("{cmd} runs code from the pull request's checkout (its scripts, build files or configuration) in a job that holds the base repository's token and secrets.");
+                self.classic_report("GHA002", crate::classic::TITLE_PWN, msg, vec![t], cx, jc, at, crate::classic::FIX_PWN, shift, extra);
+                self.classic_jobs.borrow_mut().last_mut().unwrap().pwn_reported = true;
+            }
+        }
+        if !art_done {
+            let mut hit: Option<(Taint, String, usize)> = None;
+            if let Some(t) = &art_root {
+                if let Some((cmd, at)) = runs_in(None) {
+                    hit = Some((t.clone(), format!("{cmd} runs code from the workspace that the artifact was unpacked over"), at));
+                }
+            }
+            for (d, t) in &art_dirs {
+                if hit.is_some() {
+                    break;
+                }
+                if let Some((cmd, at)) = runs_in(Some(d)) {
+                    hit = Some((t.clone(), format!("{cmd} runs what the artifact unpacked into `{d}` holds"), at));
+                }
+            }
+            if let Some((t, what, at)) = hit {
+                let msg = format!("{what}: the run that made it can be a fork's pull request, and this job holds the base repository's token and secrets.");
+                self.classic_report("GHA003", crate::classic::TITLE_ARTIFACT, msg, vec![t], cx, jc, at, crate::classic::FIX_ARTIFACT, 0, Vec::new());
+                self.classic_jobs.borrow_mut().last_mut().unwrap().art_run_reported = true;
+            }
+        }
+        // a file of an artifact unpacked at the root, read into $GITHUB_ENV or a step output
+        if let Some(t) = &art_root {
+            for (i, l) in &lines {
+                let reads = rx!(r#"\$\(\s*(?:cat\s+|<\s*)['"]?\.?/?[\w.-]+['"]?\s*\)|\bcat\s+['"]?\.?/?[\w][\w.-]*['"]?\s*>>"#).is_match(l);
+                if !reads {
+                    continue;
+                }
+                let at = line_at(*i);
+                if l.contains("GITHUB_ENV") {
+                    let t = t.then("read from a file of the artifact and written to $GITHUB_ENV, where a second line sets any variable for the later steps", &cx.file, at);
+                    let msg = "What an artifact of the triggering run holds is written to $GITHUB_ENV: a line of its own (`BASH_ENV=...`, `NODE_OPTIONS=...`) sets a variable that runs code in every later step.".to_string();
+                    self.classic_report("GHA003", crate::classic::TITLE_ARTIFACT, msg, vec![t], cx, jc, at, crate::classic::FIX_ARTIFACT, 0, Vec::new());
+                    break;
+                }
+                if l.contains("GITHUB_OUTPUT") && !sid.is_empty() {
+                    let t = t.then(format!("read from a file of the artifact into an output of step `{sid}`"), &cx.file, at);
+                    self.classic_jobs.borrow_mut().last_mut().unwrap().art_outputs.push((sid.clone(), t));
+                    break;
+                }
+            }
+        }
+        // what this step puts in the workspace
+        let mut jobs = self.classic_jobs.borrow_mut();
+        let state = jobs.last_mut().unwrap();
+        if let Some(t) = checkout {
+            let path = st.get("with").get("path").text().trim().trim_start_matches("./").trim_end_matches('/').to_string();
+            let dir = if path.is_empty() || path == "." || path.contains('$') { None } else { Some(path) };
+            state.tree = Some((t.clone(), dir));
+        } else if uses.starts_with("actions/checkout") {
+            let path = st.get("with").get("path").text().trim().trim_start_matches("./").trim_end_matches('/');
+            if path.is_empty() || path == "." {
+                // the repository's own files at the root: what was there before is gone
+                state.tree = None;
+                state.art_root = None;
+            }
+        }
+        let artifact = artifact.cloned().or_else(|| {
+            // a script that downloads the triggering run's artifacts itself, as a zip to unpack
+            let script = st.get("with").get("script").text();
+            (uses.starts_with("actions/github-script") && script.contains("downloadArtifact") && script.contains("workflow_run"))
+                .then(|| {
+                    let text = "a script downloads the artifacts of the run that triggered this workflow, which a fork's pull request can start".to_string();
+                    let mut t = self.event_taint(ARTIFACT, text, cx, guard, &cx.file, ln)?;
+                    t.events.retain(|e| e == "workflow_run");
+                    (!t.events.is_empty()).then_some(t)
+                })
+                .flatten()
+                .map(|t| {
+                    state.art_zip = Some(t.clone());
+                    t
+                })
+                .filter(|_| false)
+        });
+        if let Some(t) = artifact {
+            let dir = if uses.is_empty() {
+                rx!(r"\s(?:-D|--dir)[= ]+['\x22]?([\w./-]+)").find(run).and_then(|m| m.get(1).map(|s| s.to_string())).unwrap_or_default()
+            } else {
+                st.get("with").get("path").text().trim().to_string()
+            };
+            let dir = artifact_path(&dir);
+            if dir.is_empty() || dir == "." {
+                state.art_root = Some(t);
+            } else if !dir.contains('$') {
+                state.art_dirs.push((dir, t));
+            }
+        }
+        if let (Some(t), true) = (state.art_zip.clone(), run.contains("unzip")) {
+            if let Some(m) = rx!(r"\bunzip\b[^\n;&|]*").find(run) {
+                let cmd = m.as_str();
+                match rx!(r"\s-d\s+['\x22]?([\w./${}-]+)").find(cmd).and_then(|d| d.get(1).map(artifact_path)) {
+                    Some(d) if !d.is_empty() && d != "." && !d.contains('$') => state.art_dirs.push((d, t)),
+                    Some(d) if d.contains('$') => {}
+                    _ => state.art_root = Some(t),
+                }
+            }
+        }
+        // a pull request or issue read back through the API, and a field its author wrote set as an output
+        let script = st.get("with").get("script").text();
+        if uses.starts_with("actions/github-script") && !sid.is_empty() && rx!(r"\b(?:pulls|issues)\.get\b").is_match(script) {
+            let mut fetched: Option<Vec<Taint>> = None;
+            for m in rx!(r#"core\.setOutput\(\s*['"]([\w-]+)['"]\s*,([^\n]*)"#).find_all(script) {
+                let arg = m.get(2).unwrap_or("");
+                if !rx!(r"\.head\.(?:ref|label)\b|\.title\b|\.body\b").is_match(arg) || rx!(r"\.length\b|\.includes\(|\.test\(|===?|!==?").is_match(arg) {
+                    continue;
+                }
+                let ts = fetched.get_or_insert_with(|| {
+                    let mut ts = self.fetched_taints("gh pr view 0 --json body", ln, cx, &Level::default(), guard, &cx.file);
+                    for t in ts.iter_mut() {
+                        if let Some(h) = t.hops.first_mut() {
+                            h.text = "actions/github-script reads the pull request or issue back through the API: fields its author wrote".to_string();
+                        }
+                    }
+                    ts
+                });
+                let name = m.get(1).unwrap_or("").to_lowercase();
+                for t in ts.iter() {
+                    state.api_outputs.push((sid.clone(), name.clone(), t.then(format!("set as step output `{name}`"), &cx.file, ln)));
+                }
+            }
+        }
+    }
 }

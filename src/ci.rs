@@ -256,6 +256,7 @@ pub fn run_script(
         needs_label: None,
         sticky_label: None,
         run_logs: None,
+        run_upstream: None,
     };
     let (lv, guard) = (Level::default(), None);
     an.script_work.set(0);

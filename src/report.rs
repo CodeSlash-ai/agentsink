@@ -22,6 +22,30 @@ pub const RULES: [(&str, &str, &str); 3] = [
     ),
 ];
 
+/// The GHA rules: classic flaws of a workflow, with no AI agent in them.
+pub const CLASSIC_RULES: [(&str, &str, &str); 4] = [
+    (
+        "GHA001",
+        crate::classic::TITLE_PASTE,
+        "Text an outsider controls (a title, a body, a branch name, a comment) is pasted by ${{ }} into a `run:` script, the JavaScript of actions/github-script or another action's script, where it is read as code.",
+    ),
+    (
+        "GHA002",
+        crate::classic::TITLE_PWN,
+        "On pull_request_target, issue_comment or workflow_run, a job checks out a pull request's code and then installs, builds, tests or runs it while holding the base repository's token or secrets.",
+    ),
+    (
+        "GHA003",
+        crate::classic::TITLE_ARTIFACT,
+        "A workflow_run job downloads artifacts of a run a fork's pull request can start and runs them, unpacks them over code it runs, or reads them into code or $GITHUB_ENV.",
+    ),
+    (
+        "GHA004",
+        crate::classic::TITLE_ENV,
+        "Text an outsider controls that can hold a newline is written to $GITHUB_ENV, where an extra line sets a variable such as BASH_ENV or NODE_OPTIONS for every later step.",
+    ),
+];
+
 pub struct Stats {
     pub files: usize,
     pub agent_steps: usize,
@@ -223,6 +247,10 @@ pub fn as_sarif(findings: &[Finding]) -> String {
             json!({"id": id, "name": id, "shortDescription": {"text": t}, "fullDescription": {"text": d},
                    "help": {"text": d}, "properties": {"tags": ["security", "ai-agent", "github-actions"]}})
         })
+        .chain(CLASSIC_RULES.iter().map(|(id, t, d)| {
+            json!({"id": id, "name": id, "shortDescription": {"text": t}, "fullDescription": {"text": d},
+                   "help": {"text": d}, "properties": {"tags": ["security", "github-actions"]}})
+        }))
         .collect();
     let v = json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",

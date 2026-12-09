@@ -27,12 +27,12 @@ CASES = os.path.join(HERE, "cases.json")
 # need --repo-map and are tested separately (the CROSS list in tests/fixtures.rs).
 NOT_CASES = {"p2s_cross_repo", "_shared_org_repo"}
 
-PATH_RULE = re.compile(r"^AWI0\d\d$")
+PATH_RULE = re.compile(r"^(?:AWI|GHA)0\d\d$")
 
 
 def label_of(entry):
     """vulnerable: the scan must fail at high. reportable: a path rule is expected, below high.
-    safe: no path rule (AWI0xx) is expected. Configuration notes (AWI1xx) do not count."""
+    safe: no path rule (AWI0xx, GHA0xx) is expected. Configuration notes (AWI1xx) do not count."""
     if entry.get("vulnerable") is True:
         return "vulnerable"
     if any(PATH_RULE.match(r) for r in entry.get("rules", [])):

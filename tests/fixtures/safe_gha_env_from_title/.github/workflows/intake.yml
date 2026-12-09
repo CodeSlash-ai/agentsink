@@ -1,0 +1,14 @@
+name: Intake form
+on:
+  issues:
+    types: [opened]
+permissions:
+  issues: write
+jobs:
+  intake:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          FORM_TITLE: ${{ github.event.issue.title }}
+        run: echo "FORM_TITLE=$FORM_TITLE" >> "$GITHUB_ENV"
+      - run: echo done

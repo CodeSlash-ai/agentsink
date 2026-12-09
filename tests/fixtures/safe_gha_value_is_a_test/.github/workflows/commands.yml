@@ -1,0 +1,16 @@
+name: Slash commands
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  pull-requests: write
+jobs:
+  parse:
+    runs-on: ubuntu-latest
+    env:
+      WANTS_RERUN: ${{ contains(github.event.comment.body, '/rerun') }}
+    steps:
+      - run: |
+          if [ "${{ contains(github.event.comment.body, '/rerun') }}" = "true" ]; then echo rerun; fi
+          echo "${{ github.event.comment.body == '/ping' && 'pong' || 'quiet' }}"
+          echo "${{ env.WANTS_RERUN }}"

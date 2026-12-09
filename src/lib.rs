@@ -6,6 +6,7 @@ pub mod azure;
 pub mod baseline;
 pub mod cache;
 pub mod ci;
+pub mod classic;
 pub mod config;
 pub mod engine;
 pub mod expr;

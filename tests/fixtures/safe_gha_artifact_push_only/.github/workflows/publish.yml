@@ -1,0 +1,21 @@
+name: Publish preview
+on:
+  workflow_run:
+    workflows: [Build site]
+    types: [completed]
+permissions:
+  contents: read
+  deployments: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: site
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - run: ./scripts/publish.sh
+        env:
+          HOSTING_TOKEN: ${{ secrets.HOSTING_TOKEN }}

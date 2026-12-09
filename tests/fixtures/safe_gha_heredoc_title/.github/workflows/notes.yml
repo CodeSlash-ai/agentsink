@@ -1,0 +1,16 @@
+name: Draft notes
+on:
+  pull_request_target:
+    types: [opened, edited]
+permissions:
+  pull-requests: write
+jobs:
+  notes:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          # title: ${{ github.event.pull_request.title }}
+          cat > notes.md <<'END'
+          ${{ github.event.pull_request.title }}
+          END
+          wc -l notes.md

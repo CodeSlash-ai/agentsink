@@ -11,6 +11,11 @@ what the agent says. agentsink reads your workflow files and reports every path 
 issue / PR / comment text  ->  AI agent  ->  shell, script, `gh`, git or another action
 ```
 
+It also reports the classic flaws of a workflow that have no agent in them (the GHA rules below):
+an outsider's text pasted into a script by `${{ }}`, a pull request's code run in a job that holds
+secrets, a fork's artifacts trusted after `workflow_run`, and an outsider's text written to
+`$GITHUB_ENV`.
+
 It only reads files: the workflow and action YAML, and the scripts they call. It never runs a
 workflow, calls a model or touches the network. It is one small binary, written in Rust.
 
@@ -236,6 +241,10 @@ The action above takes the same file as its `baseline` input.
 | AWI003 | The answer of an agent that read outsider text is passed to something that writes: `gh`, git, a network request, or an action such as create-pull-request. Comment-only uses are rated low. |
 | AWI004 | A workflow posts an agent mention (`@claude ...`) as a comment under a personal or app token, for an item outsiders can open. The comment starts the agent's own workflow as a trusted user. |
 | AWI005 | A compiled GitHub Agentic Workflow (gh-aw) that anyone can start, graded by the writes its agent may ask for. |
+| GHA001 | Expression injection: text an outsider controls (an issue's, pull request's, comment's or discussion's title or body, a branch name, a wiki page name, the triggering run's branch or commit message, an issue or pull request read back through the API, and inputs, outputs and `env:` values made from them) is pasted by `${{ }}` into a `run:` script, the JavaScript of `actions/github-script`, or the script input of a few actions that run one. High when the job holds a secret, a write token, `id-token: write`, or no `permissions:` block; medium with a read-only token and nothing else; low on `pull_request` alone. |
+| GHA002 | A pull request's code is run in a privileged job ("pwn request"): on `pull_request_target`, `issue_comment` or `workflow_run`, after a checkout of the pull request's head, a step installs (`npm ci` without `--ignore-scripts`, `pip install .`, `poetry install`, ...), builds or tests it (`make`, `cargo`, `gradle`, `mvn`, `go test`, `docker build`, `pytest`, `pre-commit`, ...), runs one of its scripts, or uses a local action (`uses: ./...`). High with a secret or a write token, medium otherwise. |
+| GHA003 | Artifact poisoning: a `workflow_run` job takes the artifacts of a run that a fork's pull request can start, and runs what they hold, unpacks them over the workspace and then runs code from it, or reads them into code by `${{ }}` or into `$GITHUB_ENV`. |
+| GHA004 | Text an outsider controls that can hold a newline (a body, a comment, a commit message) is written to `$GITHUB_ENV` through a variable: a line of its own sets `BASH_ENV`, `NODE_OPTIONS` or the like for every later step. |
 | AWI101–AWI111 | Configuration notes, medium at most, so they never fail a scan at the default threshold: permission checks switched off (101), an agent open to every user (102), an unpinned agent action (103), a broad token on an outsider trigger (104), no egress block (105), an unpinned MCP server (106), a checkout that keeps credentials (107), `pull_request_target` (108), a privileged `workflow_run` (109), a push to the default branch after an agent (110), an agent workflow in another repository that the scan cannot read (111). |
 
 ## What it follows
@@ -319,6 +328,32 @@ The action above takes the same file as its `baseline` input.
   `bypassPermissions`) without naming a known agent, and a project's own binary started the way
   agents are (`"$AGENT_BIN" --model ... < prompt`), one level lower because its tools are unknown.
 - A helper that lists discussions, issues or pull requests through the GraphQL API and prints them.
+
+For the GHA rules:
+
+- The same sources as the agent rules, with what is only an agent's (a pull request's files it
+  reads, an item it is pointed at) left out, and `repository_dispatch` payloads left out (sending
+  one takes a token with write access). Commit messages of a push count, two levels lower.
+- Only a value that is the text counts: `${{ contains(github.event.comment.body, '/ok') }}`, a
+  comparison, the condition of `a && b || c`, and an `env:` variable set to such a test yield
+  `true` or `false`, not the text.
+- A one-line value (a title, a branch name) on a comment line or in a here-document whose
+  delimiter is quoted cannot get out, and is not reported there; a body or a commit message can.
+- `actions/github-script` that reads the pull request or issue back (`pulls.get`, `issues.get`)
+  and sets a field its author wrote (`head.ref`, `title`, `body`) as an output.
+- For GHA002, the checkouts the agent rules already recognise (the head's ref or SHA, `refs/pull/`,
+  `gh pr checkout`, the triggering run's head on `workflow_run`). A checkout into a folder of its
+  own (`path:`) counts only for commands that go there (`cd`, `working-directory:`, a script of
+  that folder); a later checkout of the repository at the root ends it. One finding per job, at
+  the first step that runs the code.
+- For GHA003, artifacts fetched by `actions/download-artifact` with the triggering run's id,
+  `dawidd6/action-download-artifact`, `gh run download`, and a zip saved by `actions/github-script`
+  then unpacked with `unzip`. Files of an artifact are followed through the shell into
+  `$GITHUB_ENV`, step outputs and `${{ }}`.
+- On `workflow_run`, the workflows it follows (`workflows:`) are looked up in the repository: when
+  none of them runs for pull requests, the triggering run's branch, commit message and artifacts
+  are not an outsider's and nothing is reported; when one cannot be found, the finding is one
+  level lower and says so.
 
 ## Other CI systems (experimental)
 
@@ -471,6 +506,11 @@ What is not there yet:
 - A step whose `if:` needs an environment variable to equal a value the workflow fixes to another.
 - The pattern file of `grep -f`: it decides which lines come through and passes none of its own.
 
+The GHA rules go through the same checks: a trusted-users `if:` keeps the finding as a guarded
+path, a label, a home-made authorisation job or an approval environment lowers it one level, and
+`pull_request` alone two. For GHA002 a check on the commenter (`/ok-to-test` by a member) lowers it
+one level rather than clearing it: the code that runs is still the pull request author's.
+
 A permission lookup lowers a finding only when it can stop something: its step can fail on the
 answer, a later `if:` or a job output reads what it found, or it picks the agent's tools. A step
 that copies the author's association into an output or the prompt and names no role is not a check.
@@ -522,6 +562,19 @@ that copies the author's association into an output or the prompt and names no r
 - A file written in one job and downloaded as an artifact in another is not followed.
 - Actions outside the list above are not recognised as agents.
 - It reads the tool flags on the command line and Claude Code's settings files, not every way an agent can be configured, so AWI001 says the agent is exposed, not that it is exploitable.
+- The GHA rules read the workflow, not the repository's settings: whether the token's default is
+  write, which secrets fork runs get, environment protection rules. A job with no `permissions:`
+  block is rated as if its token could write, with a note.
+- GHA001 does not follow a value through a called script file or a Python or JavaScript program
+  into code; only `${{ }}` pastes in the workflow and action files are read. A check of the
+  value inside the script (a regular expression, a number test) before the paste is not seen.
+- GHA002 knows install, build and test commands by name; a project's own tool that loads code
+  from the checkout under another name is missed, and a command is not known to stop short of
+  running code (`make -n`). It does not look into the checked-out files, so it cannot tell that a
+  project has no install scripts.
+- GHA003 does not follow files an `actions/github-script` step reads out of an unpacked artifact
+  (`fs.readFileSync`), and treats an artifact as the outsider's whenever a fork's pull request can
+  start the run that made it.
 - A clean report does not mean a workflow is safe.
 
 ## How it compares
@@ -529,8 +582,9 @@ that copies the author's association into an output or the prompt and names no r
 See [bench/COMPARISON.md](bench/COMPARISON.md) for runs against thirteen other open-source scanners,
 with their caveats. The latest (section 7, 2,000 public repositories) found that most of what the other
 tools report is hygiene, such as unpinned actions, and that the real problems they catch and agentsink did not
-were all one shape, untrusted checkouts followed by execution, which the classic rules in progress
-(section 8) are being written to cover.
+were all one shape, untrusted checkouts followed by execution, which the GHA rules (section 8) were written
+to cover. Those runs predate the GHA rules, which have not yet been compared with other scanners; nothing
+here claims agentsink finds more or fewer flaws of that kind than other tools.
 
 The labelled cases can be run against any scanner: [bench/suite/](bench/suite/README.md) lists them,
 says what each one shows, and has a small runner that prints how often a tool flags a vulnerable
@@ -548,7 +602,7 @@ python3 -I bench/suite/gen_cases.py     # after adding a fixture: rebuild bench/
 
 The source is in `src/`: `yaml.rs` (loading with line numbers), `expr.rs` (`${{ }}` and `if:`),
 `specs.rs` (known agents), `shell.rs` (script reading), `scripts.rs` (called scripts), `engine.rs`
-(the walk over workflows, jobs and steps), `pins.rs` (values a script has checked), `subcmd.rs`
+(the walk over workflows, jobs and steps), `classic.rs` (the GHA rules), `pins.rs` (values a script has checked), `subcmd.rs`
 (programs with subcommands), `report.rs` (output formats), `baseline.rs` (`--baseline`),
 `suggest.rs` (`--suggest`), and for the other CI systems `gitlab.rs`, `azure.rs` and what they
 share in `ci.rs`.

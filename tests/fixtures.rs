@@ -217,7 +217,7 @@ fn sarif_has_code_flow_and_rules() {
     assert!(result["codeFlows"][0]["threadFlows"][0]["locations"].as_array().unwrap().len() >= 4);
     let rules: BTreeSet<&str> =
         doc["runs"][0]["tool"]["driver"]["rules"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
-    assert_eq!(rules, ["AWI001", "AWI002", "AWI003"].into_iter().collect());
+    assert_eq!(rules, ["AWI001", "AWI002", "AWI003", "GHA001", "GHA002", "GHA003", "GHA004"].into_iter().collect());
 }
 
 #[test]

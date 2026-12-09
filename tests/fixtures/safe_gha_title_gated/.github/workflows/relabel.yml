@@ -1,0 +1,12 @@
+name: Relabel on request
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  issues: write
+jobs:
+  relabel:
+    if: contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Asked: ${{ github.event.comment.body }}"

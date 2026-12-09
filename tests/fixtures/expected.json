@@ -1421,5 +1421,97 @@
     "rules": [
       "AWI001"
     ]
+  },
+  "gha_issue_title_run": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "safe_gha_title_env": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_gha_title_gated": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pr_branch_fork_only": {
+    "vulnerable": false,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "safe_gha_value_is_a_test": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_script_branch_target": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "safe_gha_heredoc_title": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_install_target": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "safe_gha_pwn_ignore_scripts": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_gha_pwn_other_folder": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_comment_trusted": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_artifact_unpacked_over_code": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "safe_gha_artifact_push_only": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_artifact_number_to_env": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "gha_env_from_body": {
+    "vulnerable": true,
+    "rules": [
+      "GHA004"
+    ]
+  },
+  "safe_gha_env_from_title": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_api_branch_output": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_called_with_title": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
   }
 }

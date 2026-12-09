@@ -1,0 +1,21 @@
+name: Review gate
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  pull-requests: write
+jobs:
+  gate:
+    if: github.event.issue.pull_request && !endsWith(github.event.comment.user.login, '[bot]')
+    runs-on: ubuntu-latest
+    steps:
+      - id: info
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = await github.rest.pulls.get({ owner: context.repo.owner, repo: context.repo.repo, pull_number: context.issue.number });
+            core.setOutput('branch', pr.data.head.ref);
+            core.setOutput('draft', pr.data.draft);
+      - run: |
+          echo "branch is ${{ steps.info.outputs.branch }}"
+          echo "draft is ${{ steps.info.outputs.draft }}"

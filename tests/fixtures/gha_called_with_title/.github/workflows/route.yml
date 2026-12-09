@@ -1,0 +1,13 @@
+name: Route
+on:
+  workflow_call:
+    inputs:
+      heading:
+        type: string
+jobs:
+  route:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - run: echo "Routing ${{ inputs.heading }}"

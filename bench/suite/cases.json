@@ -185,6 +185,106 @@
       "pair": "safe_script_crew_readonly"
     },
     {
+      "name": "gha_api_branch_output",
+      "path": "tests/fixtures/gha_api_branch_output",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "A pull request read back with pulls.get; its branch name set as an output and pasted into run:.",
+      "pair": null
+    },
+    {
+      "name": "gha_artifact_number_to_env",
+      "path": "tests/fixtures/gha_artifact_number_to_env",
+      "label": "vulnerable",
+      "rules": [
+        "GHA003"
+      ],
+      "what": "A number read from a pull request run's artifact is written to $GITHUB_ENV.",
+      "pair": null
+    },
+    {
+      "name": "gha_artifact_unpacked_over_code",
+      "path": "tests/fixtures/gha_artifact_unpacked_over_code",
+      "label": "vulnerable",
+      "rules": [
+        "GHA003"
+      ],
+      "what": "workflow_run unpacks a pull request run's artifact over the checkout, then runs a script with a secret.",
+      "pair": "safe_gha_artifact_push_only"
+    },
+    {
+      "name": "gha_called_with_title",
+      "path": "tests/fixtures/gha_called_with_title",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "An issue title passed to a reusable workflow's input and pasted into its run: script.",
+      "pair": null
+    },
+    {
+      "name": "gha_env_from_body",
+      "path": "tests/fixtures/gha_env_from_body",
+      "label": "vulnerable",
+      "rules": [
+        "GHA004"
+      ],
+      "what": "An issue body written to $GITHUB_ENV through a variable: a second line sets any variable.",
+      "pair": "safe_gha_env_from_title"
+    },
+    {
+      "name": "gha_issue_title_run",
+      "path": "tests/fixtures/gha_issue_title_run",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "An issue's title pasted by ${{ }} into a run: script in a job with an issues:write token.",
+      "pair": "safe_gha_title_env"
+    },
+    {
+      "name": "gha_pr_branch_fork_only",
+      "path": "tests/fixtures/gha_pr_branch_fork_only",
+      "label": "reportable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "A branch name pasted into run: on pull_request only: a fork's run has no secrets (low).",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_comment_trusted",
+      "path": "tests/fixtures/gha_pwn_comment_trusted",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A member's comment starts gh pr checkout and make test with a secret: lowered to medium, the code is still the author's.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_install_target",
+      "path": "tests/fixtures/gha_pwn_install_target",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "pull_request_target checks out the head and runs npm ci and npm run build with a secret in the job.",
+      "pair": "safe_gha_pwn_ignore_scripts"
+    },
+    {
+      "name": "gha_script_branch_target",
+      "path": "tests/fixtures/gha_script_branch_target",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "A pull request's branch name pasted into the JavaScript of actions/github-script on pull_request_target with a secret.",
+      "pair": null
+    },
+    {
       "name": "gl_commit_message_aider_script",
       "path": "tests/fixtures/gl_commit_message_aider_script",
       "label": "reportable",
@@ -957,6 +1057,66 @@
       "pair": "safe_pull_request_fetched_into_ref"
     },
     {
+      "name": "p2a_run_checkout_env_lookup_repo",
+      "path": "tests/fixtures/p2a_run_checkout_env_lookup_repo",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "p2a_run_checkout_looked_up_head",
+      "path": "tests/fixtures/p2a_run_checkout_looked_up_head",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "p2a_run_head_action_reads_fetched_comments",
+      "path": "tests/fixtures/p2a_run_head_action_reads_fetched_comments",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "p2a_run_head_checkout_agent",
+      "path": "tests/fixtures/p2a_run_head_checkout_agent",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "p2a_run_head_lookup_action_checks_actor",
+      "path": "tests/fixtures/p2a_run_head_lookup_action_checks_actor",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "p2a_run_head_sha_repo_from_github_env",
+      "path": "tests/fixtures/p2a_run_head_sha_repo_from_github_env",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
       "name": "p2a_run_limit_is_not_a_check",
       "path": "tests/fixtures/p2a_run_limit_is_not_a_check",
       "label": "vulnerable",
@@ -965,6 +1125,16 @@
       ],
       "what": "The same shape, but the earlier job is a run limit (`check-limit`), which does not look at who is asking: anyone who opens an issue reaches the agent.",
       "pair": "p2a_authorize_job_output"
+    },
+    {
+      "name": "p2a_run_logs_agent_no_repo_check",
+      "path": "tests/fixtures/p2a_run_logs_agent_no_repo_check",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
     },
     {
       "name": "p2a_run_logs_named_by_the_command",
@@ -1565,6 +1735,70 @@
       "pair": "p2a_gh_fetch"
     },
     {
+      "name": "safe_gha_artifact_push_only",
+      "path": "tests/fixtures/safe_gha_artifact_push_only",
+      "label": "safe",
+      "rules": [],
+      "what": "The same, but the workflow it follows only runs on push.",
+      "pair": "gha_artifact_unpacked_over_code"
+    },
+    {
+      "name": "safe_gha_env_from_title",
+      "path": "tests/fixtures/safe_gha_env_from_title",
+      "label": "safe",
+      "rules": [],
+      "what": "An issue title, which holds one line, written to $GITHUB_ENV.",
+      "pair": "gha_env_from_body"
+    },
+    {
+      "name": "safe_gha_heredoc_title",
+      "path": "tests/fixtures/safe_gha_heredoc_title",
+      "label": "safe",
+      "rules": [],
+      "what": "A title pasted only into a comment and a quoted here-document, which one line cannot leave.",
+      "pair": null
+    },
+    {
+      "name": "safe_gha_pwn_ignore_scripts",
+      "path": "tests/fixtures/safe_gha_pwn_ignore_scripts",
+      "label": "safe",
+      "rules": [],
+      "what": "The same checkout, but npm ci --ignore-scripts and nothing run from it.",
+      "pair": "gha_pwn_install_target"
+    },
+    {
+      "name": "safe_gha_pwn_other_folder",
+      "path": "tests/fixtures/safe_gha_pwn_other_folder",
+      "label": "safe",
+      "rules": [],
+      "what": "The pull request is checked out into a folder of its own; only the base repository's code runs.",
+      "pair": null
+    },
+    {
+      "name": "safe_gha_title_env",
+      "path": "tests/fixtures/safe_gha_title_env",
+      "label": "safe",
+      "rules": [],
+      "what": "The same title passed through env: and read as \"$VAR\".",
+      "pair": "gha_issue_title_run"
+    },
+    {
+      "name": "safe_gha_title_gated",
+      "path": "tests/fixtures/safe_gha_title_gated",
+      "label": "safe",
+      "rules": [],
+      "what": "A comment pasted into run:, but the job only runs for owners, members and collaborators.",
+      "pair": null
+    },
+    {
+      "name": "safe_gha_value_is_a_test",
+      "path": "tests/fixtures/safe_gha_value_is_a_test",
+      "label": "safe",
+      "rules": [],
+      "what": "Only tests of the comment are pasted (contains(), ==, an env set to a test): true or false, never the text.",
+      "pair": null
+    },
+    {
       "name": "safe_ghaw_role_checked",
       "path": "tests/fixtures/safe_ghaw_role_checked",
       "label": "safe",
@@ -1765,6 +1999,102 @@
       "pair": "cfg_remote_agent_workflow"
     },
     {
+      "name": "safe_run_artifact_action_checks_actor",
+      "path": "tests/fixtures/safe_run_artifact_action_checks_actor",
+      "label": "safe",
+      "rules": [],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "safe_run_checkout_branch_ref",
+      "path": "tests/fixtures/safe_run_checkout_branch_ref",
+      "label": "safe",
+      "rules": [],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "safe_run_checkout_compared_repo",
+      "path": "tests/fixtures/safe_run_checkout_compared_repo",
+      "label": "safe",
+      "rules": [],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "safe_run_checkout_event_repo",
+      "path": "tests/fixtures/safe_run_checkout_event_repo",
+      "label": "safe",
+      "rules": [],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "safe_run_checkout_format_repo",
+      "path": "tests/fixtures/safe_run_checkout_format_repo",
+      "label": "safe",
+      "rules": [],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "safe_run_checkout_owner_repo",
+      "path": "tests/fixtures/safe_run_checkout_owner_repo",
+      "label": "safe",
+      "rules": [],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "safe_run_checkout_vars_repo",
+      "path": "tests/fixtures/safe_run_checkout_vars_repo",
+      "label": "safe",
+      "rules": [],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "safe_run_head_checkout_action_checks_actor",
+      "path": "tests/fixtures/safe_run_head_checkout_action_checks_actor",
+      "label": "safe",
+      "rules": [],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "safe_run_head_checkout_same_repo",
+      "path": "tests/fixtures/safe_run_head_checkout_same_repo",
+      "label": "safe",
+      "rules": [],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "safe_run_head_env_action_checks_actor",
+      "path": "tests/fixtures/safe_run_head_env_action_checks_actor",
+      "label": "safe",
+      "rules": [],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "safe_run_logs_agent_same_repo",
+      "path": "tests/fixtures/safe_run_logs_agent_same_repo",
+      "label": "safe",
+      "rules": [],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "safe_run_logs_agent_scheduled_run",
+      "path": "tests/fixtures/safe_run_logs_agent_scheduled_run",
+      "label": "safe",
+      "rules": [],
+      "what": "",
+      "pair": null
+    },
+    {
       "name": "safe_run_logs_of_timer_workflow",
       "path": "tests/fixtures/safe_run_logs_of_timer_workflow",
       "label": "safe",
@@ -1892,6 +2222,364 @@
         "AWI003"
       ],
       "what": "A model picks labels from an issue's title and they are passed to `gh issue edit` as a quoted argument: the answer decides a write but cannot run code.",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_client_put_merge",
+      "path": "tests/fixtures/write_verdict_client_put_merge",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_command_table_merge",
+      "path": "tests/fixtures/write_verdict_command_table_merge",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_compared_to_approve",
+      "path": "tests/fixtures/write_verdict_compared_to_approve",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_docstring_names_mutation",
+      "path": "tests/fixtures/write_verdict_docstring_names_mutation",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_gh_token_pat",
+      "path": "tests/fixtures/write_verdict_gh_token_pat",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_help_text_names_push",
+      "path": "tests/fixtures/write_verdict_help_text_names_push",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_helper_calls_helper",
+      "path": "tests/fixtures/write_verdict_helper_calls_helper",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_helper_runs_merge",
+      "path": "tests/fixtures/write_verdict_helper_runs_merge",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_imported_show_command",
+      "path": "tests/fixtures/write_verdict_imported_show_command",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_job_env_pat",
+      "path": "tests/fixtures/write_verdict_job_env_pat",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_js_block_comment",
+      "path": "tests/fixtures/write_verdict_js_block_comment",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_js_long_helper_runs_merge",
+      "path": "tests/fixtures/write_verdict_js_long_helper_runs_merge",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_js_regex_backtick",
+      "path": "tests/fixtures/write_verdict_js_regex_backtick",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_js_template_text",
+      "path": "tests/fixtures/write_verdict_js_template_text",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_js_trailing_comment",
+      "path": "tests/fixtures/write_verdict_js_trailing_comment",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_long_helper_runs_merge",
+      "path": "tests/fixtures/write_verdict_long_helper_runs_merge",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_merge_status_get",
+      "path": "tests/fixtures/write_verdict_merge_status_get",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_merge_status_then_comment",
+      "path": "tests/fixtures/write_verdict_merge_status_then_comment",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_message_names_push",
+      "path": "tests/fixtures/write_verdict_message_names_push",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_option_choices_approve",
+      "path": "tests/fixtures/write_verdict_option_choices_approve",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_pat_named_for_model",
+      "path": "tests/fixtures/write_verdict_pat_named_for_model",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_print_helper_names_merge",
+      "path": "tests/fixtures/write_verdict_print_helper_names_merge",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_private_helper_pushes",
+      "path": "tests/fixtures/write_verdict_private_helper_pushes",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_prose_mentions_merge",
+      "path": "tests/fixtures/write_verdict_prose_mentions_merge",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_pygithub_merge",
+      "path": "tests/fixtures/write_verdict_pygithub_merge",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_quote_constant_then_merge",
+      "path": "tests/fixtures/write_verdict_quote_constant_then_merge",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_review_event_from_agent",
+      "path": "tests/fixtures/write_verdict_review_event_from_agent",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_script_merges_with_job_token",
+      "path": "tests/fixtures/write_verdict_script_merges_with_job_token",
+      "label": "reportable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_script_merges_with_pat",
+      "path": "tests/fixtures/write_verdict_script_merges_with_pat",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_script_only_comments",
+      "path": "tests/fixtures/write_verdict_script_only_comments",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_split_command_merge",
+      "path": "tests/fixtures/write_verdict_split_command_merge",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_table_merge_not_pr",
+      "path": "tests/fixtures/write_verdict_table_merge_not_pr",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_trailing_comment_merge",
+      "path": "tests/fixtures/write_verdict_trailing_comment_merge",
+      "label": "reportable",
+      "rules": [
+        "AWI001"
+      ],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "write_verdict_unterminated_multibyte_eof",
+      "path": "tests/fixtures/write_verdict_unterminated_multibyte_eof",
+      "label": "vulnerable",
+      "rules": [
+        "AWI001",
+        "AWI003"
+      ],
+      "what": "",
       "pair": null
     }
   ]

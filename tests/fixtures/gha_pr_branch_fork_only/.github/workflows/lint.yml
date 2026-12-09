@@ -1,0 +1,7 @@
+name: Branch lint
+on: pull_request
+jobs:
+  name-check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "checking ${{ github.head_ref }}"

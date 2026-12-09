@@ -99,7 +99,7 @@ pub fn source_events(r: &str) -> Option<BTreeSet<String>> {
 
 // ---------------------------------------------------------------- trust gates
 
-fn split_top(expr: &str, op: &str) -> Vec<String> {
+pub(crate) fn split_top(expr: &str, op: &str) -> Vec<String> {
     let bytes = expr.as_bytes();
     let (mut parts, mut depth, mut start, mut i, mut quote) = (Vec::new(), 0i32, 0usize, 0usize, false);
     while i < bytes.len() {
@@ -124,7 +124,7 @@ fn split_top(expr: &str, op: &str) -> Vec<String> {
     parts
 }
 
-fn strip_parens(expr: &str) -> &str {
+pub(crate) fn strip_parens(expr: &str) -> &str {
     let mut e = expr.trim();
     'outer: while e.starts_with('(') && e.ends_with(')') {
         let mut depth = 0i32;

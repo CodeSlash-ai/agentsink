@@ -1,0 +1,10 @@
+name: On issue
+on:
+  issues:
+    types: [opened]
+jobs:
+  route:
+    uses: ./.github/workflows/route.yml
+    with:
+      heading: ${{ github.event.issue.title }}
+    secrets: inherit
