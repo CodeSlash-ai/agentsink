@@ -3406,7 +3406,7 @@ impl Analyzer {
                         let v = v.trim();
                         let ls = self.classic_raw_lines(&cx.file, h.line.saturating_sub(30).max(1), h.line);
                         // past the budget the check stops: nothing is reported
-                        !self.classic_spend(ls.iter().map(|l| l.len() + 16).sum()) || ls.iter().any(|l| crate::classic::grep_narrowed(l, v))
+                        !self.classic_spend(ls.iter().map(|l| (l.len() + 16).max(128)).sum()) || ls.iter().any(|l| crate::classic::grep_narrowed(l, v))
                     });
                     if narrowed {
                         continue;
@@ -3419,7 +3419,7 @@ impl Analyzer {
                     let tested = t.hops.iter().filter(|h| h.file == cx.file).take(8).any(|h| {
                         let Some(k) = h.text.strip_prefix("stored in environment variable ") else { return false };
                         let ls = self.classic_raw_lines(&cx.file, h.line, h.line);
-                        !self.classic_spend(ls.iter().map(|l| l.len() + 16).sum()) || ls.first().map(|l| crate::classic::env_line_is_test(l, k.trim())).unwrap_or(false)
+                        !self.classic_spend(ls.iter().map(|l| (l.len() + 16).max(128)).sum()) || ls.first().map(|l| crate::classic::env_line_is_test(l, k.trim())).unwrap_or(false)
                     });
                     if tested {
                         continue;
@@ -3429,7 +3429,7 @@ impl Analyzer {
                     let cut = t.hops.first().filter(|h| h.file == cx.file && h.text.ends_with("read here from the event payload")).map(|h| {
                         let ls = self.classic_raw_lines(&cx.file, h.line.saturating_sub(8).max(1), h.line + 10);
                         let at = h.line - h.line.saturating_sub(8).max(1);
-                        !self.classic_spend(ls.iter().map(|l| l.len() + 16).sum()) || crate::classic::js_sanitized(&ls, at)
+                        !self.classic_spend(ls.iter().map(|l| (l.len() + 16).max(128)).sum()) || crate::classic::js_sanitized(&ls, at)
                     });
                     if cut.unwrap_or(false) {
                         continue;
