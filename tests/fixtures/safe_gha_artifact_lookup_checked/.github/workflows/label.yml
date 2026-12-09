@@ -1,0 +1,30 @@
+name: Label after checks
+on:
+  workflow_run:
+    workflows: [Checks]
+    types: [completed]
+permissions:
+  pull-requests: write
+  actions: read
+jobs:
+  label:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: change-info
+          path: change-info
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          num="$(< change-info/num.txt)"
+          if ! [[ "${num}" =~ ^[0-9]+$ ]]; then
+            exit 1
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${num}" > change.json
+          phase="$(jq -r '.state' change.json)"
+          echo "CHANGE_PHASE=${phase}" >> "${GITHUB_ENV}"
+      - run: echo "$CHANGE_PHASE"

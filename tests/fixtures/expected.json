@@ -1513,5 +1513,73 @@
     "rules": [
       "GHA001"
     ]
+  },
+  "safe_gha_pwn_ref_per_event": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_gha_pwn_fetch_only": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_gha_sha_output": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_behind_environment": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "safe_gha_artifact_number_checked": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_gha_script_tojson": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_checkout_refuses_forks": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_checkout_allowed": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_comment_pull_ref": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "safe_gha_pwn_comment_head_sha": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_gha_artifact_lookup_checked": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_run_docker_build": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "safe_gha_run_docker_git_context": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_label_through_check": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
   }
 }

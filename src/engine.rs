@@ -134,6 +134,18 @@ pub struct Ctx {
     /// On `workflow_run`: whether a workflow it follows runs for pull requests (and so for a
     /// fork's), `Some(false)` when every one it names is found and none does, None when unknown.
     pub run_upstream: Option<bool>,
+    /// For the GHA rules only: a check the job, a job it needs or the job that called this
+    /// workflow makes before going on (an environment, a gate job, a label, a bot-only `if:`).
+    pub classic_gate: Option<String>,
+    /// For the GHA rules only: `workflow_run` lists its branches by name, with no pattern, so
+    /// the triggering run's branch is one of them.
+    pub run_branches_fixed: bool,
+    /// For the GHA rules only: the job's `if:` lets in only triggering runs that were not for a
+    /// pull request (`github.event.workflow_run.event == 'release'`).
+    pub run_not_pr: bool,
+    /// For the GHA rules only: the check the job waits for (`soft`) lets a label through, on a
+    /// trigger that runs again when the author pushes: the label stays on what comes after.
+    pub soft_sticky: bool,
 }
 
 /// What changes as steps run.
@@ -157,6 +169,9 @@ struct Call {
     /// A check in the calling job that the scanner could not fully read (see `Ctx.soft`).
     soft: Option<String>,
     run_upstream: Option<bool>,
+    classic_gate: Option<String>,
+    run_branches_fixed: bool,
+    run_not_pr: bool,
 }
 
 struct WfState {
@@ -170,6 +185,10 @@ struct WfState {
     job_if: HashMap<String, String>,
     /// What earlier jobs uploaded: artifact name, then each tainted file by its path inside it.
     artifacts: Vec<(String, Vec<(String, Vec<Taint>)>)>,
+    /// For the GHA rules: the check each job, or a job it needs, makes before going on.
+    classic_gates: HashMap<String, String>,
+    /// Jobs whose text tests a label's name.
+    label_checkers: BTreeSet<String>,
 }
 
 pub struct Analyzer {
@@ -197,6 +216,9 @@ pub struct Analyzer {
     pub classic_work: Cell<u64>,
     /// What the GHA rules remember about each job whose steps are being read, innermost last.
     classic_jobs: RefCell<Vec<crate::classic::JobState>>,
+    /// The lines of the workflow file in hand, read once when a step pins an action by commit
+    /// hash: the version is in the comment after it (`@3d3c42e... # v7.0.1`).
+    classic_lines: RefCell<Option<(String, Vec<String>)>>,
 }
 
 fn canon(p: &Path) -> PathBuf {
@@ -365,6 +387,7 @@ impl Analyzer {
             follow_scripts: true,
             classic_work: Cell::new(0),
             classic_jobs: RefCell::new(Vec::new()),
+            classic_lines: RefCell::new(None),
         }
     }
 
@@ -1331,17 +1354,38 @@ impl Analyzer {
         let own = triggers_of(wf);
         let is_call = call.is_some();
         let own_upstream = if own.contains("workflow_run") { self.run_upstream(wf) } else { None };
-        let (triggers, guard, gated, gated_author, inputs, call_secrets, call_soft, run_upstream) = match call {
-            Some(c) => (c.triggers, c.guard, c.gated, c.gated_author, c.inputs, Some(c.secrets), c.soft, c.run_upstream),
-            None => (own, None, BTreeSet::new(), BTreeSet::new(), OMap::new(), None, None, own_upstream),
+        let own_fixed = own.contains("workflow_run") && {
+            let b = wf.get("on").get("workflow_run").get("branches");
+            let names = b.as_seq().map(|v| v.iter().map(|x| x.text().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+            !names.is_empty() && names.iter().all(|n| !n.is_empty() && !n.contains(['*', '?', '[', '!', '+']))
+        };
+        let (triggers, guard, gated, gated_author, inputs, call_secrets, call_soft, run_upstream, classic_gate, run_branches_fixed, call_not_pr) = match call {
+            Some(c) => (c.triggers, c.guard, c.gated, c.gated_author, c.inputs, Some(c.secrets), c.soft, c.run_upstream, c.classic_gate, c.run_branches_fixed, c.run_not_pr),
+            None => {
+                // it follows only workflows named for a gate (an approval, a trusted check): what
+                // starts it has passed that gate, which this scanner does not read
+                let gate = own.contains("workflow_run").then(|| {
+                    let w = wf.get("on").get("workflow_run").get("workflows");
+                    let names: Vec<String> = match w.as_seq() {
+                        Some(v) => v.iter().map(|x| x.text().to_string()).collect(),
+                        None => vec![w.text().to_string()],
+                    };
+                    let names: Vec<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
+                    (!names.is_empty() && names.iter().all(|n| crate::classic::gate_name(n))).then(|| format!("the workflow `{}` it follows", names[0]))
+                });
+                (own, None, BTreeSet::new(), BTreeSet::new(), OMap::new(), None, None, own_upstream, gate.flatten(), own_fixed, false)
+            }
         };
         let unknown = !is_call && !triggers.is_empty() && triggers.iter().all(|(k, _)| k == "workflow_call");
-        let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new(), checkers: BTreeSet::new(), job_soft: HashMap::new(), job_if: HashMap::new(), artifacts: Vec::new() };
+        let mut st = WfState { needs: OMap::new(), job_gates: HashMap::new(), checkers: BTreeSet::new(), job_soft: HashMap::new(), job_if: HashMap::new(), artifacts: Vec::new(), classic_gates: HashMap::new(), label_checkers: BTreeSet::new() };
         for (id, job) in wf.get("jobs").as_map().map(|m| m.iter().collect::<Vec<_>>()).unwrap_or_default() {
             let mut text = Vec::new();
             job.strings(&mut text);
             if text.iter().any(|s| expr::checks_person(s)) {
                 st.checkers.insert(id.to_lowercase());
+            }
+            if text.iter().any(|s| rx!(r"label\??\.name|labels\b[^\n]{0,80}\bname\b").is_match(s)) {
+                st.label_checkers.insert(id.to_lowercase());
             }
         }
         let base = Ctx {
@@ -1359,6 +1403,10 @@ impl Analyzer {
             sticky_label: None,
             run_logs: None,
             run_upstream,
+            classic_gate,
+            run_branches_fixed,
+            run_not_pr: call_not_pr,
+            soft_sticky: false,
         };
         let mut wf_level = Level::default();
         self.env_into(wf.get("env"), &base, &Level::default(), &mut wf_level.env, &None);
@@ -1575,7 +1623,14 @@ impl Analyzer {
         if let Some(soft) = &cx.soft {
             st.job_soft.insert(jid.to_lowercase(), soft.clone());
         }
+        cx.soft_sticky = cx.soft.as_deref().and_then(|s| s.strip_prefix("needs.")).and_then(|s| s.split(".outputs").next()).map(|j| st.label_checkers.contains(j)).unwrap_or(false)
+            && cx.triggers.iter().any(|(k, types)| k == "pull_request_target" && types.as_ref().map(|ts| ts.iter().any(|t| t == "synchronize")).unwrap_or(true));
         cx.run_logs = run_logs;
+        cx.classic_gate = base.classic_gate.clone().or_else(|| self.classic_gate_of(jid, job, cond, st));
+        cx.run_not_pr = base.run_not_pr || crate::classic::run_not_pr(cond);
+        if let Some(g) = &cx.classic_gate {
+            st.classic_gates.insert(jid.to_lowercase(), g.clone());
+        }
         cx.needs_label = base.needs_label.clone();
         cx.sticky_label = base.sticky_label.clone();
         if cx.needs_label.is_none() && cx.sticky_label.is_none() {
@@ -1627,6 +1682,12 @@ impl Analyzer {
                 }
             }
         }
+        // a job that waits for a label passes that wait on to the jobs that need it
+        if cx.classic_gate.is_none() {
+            if let Some(l) = cx.needs_label.as_ref().or(cx.sticky_label.as_ref()) {
+                st.classic_gates.insert(jid.to_lowercase(), format!("the label `{l}`"));
+            }
+        }
         let mut lv = Level { env: wf_env.clone(), steps: OMap::new(), checked: BTreeSet::new(), asked: BTreeSet::new() };
         let before = Level { env: wf_env.clone(), steps: OMap::new(), checked: BTreeSet::new(), asked: BTreeSet::new() };
         self.env_into(job.get("env"), &cx, &before, &mut lv.env, &guard);
@@ -1665,6 +1726,9 @@ impl Analyzer {
                 gated_author: cx.gated_author.clone(),
                 soft: cx.soft.clone(),
                 run_upstream: cx.run_upstream,
+                run_branches_fixed: cx.run_branches_fixed,
+                run_not_pr: cx.run_not_pr,
+                classic_gate: cx.classic_gate.clone().or_else(|| cx.needs_label.as_ref().or(cx.sticky_label.as_ref()).map(|l| format!("the label `{l}`"))),
             };
             let outs = self.workflow(&target, &callee, Some(call), depth + 1);
             if !outs.is_empty() {
@@ -3075,7 +3139,7 @@ impl Analyzer {
     fn classic_report(&self, rule: &'static str, title: &str, message: String, taints: Vec<Taint>, cx: &Ctx, jc: &JobCtx, ln: usize, fix: &str, shift: i32, extra: Vec<String>) {
         let (mut base, mut notes) = self.classic_power(jc);
         let from_run = |t: &Taint| !t.events.is_empty() && t.events.iter().all(|e| e == "workflow_run");
-        let taints: Vec<Taint> = taints.into_iter().filter(|t| !(from_run(t) && cx.run_upstream == Some(false))).collect();
+        let taints: Vec<Taint> = taints.into_iter().filter(|t| !(from_run(t) && (cx.run_upstream == Some(false) || cx.run_not_pr))).collect();
         if taints.is_empty() || ln == 0 {
             return;
         }
@@ -3085,7 +3149,89 @@ impl Analyzer {
         }
         base = sev_shift(base, shift);
         notes.extend(extra);
+        // text that went through a script's own processing on the way (a github-script's
+        // result, several commands of a shell script): what is left of it is not seen
+        if rule != "GHA002" && !taints.is_empty() && taints.iter().all(|t| {
+            let through = t.hops.iter().filter(|h| h.text.starts_with("read from shell variable") || h.text.starts_with("read back from file")).count();
+            t.hops.iter().any(|h| h.text.starts_with("returned as the step's")) || through >= 3
+        }) {
+            base = sev_shift(base, -1);
+            notes.push("The text went through a script's own processing on the way here (a github-script's result, or several commands of a shell script); the scanner does not see what that keeps of it, so check that it can still carry quotes or newlines.".to_string());
+        }
+        if cx.soft.is_none() && cx.needs_label.is_none() {
+            let gate = cx.classic_gate.clone().or_else(|| cx.sticky_label.as_ref().map(|l| format!("the label `{l}`")));
+            if let Some(g) = gate {
+                base = sev_shift(base, -1);
+                notes.push(format!("The job only runs past {g}; if that is a review by a maintainer, it holds only as long as they read what they let through."));
+            }
+        }
+        if rule == "GHA002" && cx.soft_sticky {
+            // the check lets a label through, and the label stays when the author pushes again
+            let mut c = cx.clone();
+            c.soft = None;
+            notes.push("The job waits for a check that lets a labelled pull request through, and runs again when its author pushes: the label stays on commits nobody looked at.".to_string());
+            self.report(rule, base, title, message, &taints, &c, &cx.file, ln, fix, notes, "high");
+            return;
+        }
         self.report(rule, base, title, message, &taints, cx, &cx.file, ln, fix, notes, "high");
+    }
+
+    /// The check a job makes before going on, as the GHA rules see it: an environment of any
+    /// name (its reviewers are not in the repository), a needed job that is named for a check or
+    /// went past one, a bot-only `if:`, or a step that stops the job on a permission lookup.
+    fn classic_gate_of(&self, jid: &str, job: &Y, cond: &str, st: &WfState) -> Option<String> {
+        let env = job.get("environment");
+        let env = if env.as_map().is_some() { env.get("name").text() } else { env.text() };
+        if !env.trim().is_empty() {
+            return Some(format!("the environment `{}`", env.trim()));
+        }
+        if crate::classic::gate_name(jid) && !job.get("uses").text().is_empty() {
+            return Some(format!("the job `{jid}`"));
+        }
+        let uses = job.get("uses").text();
+        if !uses.is_empty() && crate::classic::gate_name(uses.rsplit('/').next().unwrap_or("")) {
+            return Some(format!("`{uses}`"));
+        }
+        let anyway = rx!(r"always\(\)|cancelled\(\)|failure\(\)").is_match(cond);
+        for n in needs_of(job) {
+            let ln = n.to_lowercase();
+            if anyway && !cond.to_lowercase().contains(&format!("needs.{ln}.")) {
+                continue;
+            }
+            if let Some(g) = st.classic_gates.get(&ln) {
+                return Some(g.clone());
+            }
+            if crate::classic::gate_name(&n) {
+                return Some(format!("the job `{n}`"));
+            }
+        }
+        if let Some(bot) = crate::classic::bot_only(cond) {
+            return Some(format!("an `if:` that only lets the account `{bot}` start the job"));
+        }
+        let steps = job.get("steps").as_seq().map(|v| &v[..]).unwrap_or(&[]);
+        for step in steps {
+            let mut text = Vec::new();
+            step.get("run").strings(&mut text);
+            step.get("with").get("script").strings(&mut text);
+            step.get("env").strings(&mut text);
+            let t = text.join("\n");
+            if !self.classic_spend(t.len()) {
+                return None;
+            }
+            if t.contains("OWNERS") || t.contains("MAINTAINERS") {
+                if let Some(m) = rx!(r"\bgrep\b[^\n]*\b((?:CODE)?OWNERS|MAINTAINERS)\b").find(&t) {
+                    return Some(format!("a step that looks the user up in {}", m.get(1).unwrap_or("OWNERS")));
+                }
+            }
+            if t.contains("ermission") && rx!(r"collaborators|getCollaboratorPermissionLevel|author_association|check-user-permission").is_match(&t) && rx!(r"\bexit\s+1\b|setFailed|\bthrow\b").is_match(&t) {
+                return Some("a step that stops the job on a permission lookup".to_string());
+            }
+            let u = step.get("uses").text().to_lowercase();
+            if rx!(r"check-user-permission|permission-check|actor-permission|check-permissions|slash-command-action|^github/command@|teams?-membership|org-member").is_match(&u) {
+                return Some(format!("`{}`", step.get("uses").text()));
+            }
+        }
+        None
     }
 
     /// Does `env.NAME` hold only the result of a test (`${{ contains(...) }}`, a comparison)?
@@ -3115,13 +3261,24 @@ impl Analyzer {
             .unwrap_or_default();
         let (mut paste, mut art): (Vec<Taint>, Vec<Taint>) = (Vec::new(), Vec::new());
         let (mut paste_ln, mut art_ln) = (0, 0);
+        let mut paste_off = 0usize;
         let (mut idx, mut last) = (0usize, 0usize);
         for (off, body) in expr::expressions(s) {
             idx += s[last..off].matches('\n').count();
             last = off;
             let ln = y.line_of(idx);
             let quiet = shut.get(idx).copied().unwrap_or(false);
+            // toJSON gives a JavaScript string literal, escaped, where it stands bare in the code
+            // (not inside quotes or a template, where a quote of its text ends the string)
+            let bare_js = comment == "//" && {
+                let start = s[..off].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                let before = &s[start..off];
+                before.matches('\'').count() % 2 == 0 && before.matches('"').count() % 2 == 0 && before.matches('`').count() % 2 == 0
+            };
             for (r, json) in crate::classic::value_refs(body) {
+                if json && bare_js {
+                    continue;
+                }
                 if let Some(name) = r.strip_prefix("env.") {
                     if self.env_is_test(name, st, jc) {
                         continue;
@@ -3140,6 +3297,21 @@ impl Analyzer {
                     if t.via_agent {
                         continue;
                     }
+                    // picked out of the text under a name for an id, a number or a flag; or
+                    // through actions/github-script, which is assumed to pass on every variable
+                    // it reads
+                    if t.hops.iter().any(|h| h.text.starts_with("read from process.env") || crate::classic::hop_names(&h.text).map(crate::classic::textless_name).unwrap_or(false)) {
+                        continue;
+                    }
+                    if t.hops.iter().any(|h| crate::classic::hop_names(&h.text).map(crate::classic::base_name).unwrap_or(false)) {
+                        continue;
+                    }
+                    if cx.run_branches_fixed && t.source.ends_with("workflow_run.head_branch") {
+                        continue;
+                    }
+                    if crate::classic::textless_name(r.rsplit('.').next().unwrap_or("")) && !r.starts_with("github.") {
+                        continue;
+                    }
                     let artifact = t.source == ARTIFACT;
                     if !artifact && !crate::classic::outsider_source(&t.source) {
                         continue;
@@ -3152,7 +3324,10 @@ impl Analyzer {
                         art_ln = if art_ln == 0 { ln } else { art_ln };
                         art.push(t);
                     } else {
-                        paste_ln = if paste_ln == 0 { ln } else { paste_ln };
+                        if paste_ln == 0 {
+                            paste_ln = ln;
+                            paste_off = off;
+                        }
                         paste.push(t);
                     }
                 }
@@ -3161,7 +3336,18 @@ impl Analyzer {
         if !paste.is_empty() {
             let ts = merge([&paste[..]]);
             let msg = format!("Text an outsider controls is pasted by ${{{{ }}}} into {what}, where it is read as code: whoever writes it can run commands in this job.");
-            self.classic_report("GHA001", crate::classic::TITLE_PASTE, msg, ts, cx, jc, paste_ln, crate::classic::FIX_PASTE, 0, Vec::new());
+            // the script itself stops first for whoever is not on a list of trusted people
+            let pre = &s[..paste_off];
+            let (shift, extra) = if comment == "#"
+                && rx!(r"sender\.login|github\.actor|GITHUB_ACTOR|triggering_actor|author_association").is_match(pre)
+                && rx!(r"(?i)trusted|allow|permission|collaborator|maintainer|member").is_match(pre)
+                && rx!(r"\bexit\b").is_match(pre)
+            {
+                (-1, vec!["Before the paste, the script stops for whoever is not on a list of trusted people; the paste only runs for those it lets through.".to_string()])
+            } else {
+                (0, Vec::new())
+            };
+            self.classic_report("GHA001", crate::classic::TITLE_PASTE, msg, ts, cx, jc, paste_ln, crate::classic::FIX_PASTE, shift, extra);
         }
         if !art.is_empty() {
             let ts = merge([&art[..]]);
@@ -3195,10 +3381,35 @@ impl Analyzer {
             }
             let idx = sink.line.saturating_sub(run.line + usize::from(run.block));
             let text = lines.as_ref().and_then(|l| l.get(idx)).copied().unwrap_or("");
-            if text.contains("${{") || rx!(r"\btr\s+-d\b|\bjq\s+(?:-\w+\s+)*-c\b|--compact-output|\bbase64\b|\bhead\s+-(?:n\s*)?1\b").is_match(text) {
+            if text.contains("${{") || rx!(r"\btr\s+-d\b|\bjq\s+(?:-\w+\s+)*-c\b|--compact-output|--ascii-output|\bbase64\b|\bhead\s+-(?:n\s*)?1\b").is_match(text) {
                 continue;
             }
+            // the variable it sets is named for a number or a hash: what a fetch picked out under that
+            // name has one line (an artifact's file is whatever its maker wrote)
+            let set_name = rx!(r"^\s*(?:echo|printf)\s+(?:-\w+\s+)*['\x22]?([A-Za-z_]\w*)=").find(text).and_then(|m| m.get(1)).unwrap_or("");
             for t in ts {
+                if t.source != ARTIFACT && crate::classic::textless_name(set_name) {
+                    continue;
+                }
+                let read = t.hops.iter().rev().find_map(|h| h.text.strip_prefix("read from shell variable $"));
+                // checked against a pattern, or named for what has one line (a title, a login, a
+                // branch) or none (a number, a hash)
+                let read = read.map(|v| v.trim());
+                if read.is_some() && !self.classic_spend(run.s.len()) {
+                    continue;
+                }
+                if read.map(|v| crate::classic::checked_var(&run.s, v) || crate::classic::flattened_var(&run.s, v) || crate::classic::enum_var(&run.s, v) || crate::classic::textless_name(v) || rx!(r"(?i)(?:^|_)(?:title|login|author|user|branch|ref|label)$").is_match(v)).unwrap_or(false) {
+                    continue;
+                }
+                // an earlier variable on the way was checked against a pattern: what was looked
+                // up with it is the repository's own record
+                let mut earlier = t.hops.iter().filter_map(|h| h.text.strip_prefix("read from shell variable $")).map(|v| v.trim()).filter(|v| Some(*v) != read).take(4).peekable();
+                if earlier.peek().is_some() && !self.classic_spend(run.s.len()) {
+                    continue;
+                }
+                if earlier.any(|v| crate::classic::checked_var(&run.s, v)) {
+                    continue;
+                }
                 let t = t.then("written to $GITHUB_ENV, where a second line sets any variable for the later steps", &cx.file, sink.line);
                 if t.source == ARTIFACT {
                     art_ln = if art_ln == 0 { sink.line } else { art_ln };
@@ -3240,23 +3451,81 @@ impl Analyzer {
         .to_string();
         let sid = st.get("id").text().to_lowercase();
         let lines = if run.is_empty() { Vec::new() } else { crate::classic::command_lines(run) };
+        // a checkout the agent rules count, as the GHA rules see it: a run step has to put the
+        // head in the working tree, and a ref written per event has to give the head on a
+        // privileged one
+        let checked_out_at = if checkout.is_some() && !run.is_empty() { crate::classic::pr_checkout_line(&lines) } else { None };
+        let step_if = st.get("if").text();
+        let same_repo_only = rx!(r"fork\w*\s*(?:!=\s*'?true|==\s*'?false)|full_name\s*==\s*github\.repository\b|github\.repository\s*==\s*[\w.]*head[\w.]*full_name").is_match(step_if);
+        // a checkout of a repository the workflow names (a secret, a variable, a fixed `env:`)
+        // is not the pull request's
+        let repov = st.get("with").get("repository").text();
+        let fixed_repo = !repov.trim().is_empty() && {
+            let refs = crate::expr::expressions(repov).into_iter().flat_map(|(_, b)| crate::expr::refs(b)).collect::<Vec<_>>();
+            !refs.is_empty() && refs.iter().all(|r| {
+                r.starts_with("secrets.") || r.starts_with("vars.")
+                    || r.strip_prefix("env.").map(|n| jc.env_text.iter().any(|(k, v)| {
+                        k.eq_ignore_ascii_case(n)
+                            && crate::expr::expressions(v).into_iter().flat_map(|(_, b)| crate::expr::refs(b)).all(|r| r.starts_with("secrets.") || r.starts_with("vars."))
+                    })).unwrap_or(false)
+            })
+        };
+        // a branch named by the event, checked out of this repository: a fork's branch is not
+        // there, and what is there under that name is the repository's own
+        let by_name = uses.starts_with("actions/checkout") && {
+            let refv = st.get("with").get("ref").text();
+            rx!(r"workflow_run\.head_branch|github\.head_ref|pull_request\.head\.ref").is_match(refv)
+                && !rx!(r"sha|refs/pull|pull/|merge").is_match(refv)
+                && !rx!(r"head_repository|head\.repo|outputs|inputs|needs|env\.").is_match(&repov)
+        };
+        let checkout = checkout.filter(|_| !same_repo_only && !fixed_repo && !by_name).filter(|_| {
+            if !run.is_empty() {
+                return checked_out_at.is_some();
+            }
+            let refv = st.get("with").get("ref").text();
+            // the pull request of the event is there only on its own events; on issue_comment or
+            // workflow_run, `github.event.pull_request.head.sha` is empty and the default branch
+            // is checked out
+            let pr_events = cx.triggers.iter().any(|(k, _)| matches!(k.as_str(), "pull_request_target" | "pull_request_review" | "pull_request_review_comment"));
+            if !pr_events && rx!(r"^\s*\$\{\{\s*github\.event\.pull_request\.head\.(?:sha|ref)\s*\}\}\s*$").is_match(refv) {
+                return false;
+            }
+            if !pr_events && refv.contains("pull_request.head.") {
+                // the same, as one alternative among others: what the others name decides
+                let rest = rx!(r"github\.event\.pull_request\.head\.(?:sha|ref)").replace_all(refv, |_| "''".to_string());
+                let events: Vec<&str> = cx.triggers.iter().map(|(k, _)| k.as_str()).filter(|k| matches!(*k, "issue_comment" | "workflow_run")).collect();
+                return crate::classic::ref_names_head(&rest, &events);
+            }
+            if !refv.contains("event_name") {
+                return true;
+            }
+            let events: Vec<&str> = cx.triggers.iter().map(|(k, _)| k.as_str()).filter(|k| matches!(*k, "pull_request_target" | "issue_comment" | "workflow_run" | "pull_request_review" | "pull_request_review_comment")).collect();
+            crate::classic::ref_names_head(refv, &events)
+        });
         let ystr = st.get("run").as_ystr();
         let line_at = |i: usize| ystr.map(|y| y.line_of(i)).unwrap_or(ln);
         // a run step that itself checks the pull request out: only what comes after that counts
-        let from_idx = if checkout.is_some() && !run.is_empty() {
-            lines.iter().position(|(_, l)| l.contains("checkout") || l.contains("FETCH_HEAD") || l.contains("git fetch")).map(|p| p + 1).unwrap_or(lines.len())
-        } else {
-            0
-        };
+        let from_idx = if checkout.is_some() && !run.is_empty() { checked_out_at.map(|p| p + 1).unwrap_or(lines.len()) } else { 0 };
         // what the step runs: (command, line), for the workspace's root and for a folder
         let runs_in = |dir: Option<&str>| -> Option<(String, usize)> {
             let dir = dir.filter(|d| !(wd == *d || wd.starts_with(&format!("{d}/"))));
-            for (i, l) in lines.iter().skip(from_idx) {
+            for (k, (i, l)) in lines.iter().enumerate().skip(from_idx) {
                 if let Some(cmd) = crate::classic::runs_workspace_code(l, dir) {
-                    return Some((format!("`{cmd}`"), line_at(*i)));
+                    // the script was put back from a trusted ref first
+                    // (`git checkout origin/main -- tools/run.sh`)
+                    let restored = self.classic_spend(k * 64) && cmd.split_whitespace().filter(|w| w.contains('/')).any(|w| {
+                        let base = w.rsplit('/').next().unwrap_or(w);
+                        lines[..k].iter().any(|(_, p)| {
+                            (rx!(r"\bgit\s+(?:checkout|restore)\b[^;&|]*\s--\s").is_match(p) && p.contains(w))
+                                || (!base.is_empty() && rx!(r"^\s*(?:cp|install)\s").is_match(p) && p.contains(base))
+                        })
+                    });
+                    if !restored {
+                        return Some((format!("`{cmd}`"), line_at(*i)));
+                    }
                 }
             }
-            if uses.starts_with("./") {
+            if uses.starts_with("./") && !uses.starts_with("./../") {
                 let inside = match dir {
                     None => true,
                     Some(d) => uses.trim_start_matches("./").starts_with(&format!("{d}/")),
@@ -3269,10 +3538,23 @@ impl Analyzer {
             if dir.is_none() && runner.iter().any(|a| uses.starts_with(a)) {
                 return Some((format!("`{}`", st.get("uses").text().split('@').next().unwrap_or("")), ln));
             }
+            // a Docker build of the checkout runs its Dockerfile's `RUN` lines
+            if uses.starts_with("docker/build-push-action@") || uses.starts_with("docker/bake-action@") {
+                let ctx = st.get("with").get("context").text().trim().trim_start_matches("./").trim_end_matches('/').to_string();
+                let in_tree = match dir {
+                    None => ctx.is_empty() || ctx == "." || (!ctx.contains("://") && !ctx.contains('$') && !ctx.starts_with('/') && !ctx.starts_with("..") && !ctx.starts_with("git")),
+                    Some(d) => ctx == d || ctx.starts_with(&format!("{d}/")),
+                };
+                // with no context, build-push-action builds the repository from git, at the event's ref
+                let git_ctx = ctx.is_empty() && uses.starts_with("docker/build-push-action@");
+                if in_tree && !git_ctx {
+                    return Some((format!("`{}` (the checkout's Dockerfile)", st.get("uses").text().split('@').next().unwrap_or("")), ln));
+                }
+            }
             None
         };
-        let state = self.classic_jobs.borrow().last().map(|j| (j.tree.clone(), j.art_root.clone(), j.art_dirs.clone(), j.pwn_reported, j.art_run_reported)).unwrap();
-        let (tree, art_root, art_dirs, pwn_done, art_done) = state;
+        let state = self.classic_jobs.borrow().last().map(|j| (j.tree.clone(), j.art_root.clone(), j.art_dirs.clone(), j.pwn_reported, j.art_run_reported, j.art_root_adds, j.tree_blocked, j.trusted_dirs.clone())).unwrap();
+        let (tree, art_root, art_dirs, pwn_done, art_done, art_adds, tree_blocked, trusted_dirs) = state;
         let tree = tree.or_else(|| checkout.map(|t| (t.clone(), None)).filter(|_| !run.is_empty()));
         if let (Some((t, dir)), false) = (&tree, pwn_done) {
             if let Some((cmd, at)) = runs_in(dir.as_deref()) {
@@ -3283,6 +3565,11 @@ impl Analyzer {
                     shift = -1;
                     extra.push("Runs only when a trusted person comments, reviews or labels; the code it then runs is still the pull request author's, and may change after that person looked.".to_string());
                 }
+                let refused_on = |e: &String| e == "pull_request_target" || e == "workflow_run";
+                if tree_blocked && !t.events.is_empty() && t.events.iter().all(refused_on) && tree.as_ref().map(|(tt, _)| tt.hops.first().map(|h| h.line) == t.hops.first().map(|h| h.line)).unwrap_or(false) {
+                    shift -= 2;
+                    extra.push("The checkout is actions/checkout v7 or later without `allow-unsafe-pr-checkout`, which turns away a fork's pull request under `pull_request_target` and `workflow_run`; a branch of this repository, pushed by someone with write access, still runs.".to_string());
+                }
                 let msg = format!("{cmd} runs code from the pull request's checkout (its scripts, build files or configuration) in a job that holds the base repository's token and secrets.");
                 self.classic_report("GHA002", crate::classic::TITLE_PWN, msg, vec![t], cx, jc, at, crate::classic::FIX_PWN, shift, extra);
                 self.classic_jobs.borrow_mut().last_mut().unwrap().pwn_reported = true;
@@ -3290,9 +3577,15 @@ impl Analyzer {
         }
         if !art_done {
             let mut hit: Option<(Taint, String, usize)> = None;
+            let mut adds_only = false;
             if let Some(t) = &art_root {
-                if let Some((cmd, at)) = runs_in(None) {
+                if let Some((cmd, at)) = runs_in(None).filter(|(c, _)| {
+                    // what runs is out of a folder checked out from the repository after the
+                    // artifact came
+                    !trusted_dirs.iter().any(|d| c.contains(&format!("./{d}/")) || c.contains(&format!("`{d}/")) || c.contains(&format!(" {d}/")))
+                }) {
                     hit = Some((t.clone(), format!("{cmd} runs code from the workspace that the artifact was unpacked over"), at));
+                    adds_only = art_adds;
                 }
             }
             for (d, t) in &art_dirs {
@@ -3305,7 +3598,12 @@ impl Analyzer {
             }
             if let Some((t, what, at)) = hit {
                 let msg = format!("{what}: the run that made it can be a fork's pull request, and this job holds the base repository's token and secrets.");
-                self.classic_report("GHA003", crate::classic::TITLE_ARTIFACT, msg, vec![t], cx, jc, at, crate::classic::FIX_ARTIFACT, 0, Vec::new());
+                let (shift, extra) = if adds_only {
+                    (-1, vec!["The command that unpacked it keeps files already there (`gh run download`, `unzip` without `-o`): the artifact can add files, such as a module or a configuration file the command loads, but not replace the script itself.".to_string()])
+                } else {
+                    (0, Vec::new())
+                };
+                self.classic_report("GHA003", crate::classic::TITLE_ARTIFACT, msg, vec![t], cx, jc, at, crate::classic::FIX_ARTIFACT, shift, extra);
                 self.classic_jobs.borrow_mut().last_mut().unwrap().art_run_reported = true;
             }
         }
@@ -3337,8 +3635,29 @@ impl Analyzer {
             let path = st.get("with").get("path").text().trim().trim_start_matches("./").trim_end_matches('/').to_string();
             let dir = if path.is_empty() || path == "." || path.contains('$') { None } else { Some(path) };
             state.tree = Some((t.clone(), dir));
+            let allow = st.get("with").get("allow-unsafe-pr-checkout").text();
+            let pinned = rx!(r"^actions/checkout@[0-9a-f]{40}$").is_match(&uses);
+            let uses_v = if pinned {
+                // the version in the comment on the line of `uses:`
+                let line = match st.get("uses") { Y::Str(y) => y.line, _ => 0 };
+                let mut cache = self.classic_lines.borrow_mut();
+                if cache.as_ref().map(|(f, _)| f != &cx.file).unwrap_or(true) && self.classic_spend(4096) {
+                    let text = std::fs::read_to_string(self.root.join(&cx.file)).unwrap_or_default();
+                    let _ = self.classic_spend(text.len());
+                    *cache = Some((cx.file.clone(), text.lines().map(|l| l.to_string()).collect()));
+                }
+                let raw = cache.as_ref().filter(|(f, _)| f == &cx.file).and_then(|(_, ls)| ls.get(line.saturating_sub(1))).cloned().unwrap_or_default();
+                rx!(r"#\s*(v\d+)").find(&raw).and_then(|m| m.get(1)).map(|v| format!("actions/checkout@{v}")).unwrap_or_else(|| uses.clone())
+            } else {
+                uses.clone()
+            };
+            state.tree_blocked = crate::classic::checkout_blocks_forks(&uses_v, allow);
         } else if uses.starts_with("actions/checkout") {
             let path = st.get("with").get("path").text().trim().trim_start_matches("./").trim_end_matches('/');
+            if !path.is_empty() && path != "." && !path.contains('$') {
+                // the folder is emptied and filled with the repository's own files
+                state.trusted_dirs.push(path.to_string());
+            }
             if path.is_empty() || path == "." {
                 // the repository's own files at the root: what was there before is gone
                 state.tree = None;
@@ -3362,26 +3681,39 @@ impl Analyzer {
                 })
                 .filter(|_| false)
         });
+        // a run step that lists or fetches artifacts some other way than `gh run download` (an API
+        // call, a zip it saves) unpacks nothing by itself
+        let artifact = artifact.filter(|_| !uses.is_empty() || rx!(r"\bgh\s+run\s+download\b").is_match(run));
         if let Some(t) = artifact {
             let dir = if uses.is_empty() {
-                rx!(r"\s(?:-D|--dir)[= ]+['\x22]?([\w./-]+)").find(run).and_then(|m| m.get(1).map(|s| s.to_string())).unwrap_or_default()
+                rx!(r"\s(?:-D|--dir)[= ]+['\x22]?([\w./${}-]+)").find(run).and_then(|m| m.get(1).map(|s| s.to_string())).unwrap_or_default()
             } else {
                 st.get("with").get("path").text().trim().to_string()
             };
             let dir = artifact_path(&dir);
             if dir.is_empty() || dir == "." {
                 state.art_root = Some(t);
+                state.art_root_adds = uses.is_empty();
             } else if !dir.contains('$') {
                 state.art_dirs.push((dir, t));
             }
         }
         if let (Some(t), true) = (state.art_zip.clone(), run.contains("unzip")) {
-            if let Some(m) = rx!(r"\bunzip\b[^\n;&|]*").find(run) {
+            if let Some(m) = rx!(r"\bunzip\b[^\n;&|]*").find(run).filter(|m| {
+                // members named after the archive: only those come out
+                let words: Vec<&str> = m.as_str().split_whitespace().skip(1).filter(|w| !w.starts_with('-')).collect();
+                let at = words.iter().position(|w| w.trim_matches(|c| c == '"' || c == '\'').ends_with(".zip"));
+                let after: Vec<&&str> = at.map(|i| words[i + 1..].iter().filter(|w| !w.starts_with('>')).collect()).unwrap_or_default();
+                after.is_empty() || m.as_str().contains(" -d ")
+            }) {
                 let cmd = m.as_str();
                 match rx!(r"\s-d\s+['\x22]?([\w./${}-]+)").find(cmd).and_then(|d| d.get(1).map(artifact_path)) {
                     Some(d) if !d.is_empty() && d != "." && !d.contains('$') => state.art_dirs.push((d, t)),
                     Some(d) if d.contains('$') => {}
-                    _ => state.art_root = Some(t),
+                    _ => {
+                        state.art_root = Some(t);
+                        state.art_root_adds = !rx!(r"\s-\w*o\b").is_match(cmd);
+                    }
                 }
             }
         }

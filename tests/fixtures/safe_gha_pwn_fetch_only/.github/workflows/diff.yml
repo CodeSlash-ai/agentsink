@@ -1,0 +1,20 @@
+name: Catalogue diff
+on:
+  pull_request_target:
+    paths: ['catalogue.md']
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  diff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.base_ref }}
+      - name: Diff the entries
+        run: |
+          git fetch origin pull/${{ github.event.pull_request.number }}/head:incoming
+          git diff ${{ github.base_ref }}...incoming -- catalogue.md > entries.patch
+          git checkout incoming -- catalogue.md
+      - run: python3 tools/check_entries.py entries.patch

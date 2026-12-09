@@ -18,6 +18,14 @@ pub struct JobState {
     pub tree: Option<(Taint, Option<String>)>,
     /// Artifacts of the triggering run unpacked over the workspace's root.
     pub art_root: Option<Taint>,
+    /// The pull request was checked out by actions/checkout v7 or later without
+    /// `allow-unsafe-pr-checkout`, which turns away a fork's pull request on these triggers.
+    pub tree_blocked: bool,
+    /// Folders a later checkout filled with the repository's own files.
+    pub trusted_dirs: Vec<String>,
+    /// The artifact at the root was unpacked by a command that keeps files already there
+    /// (`gh run download`, `unzip` without `-o`): it can only add files.
+    pub art_root_adds: bool,
     /// ... and into folders of their own.
     pub art_dirs: Vec<(String, Taint)>,
     /// A zip of them saved by a script, not unpacked yet.
@@ -223,7 +231,7 @@ pub fn runs_workspace_code(line: &str, dir: Option<&str>) -> Option<String> {
     }
     // what is quoted is an argument, not a command (`echo "run npm install"`)
     let bare = rx!(r#""(?:[^"\\]|\\.)*"|'[^']*'"#).replace_all(t, |_| "\"\"".to_string());
-    let at = r"(?:^|[;&|(`]\s*|\$\(\s*|\b(?:sudo|exec|time|then|do|else)\s+)(?:[A-Za-z_]\w*=\S*\s+)*";
+    let at = r"(?:^|[;&|(`]\s*|\$\(\s*|\b(?:sudo|exec|time|then|do|else)\s+)(?:[A-Za-z_]\w*=[^\s`(]*\s+)*";
     let found = rx!(&format!(
         concat!(
             "{at}(",
@@ -266,9 +274,13 @@ pub fn runs_workspace_code(line: &str, dir: Option<&str>) -> Option<String> {
         // a script run by absolute path, or out of the runner's folders, is not the checkout's
         if rx!(r"^(?:bash|sh|zsh|python3?|node|ruby|perl|pwsh|tsx|ts-node)\s").is_match(&cmd) || cmd.starts_with("./") {
             let target = cmd.rsplit(char::is_whitespace).next().unwrap_or("");
-            if target.starts_with('/') || target.contains('$') {
+            if target.starts_with('/') || target.contains('$') || target.starts_with("../") || target.starts_with("./../") {
                 continue;
             }
+        }
+        // pointed at a folder out of the workspace (`uv sync --directory "$RUNNER_TEMP/trusted"`)
+        if rx!(r#"(?:--directory|--project|--cwd|--prefix|--manifest-path|--file|-C|-f)[= ]+['"]?(?:\$\{?RUNNER_TEMP|\$\{\{\s*runner\.temp|/tmp/|~/)"#).is_match(t) {
+            continue;
         }
         if let Some(dir) = dir {
             // the pull request's files sit in a folder of their own: the line has to go there, by
@@ -333,6 +345,189 @@ pub fn command_lines(script: &str) -> Vec<(usize, String)> {
     out
 }
 
+/// Does a `run:` script put a pull request's head in the working tree, and at which of its
+/// command lines? `gh pr checkout`, or `git checkout` / `switch` / `reset --hard` / `merge` of a
+/// ref named for the pull request (or of FETCH_HEAD right after fetching one). A fetch alone, a
+/// `git show` or `git diff`, and a checkout of single paths (`git checkout FETCH_HEAD -- docs/`)
+/// leave the files of the base where they are.
+pub fn pr_checkout_line(lines: &[(usize, String)]) -> Option<usize> {
+    let pr_ref = r"(?:[\w./${}-]*(?:pull/|refs/pull|pr[-_]?head|\bpr\b|HEAD_SHA|HEAD_REF|PR_SHA|PR_HEAD|PR_REF|PR_BRANCH|head\.sha|head\.ref|head_ref|pr-sha|pr_sha)[\w./${}-]*)";
+    let mut fetched_pr = false;
+    for (i, (_, l)) in lines.iter().enumerate() {
+        if rx!(r"\bgh\s+pr\s+checkout\b").is_match(l) {
+            return Some(i);
+        }
+        if rx!(r"\bgit\s+fetch\b").is_match(l) {
+            fetched_pr = rx!(&format!(r"\bgit\s+fetch\b[^;&|]*{pr_ref}")).is_match(l);
+        }
+        for m in rx!(r"\bgit\s+(?:checkout|switch|reset\s+--hard|merge)(?![\w-])[^;&|]*").find_all(l) {
+            let cmd = m.as_str();
+            if rx!(r"\s--\s").is_match(cmd) || cmd.trim_end().ends_with(" --") {
+                continue; // single paths out of the ref
+            }
+            let names_pr = rx!(&format!(r"(?:\s|['\x22]){pr_ref}")).is_match(cmd);
+            if names_pr || (fetched_pr && cmd.contains("FETCH_HEAD")) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Can a checkout's `ref:` be a pull request's head on one of `events`? A branch of the
+/// expression guarded by `github.event_name == 'x'` for another event is left out, so
+/// `event_name == 'pull_request' && head.sha || base.sha` gives the base on pull_request_target.
+pub fn ref_names_head(refv: &str, events: &[&str]) -> bool {
+    let head = |t: &str| rx!(r"pull_request\.head\.|refs/pull/|pull/|github\.head_ref|workflow_run\.head_|merge_commit_sha|head[_-]?sha|pr[_-]?(?:sha|head|ref)").is_match(&t.to_lowercase());
+    if !refv.contains("${{") {
+        return head(refv);
+    }
+    let mut outside = String::new();
+    let mut last = 0;
+    for (off, body) in crate::expr::expressions(refv) {
+        outside.push_str(&refv[last..off]);
+        last = off + body.len() + 5;
+        let live = |b: &str| -> bool {
+            split_top(strip_parens(b), "&&").iter().all(|t| {
+                let t = strip_parens(t);
+                match rx!(r"^github\.event_name\s*(==|!=)\s*'([\w-]+)'$").find(t) {
+                    Some(m) => {
+                        let same = events.contains(&m.get(2).unwrap_or(""));
+                        if m.get(1) == Some("==") { same || events.is_empty() } else { !(same && events.len() == 1) }
+                    }
+                    None => true,
+                }
+            })
+        };
+        for branch in split_top(strip_parens(body), "||") {
+            if !live(&branch) {
+                continue;
+            }
+            let ands = split_top(strip_parens(&branch), "&&");
+            let value = ands.last().cloned().unwrap_or_default();
+            if head(&value) {
+                return true;
+            }
+        }
+    }
+    outside.push_str(refv.get(last..).unwrap_or(""));
+    head(&outside)
+}
+
+/// A name a value passed through that says it holds no text: an id, a number, a hash, a URL, a
+/// flag (`pr_number`, `head_sha`, `submission_id`, `is_draft`). What arrives under such a name
+/// was picked out of the text, not the text itself.
+pub fn textless_name(name: &str) -> bool {
+    rx!(r"(?i)(?:^|[_-])(?:id|ids|sha|shas|number|num|nr|count|draft|date|time|size|ok|exists|enabled|skip|conclusion|outcome|digest|hash|port|pr|issue|index|is[_-]\w+|has[_-]\w+|should[_-]\w+)$|^(?:is|has|should)[A-Z_]").is_match(name)
+}
+
+/// A name for what the base repository holds, not the pull request's author (`base_ref`,
+/// `target_branch`, `head_repo`: a repository's name has no characters a shell reads).
+pub fn base_name(name: &str) -> bool {
+    rx!(r"(?i)^(?:base|default|target)(?:[_-]|$)|(?:^|[_-])(?:repo|repository|owner|full_name)$").is_match(name)
+}
+
+/// The names of the variables, outputs and inputs a taint went through, from its hops.
+pub fn hop_names(hop: &str) -> Option<&str> {
+    rx!(r"(?:step output|job output|output|input) `([\w-]+)`|environment variable ([A-Za-z_]\w*)|shell variable \$([A-Za-z_]\w*)").find(hop).and_then(|m| m.first_group())
+}
+
+/// Does the script test `$name` against a pattern anchored at both ends with no wildcard that
+/// can take a newline (`[[ "$pr" =~ ^[0-9]+$ ]]`, `case`-free)? Such a value, if the script goes
+/// on, is a number, a hash or a word, whichever way the test is used to stop it.
+/// Is `$name` set by a `jq` filter that only reads fields of a fixed set of values (a pull
+/// request's `.state`, `.merged`, `.draft`, a number, a hash)?
+pub fn enum_var(script: &str, name: &str) -> bool {
+    if name.is_empty() || !script.contains("jq") {
+        return false;
+    }
+    for m in rx!(r#"(?m)^\s*(?:local\s+|export\s+)?([A-Za-z_]\w*)=["']?\$\([^\n]*?\bjq\s+(?:-\w+\s+)*'([^'\n]*)'"#).find_all(script) {
+        if m.get(1) != Some(name) {
+            continue;
+        }
+        let filter = m.get(2).unwrap_or("");
+        let fields: Vec<&str> = rx!(r"\.([A-Za-z_]\w*)").find_all(filter).into_iter().filter_map(|f| f.get(1)).collect();
+        return !fields.is_empty()
+            && fields.iter().all(|f| textless_name(f) || rx!(r"^(?:state|merged|mergeable|mergeable_state|locked|status|conclusion|event|action)$").is_match(f));
+    }
+    false
+}
+
+pub fn checked_var(script: &str, name: &str) -> bool {
+    if name.is_empty() || !script.contains("=~") {
+        return false;
+    }
+    for m in rx!(r#"\$\{?([A-Za-z_]\w*)\}?"?\s*=~\s*['"]?\^([^\s'"]*)\$['"]?\s*\]\]"#).find_all(script) {
+        if m.get(1) == Some(name) && !m.get(2).unwrap_or(".").contains('.') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Is `$name` set from a command that leaves one line (`tr -d '\n'`, `head -1`, `jq -c`,
+/// `base64 -w0`, or a function of the script named for it, `oneline`, `single_line`)?
+pub fn flattened_var(script: &str, name: &str) -> bool {
+    if name.is_empty() || !script.contains(name) {
+        return false;
+    }
+    script.lines().any(|l| {
+        let l = l.trim_start();
+        // `name=${raw//[^a-zA-Z0-9.-]/}`: whatever is not in the class is dropped
+        if l.strip_prefix(name).map(|r| rx!(r"^=\x22?\$\{\w+//\[\^").is_match(r)).unwrap_or(false) {
+            return true;
+        }
+        let l = l.strip_prefix("local ").or_else(|| l.strip_prefix("export ")).unwrap_or(l);
+        l.strip_prefix(name).map(|r| r.starts_with("=$(")).unwrap_or(false)
+            && rx!(r"(?i)\btr\s+(?:-\w+\s+)*-d\b[^|)]*\\n|\btr\s+['\x22]\\n['\x22]|\bhead\s+-(?:n\s*)?1\b|\bjq\s+(?:-\w+\s+)*-c\b|--compact-output|\bbase64\b|one_?line|single_?line|flatten").is_match(l)
+    })
+}
+
+/// Does a job's `if:` let in a `workflow_run` only when the run that triggered it was not for a
+/// pull request? Each `||` branch either names another event or tests `workflow_run.event`
+/// against `push`, `release`, `schedule` and the like.
+pub fn run_not_pr(cond: &str) -> bool {
+    // the run was for the commit the workflow runs on: the default branch's head
+    if rx!(r"workflow_run\.head_sha\s*==\s*github\.sha\b").is_match(cond) && crate::expr::or_branches(cond).len() == 1 {
+        return true;
+    }
+    if !cond.contains("workflow_run.event") {
+        return false;
+    }
+    crate::expr::or_branches(cond).iter().all(|b| {
+        let other_event = rx!(r"github\.event_name\s*==\s*'([\w-]+)'").find(b).and_then(|m| m.get(1)).map(|e| e != "workflow_run").unwrap_or(false);
+        let not_pr = rx!(r"workflow_run\.event\s*==\s*'(?!pull_request)[\w-]+'|workflow_run\.event\s*!=\s*'pull_request'").is_match(b);
+        other_event || not_pr
+    })
+}
+
+/// actions/checkout from v7 on refuses a fork's pull request under `pull_request_target` and
+/// `workflow_run` unless `allow-unsafe-pr-checkout` is set. Is this step such a checkout? A
+/// version pinned by commit hash is not known and counts as allowed.
+pub fn checkout_blocks_forks(uses: &str, allow: &str) -> bool {
+    let Some(v) = uses.strip_prefix("actions/checkout@v") else { return false };
+    let major: u32 = v.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let allow = allow.trim();
+    major >= 7 && (allow.is_empty() || allow.eq_ignore_ascii_case("false"))
+}
+
+/// A job condition that lets only one named account start it (`github.actor == 'renovate[bot]'`,
+/// `issue.user.id == 42`). An outsider cannot be that account, though tricks that make a bot act
+/// on a fork's branch exist.
+pub fn bot_only(cond: &str) -> Option<String> {
+    let m = rx!(r"github\.(?:triggering_)?actor\s*==\s*'([^']+)'|github\.event\.(?:pull_request|issue|comment|sender)\.user\.(?:login|id)\s*==\s*'?([\w\[\]-]+)'?|github\.event\.sender\.(?:login|id)\s*==\s*'?([\w\[\]-]+)'?").find(cond)?;
+    if crate::expr::or_branches(cond).len() > 1 {
+        return None;
+    }
+    m.first_group().map(|s| s.to_string())
+}
+
+/// A job's name, or the file of the reusable workflow it calls, that says it decides who may go
+/// on: an approval, a gate, a permission or actor check.
+pub fn gate_name(name: &str) -> bool {
+    rx!(r"(?i)approv|\bgate\b|[-_]gate|gate[-_]|permission|authori[sz]|trusted|member(?:ship)?\b|check[-_]?(?:actor|user|perm|access|auth|contributor|member)|verify[-_]?(?:actor|user|author)|\ballow").is_match(name)
+}
+
 /// Actions known to run one of their inputs as a script: (action, input, comment marker).
 pub const CODE_INPUTS: &[(&str, &str, &str)] = &[
     ("nick-fields/retry", "command", "#"),
@@ -395,6 +590,46 @@ mod tests {
         assert!(runs_workspace_code("make test", None).is_some());
         assert!(runs_workspace_code("git log --format=make", None).is_none());
         assert!(runs_workspace_code("sudo make install", None).is_some());
+    }
+
+    #[test]
+    fn enum_fields() {
+        let s = "phase=\"$(jq -r 'if .merged then \"merged\" else .state end' pr.json)\"\ntitle=$(jq -r '.title' pr.json)\n";
+        assert!(enum_var(s, "phase"));
+        assert!(!enum_var(s, "title"));
+        assert!(!enum_var(s, "other"));
+    }
+
+    #[test]
+    fn pull_request_checkouts() {
+        let lines = |s: &str| command_lines(s);
+        assert_eq!(runs_workspace_code("PR=`cat ./NR`", None), None);
+        assert_eq!(runs_workspace_code("bash ../trusted/hooks/gate.sh --owed x", None), None);
+        assert_eq!(pr_checkout_line(&lines("git fetch origin refs/pull/7/head:pr-head\nBASE=$(git merge-base origin/main pr-head)")), None);
+        assert!(checked_var("if ! [[ \"${pr_number}\" =~ ^[0-9]+$ ]]; then exit 1; fi", "pr_number"));
+        assert!(!checked_var("[[ \"$t\" =~ ^v.*$ ]]", "t"));
+        assert!(run_not_pr("github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'release')"));
+        assert!(!run_not_pr("github.event.workflow_run.event == 'pull_request'"));
+        assert!(base_name("BASE_REF") && base_name("head_repo") && !base_name("head_ref"));
+        assert!(flattened_var("  where=$(oneline \"$(printf x)\")", "where"));
+        assert!(!flattened_var("where=$(jq -r .body f)", "where"));
+        assert!(flattened_var("M=${RAW//[^a-zA-Z0-9\\-\\.]/}", "M"));
+        assert!(gate_name("check-membership") && gate_name("check_auth"));
+        assert!(checkout_blocks_forks("actions/checkout@v7", "") && !checkout_blocks_forks("actions/checkout@v7", "true") && !checkout_blocks_forks("actions/checkout@v4", "") && !checkout_blocks_forks("actions/checkout@3d3c42e5", ""));
+        assert!(flattened_var("C=$(gh pr view 1 --json commits -q '.commits[].oid' | tr '\\n' ' ')", "C"));
+        assert_eq!(pr_checkout_line(&lines("gh pr checkout 7\nmake")), Some(0));
+        assert_eq!(pr_checkout_line(&lines("git fetch origin pull/7/head:pr-head\ngit diff main...pr-head")), None);
+        assert_eq!(pr_checkout_line(&lines("git fetch origin +refs/pull/7/head\ngit checkout FETCH_HEAD -- spec.emu img/")), None);
+        assert_eq!(pr_checkout_line(&lines("git fetch origin pull/7/head\ngit checkout FETCH_HEAD")), Some(1));
+        assert_eq!(pr_checkout_line(&lines("git fetch origin pull/7/head:pr\ngit fetch origin main\ngit checkout -f FETCH_HEAD")), None);
+        assert!(ref_names_head("${{ github.event.pull_request.head.sha }}", &["pull_request_target"]));
+        assert!(!ref_names_head("${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.pull_request.base.sha }}", &["pull_request_target"]));
+        assert!(ref_names_head("refs/pull/${{ github.event.number }}/merge", &["pull_request_target"]));
+        assert!(textless_name("pr_number") && textless_name("head_sha") && textless_name("SUBMISSION_ID") && !textless_name("branch") && !textless_name("title"));
+        assert_eq!(bot_only("github.actor == 'renovate[bot]'").as_deref(), Some("renovate[bot]"));
+        assert_eq!(bot_only("github.event.issue.state == 'open' && github.event.issue.user.id == 42").as_deref(), Some("42"));
+        assert_eq!(bot_only("github.actor == 'a' || github.event_name == 'push'"), None);
+        assert!(gate_name("check-actor-permissions") && gate_name("wait_approve") && gate_name("pr-gate.yml") && !gate_name("build"));
     }
 
     #[test]

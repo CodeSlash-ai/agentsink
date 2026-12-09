@@ -341,8 +341,39 @@ For the GHA rules:
   delimiter is quoted cannot get out, and is not reported there; a body or a commit message can.
 - `actions/github-script` that reads the pull request or issue back (`pulls.get`, `issues.get`)
   and sets a field its author wrote (`head.ref`, `title`, `body`) as an output.
+- A value that went through an output, input or variable named for an id, a number, a hash, a
+  URL or a flag (`pr_number`, `head_sha`, `submission_id`, `is_draft`) is taken as picked out of
+  the text, not the text, and is not reported; so is one named for what the base repository
+  holds (`base_ref`, `head_repo`). In `actions/github-script`, `${{ toJSON(x) }}` is an escaped
+  string and is not reported; in a shell script it is.
+- Text that reached the paste through a script's own processing (the `result` of an
+  `actions/github-script` step, or three or more variables and files of a shell script) is one
+  level lower, with a note: the scanner does not see what that processing kept of it.
+- A checkout of a branch by name (`ref: ${{ github.event.workflow_run.head_branch }}`) from the
+  repository itself is the repository's own branch of that name, not a fork's code; nor is a
+  checkout of a repository named by a secret, a variable or a fixed `env:` value. A folder that a
+  later checkout fills with the repository's files is not the artifact's.
+- For GHA003 and GHA004 a value written to `$GITHUB_ENV` is not reported when the script checks
+  it against an anchored pattern first (`[[ "$n" =~ ^[0-9]+$ ]]`), sets it through a command that
+  leaves one line (`tr -d '\n'`, `head -1`, `jq -c`, a function named `oneline`), or, for text
+  read through the API, names it for a number or a hash (`PR_NUMBER=`), or a title, login or branch.
+  Nor when it is set by a `jq` filter that reads only fields with a fixed set of values (`.state`,
+  `.merged`, a number), or when a variable earlier on its way was checked against such a pattern
+  (the number a lookup was made with). `jq --ascii-output` leaves one line too.
 - For GHA002, the checkouts the agent rules already recognise (the head's ref or SHA, `refs/pull/`,
-  `gh pr checkout`, the triggering run's head on `workflow_run`). A checkout into a folder of its
+  `gh pr checkout`, the triggering run's head on `workflow_run`), narrowed: a `run:` step has to
+  put the head in the working tree (`gh pr checkout`, or `git checkout`, `switch` or `reset
+  --hard` of the pull request's ref or of `FETCH_HEAD` after fetching it); fetching it, `git show`
+  or `git diff` of it, or checking out single paths from it (`git checkout FETCH_HEAD -- docs/`)
+  is not running it. A `ref:` written per event (`event_name == 'pull_request' && head.sha ||
+  base.sha`) counts only if it gives the head on a privileged event, and
+  `github.event.pull_request.head.sha` counts only on the pull request events that carry it (on
+  `issue_comment` it is empty and the default branch is checked out; as one alternative among
+  others, the others decide). A command pointed at a folder
+  out of the workspace (`--directory "$RUNNER_TEMP/trusted"`, a script under `../`) does not run
+  the checkout, nor does a script put back from a trusted ref just before (`git checkout
+  origin/main -- tools/run.sh`); a checkout step whose `if:` leaves out forks
+  (`is_fork != 'true'`) is not the outsider's. A checkout into a folder of its
   own (`path:`) counts only for commands that go there (`cd`, `working-directory:`, a script of
   that folder); a later checkout of the repository at the root ends it. One finding per job, at
   the first step that runs the code.
@@ -350,6 +381,17 @@ For the GHA rules:
   `dawidd6/action-download-artifact`, `gh run download`, and a zip saved by `actions/github-script`
   then unpacked with `unzip`. Files of an artifact are followed through the shell into
   `$GITHUB_ENV`, step outputs and `${{ }}`.
+- actions/checkout v7 and later turn away a fork's pull request under `pull_request_target` and
+  `workflow_run` unless `allow-unsafe-pr-checkout` is set (per the action's own documentation); after such a checkout (a version tag, or a commit hash with
+  the version in the comment after it) GHA002 is two levels lower: a branch of the repository
+  itself still runs.
+- An artifact unpacked at the root by a command that keeps files already there (`gh run
+  download`, `unzip` without `-o`) can only add files, and a finding for code run after it is one
+  level lower; `unzip` of named members unpacks only those.
+- A `workflow_run` whose `branches:` are all plain names fixes the triggering run's branch name to
+  one of them, so it is not pasted text an outsider writes (the code of that branch still is). A job
+  whose `if:` admits only runs that were not for a pull request (`workflow_run.event ==
+  'release'`, `workflow_run.head_sha == github.sha`) is not reported for the triggering run.
 - On `workflow_run`, the workflows it follows (`workflows:`) are looked up in the repository: when
   none of them runs for pull requests, the triggering run's branch, commit message and artifacts
   are not an outsider's and nothing is reported; when one cannot be found, the finding is one
@@ -508,7 +550,16 @@ What is not there yet:
 
 The GHA rules go through the same checks: a trusted-users `if:` keeps the finding as a guarded
 path, a label, a home-made authorisation job or an approval environment lowers it one level, and
-`pull_request` alone two. For GHA002 a check on the commenter (`/ok-to-test` by a member) lowers it
+`pull_request` alone two. They also lower a finding one level, with a note, for a job that has an
+`environment:` of any name (its reviewers are set outside the repository), needs a job named for a
+check (`gate`, `approve`, `check-permissions`, `authorize`) or one that is behind such a check,
+has an `if:` that lets only one named account start it (`github.actor == 'some-bot[bot]'`), has a
+step that stops the job on a permission lookup or looks the user up in `CODEOWNERS` or
+`MAINTAINERS`, uses a command action that checks the commenter's permission or team membership, or sits in a reusable
+workflow whose caller needs a label. A job that needs a job waiting for a label is behind that
+label too; a workflow that follows (`workflow_run`) only workflows named for a gate is behind that
+gate; a `run:` script that, before the paste, stops for an actor who is not on a list of trusted
+people lowers the paste one level. For GHA002 a check on the commenter (`/ok-to-test` by a member) lowers it
 one level rather than clearing it: the code that runs is still the pull request author's.
 
 A permission lookup lowers a finding only when it can stop something: its step can fail on the
@@ -568,10 +619,13 @@ that copies the author's association into an output or the prompt and names no r
 - GHA001 does not follow a value through a called script file or a Python or JavaScript program
   into code; only `${{ }}` pastes in the workflow and action files are read. A check of the
   value inside the script (a regular expression, a number test) before the paste is not seen.
+  Names are taken at their word: an output called `pr_number` that holds a title is missed, and one
+  called `branch` that holds a checked number is reported.
 - GHA002 knows install, build and test commands by name; a project's own tool that loads code
   from the checkout under another name is missed, and a command is not known to stop short of
   running code (`make -n`). It does not look into the checked-out files, so it cannot tell that a
-  project has no install scripts.
+  project has no install scripts. The checks that lower it are read by name and shape: an
+  environment with no reviewers, or a job named `gate` that checks nothing, still lowers it.
 - GHA003 does not follow files an `actions/github-script` step reads out of an unpacked artifact
   (`fs.readFileSync`), and treats an artifact as the outsider's whenever a fork's pull request can
   start the run that made it.

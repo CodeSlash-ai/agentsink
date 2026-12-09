@@ -1,0 +1,15 @@
+name: Rerun on request
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+jobs:
+  rerun:
+    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/rerun')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - run: make check

@@ -257,6 +257,10 @@ pub fn run_script(
         sticky_label: None,
         run_logs: None,
         run_upstream: None,
+        classic_gate: None,
+        run_branches_fixed: false,
+        run_not_pr: false,
+        soft_sticky: false,
     };
     let (lv, guard) = (Level::default(), None);
     an.script_work.set(0);

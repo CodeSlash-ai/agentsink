@@ -255,6 +255,46 @@
       "pair": null
     },
     {
+      "name": "gha_pwn_behind_environment",
+      "path": "tests/fixtures/gha_pwn_behind_environment",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A pull request's code is installed and run with secrets, behind an environment whose reviewers approve each run: reported one level lower.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_checkout_allowed",
+      "path": "tests/fixtures/gha_pwn_checkout_allowed",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "actions/checkout v7 told to take a fork's pull request (allow-unsafe-pr-checkout), then npm ci on pull_request_target with a write token.",
+      "pair": "gha_pwn_checkout_refuses_forks"
+    },
+    {
+      "name": "gha_pwn_checkout_refuses_forks",
+      "path": "tests/fixtures/gha_pwn_checkout_refuses_forks",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A pull request's code is installed on pull_request_target after actions/checkout v7 (pinned by hash), which turns away forks without allow-unsafe-pr-checkout: reported two levels lower.",
+      "pair": "gha_pwn_checkout_allowed"
+    },
+    {
+      "name": "gha_pwn_comment_pull_ref",
+      "path": "tests/fixtures/gha_pwn_comment_pull_ref",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "Any commenter's /rerun checks out refs/pull/N/head and runs make with a write token.",
+      "pair": "safe_gha_pwn_comment_head_sha"
+    },
+    {
       "name": "gha_pwn_comment_trusted",
       "path": "tests/fixtures/gha_pwn_comment_trusted",
       "label": "reportable",
@@ -273,6 +313,26 @@
       ],
       "what": "pull_request_target checks out the head and runs npm ci and npm run build with a secret in the job.",
       "pair": "safe_gha_pwn_ignore_scripts"
+    },
+    {
+      "name": "gha_pwn_label_through_check",
+      "path": "tests/fixtures/gha_pwn_label_through_check",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A permission check that also lets a labelled pull request through, on pull_request_target with synchronize: later pushes run pip install -e . with a secret.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_run_docker_build",
+      "path": "tests/fixtures/gha_pwn_run_docker_build",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "workflow_run after a check workflow that runs on pull_request; branches [trunk] is no gate (a fork can name its branch trunk); docker build of the run's head with packages: write.",
+      "pair": "safe_gha_run_docker_git_context"
     },
     {
       "name": "gha_script_branch_target",
@@ -1735,6 +1795,22 @@
       "pair": "p2a_gh_fetch"
     },
     {
+      "name": "safe_gha_artifact_lookup_checked",
+      "path": "tests/fixtures/safe_gha_artifact_lookup_checked",
+      "label": "safe",
+      "rules": [],
+      "what": "",
+      "pair": null
+    },
+    {
+      "name": "safe_gha_artifact_number_checked",
+      "path": "tests/fixtures/safe_gha_artifact_number_checked",
+      "label": "safe",
+      "rules": [],
+      "what": "A number read out of a fork's artifact is checked against ^[0-9]+$ before it is written to $GITHUB_ENV.",
+      "pair": null
+    },
+    {
       "name": "safe_gha_artifact_push_only",
       "path": "tests/fixtures/safe_gha_artifact_push_only",
       "label": "safe",
@@ -1759,6 +1835,22 @@
       "pair": null
     },
     {
+      "name": "safe_gha_pwn_comment_head_sha",
+      "path": "tests/fixtures/safe_gha_pwn_comment_head_sha",
+      "label": "safe",
+      "rules": [],
+      "what": "On issue_comment, github.event.pull_request.head.sha is empty, so the checkout is the default branch.",
+      "pair": "gha_pwn_comment_pull_ref"
+    },
+    {
+      "name": "safe_gha_pwn_fetch_only",
+      "path": "tests/fixtures/safe_gha_pwn_fetch_only",
+      "label": "safe",
+      "rules": [],
+      "what": "The pull request's head is fetched and diffed, and one data file taken from it; the scripts that run are the base's.",
+      "pair": null
+    },
+    {
       "name": "safe_gha_pwn_ignore_scripts",
       "path": "tests/fixtures/safe_gha_pwn_ignore_scripts",
       "label": "safe",
@@ -1772,6 +1864,38 @@
       "label": "safe",
       "rules": [],
       "what": "The pull request is checked out into a folder of its own; only the base repository's code runs.",
+      "pair": null
+    },
+    {
+      "name": "safe_gha_pwn_ref_per_event",
+      "path": "tests/fixtures/safe_gha_pwn_ref_per_event",
+      "label": "safe",
+      "rules": [],
+      "what": "A checkout ref that gives the head only on pull_request and the base on pull_request_target; installing it runs the base's code.",
+      "pair": null
+    },
+    {
+      "name": "safe_gha_run_docker_git_context",
+      "path": "tests/fixtures/safe_gha_run_docker_git_context",
+      "label": "safe",
+      "rules": [],
+      "what": "Same, but the job only runs for push-triggered runs (workflow_run.event == 'push').",
+      "pair": "gha_pwn_run_docker_build"
+    },
+    {
+      "name": "safe_gha_script_tojson",
+      "path": "tests/fixtures/safe_gha_script_tojson",
+      "label": "safe",
+      "rules": [],
+      "what": "An issue title pasted into actions/github-script through toJSON, which gives an escaped JavaScript string.",
+      "pair": null
+    },
+    {
+      "name": "safe_gha_sha_output",
+      "path": "tests/fixtures/safe_gha_sha_output",
+      "label": "safe",
+      "rules": [],
+      "what": "A commit hash read back through the API is pasted into a run script; a hash carries no code.",
       "pair": null
     },
     {

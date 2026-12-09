@@ -1,0 +1,28 @@
+name: Size report
+on:
+  workflow_run:
+    workflows: [Size]
+    types: [completed]
+permissions:
+  pull-requests: write
+jobs:
+  report:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: size-report
+          path: report
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - run: |
+          num="$(cat report/number.txt)"
+          if ! [[ "$num" =~ ^[0-9]+$ ]]; then
+            echo "not a number" >&2
+            exit 1
+          fi
+          echo "REPORT_PR=${num}" >> "$GITHUB_ENV"
+      - run: gh pr comment "$REPORT_PR" --body-file report/size.md
+        env:
+          GH_TOKEN: ${{ github.token }}
