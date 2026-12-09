@@ -3171,6 +3171,13 @@ impl Analyzer {
         if rule == "GHA002" && cx.classic_gate.as_deref() == Some(crate::classic::FORK_GATE) {
             return;
         }
+        // the job checks the commenter before going on, and the text is that person's comment
+        if rule != "GHA002"
+            && cx.classic_gate.as_deref().map(|g| g.contains(crate::classic::COMMENTER)).unwrap_or(false)
+            && taints.iter().all(|t| t.source == "github.event.comment.body" || t.source == "github.event.comment")
+        {
+            return;
+        }
         let (mut base, mut notes) = self.classic_power(jc);
         let from_run = |t: &Taint| !t.events.is_empty() && t.events.iter().all(|e| e == "workflow_run");
         let taints: Vec<Taint> = taints.into_iter().filter(|t| !(from_run(t) && (cx.run_upstream == Some(false) || cx.run_not_pr))).collect();
@@ -3278,9 +3285,13 @@ impl Analyzer {
             if !self.classic_spend(t.len()) {
                 return None;
             }
+            // who the check vouches for: the commenter (whose comment is then trusted text)
+            let commenter = rx!(r"comment\.user\.login|github\.actor\b|sender\.login|GITHUB_ACTOR|triggering_actor").is_match(&t)
+                && !rx!(r"(?:issue|pull_request)\.user\.login|pr_?author|PR_AUTHOR").is_match(&t);
+            let whom = if commenter { crate::classic::COMMENTER } else { "the user" };
             if t.contains("OWNERS") || t.contains("MAINTAINERS") {
                 if let Some(m) = rx!(r"\bgrep\b[^\n]*\b((?:CODE)?OWNERS|MAINTAINERS)\b").find(&t) {
-                    return Some(format!("a step that looks the user up in {}", m.get(1).unwrap_or("OWNERS")));
+                    return Some(format!("a step that looks {whom} up in {}", m.get(1).unwrap_or("OWNERS")));
                 }
             }
             if crate::classic::refuses_forks(&t) {
@@ -3295,7 +3306,7 @@ impl Analyzer {
                 }
             }
             if t.contains("ermission") && rx!(r"collaborators|getCollaboratorPermissionLevel|author_association|check-user-permission").is_match(&t) && rx!(r"\bexit\s+1\b|setFailed|\bthrow\b").is_match(&t) {
-                return Some("a step that stops the job on a permission lookup".to_string());
+                return Some(if commenter { format!("a step that stops the job on a permission lookup of {whom}") } else { "a step that stops the job on a permission lookup".to_string() });
             }
             let u = step.get("uses").text().to_lowercase();
             if rx!(r"check-user-permission|permission-check|actor-permission|check-permissions|slash-command-action|^github/command@|teams?-membership|org-member").is_match(&u) {

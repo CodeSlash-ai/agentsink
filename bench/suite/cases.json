@@ -285,6 +285,16 @@
       "pair": null
     },
     {
+      "name": "gha_paste_issue_body_after_check",
+      "path": "tests/fixtures/gha_paste_issue_body_after_check",
+      "label": "reportable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "The same check, then the issue's body pasted: the issue's author is not the person checked. Medium.",
+      "pair": "safe_gha_paste_own_comment_after_check"
+    },
+    {
       "name": "gha_paste_non_ascii_default",
       "path": "tests/fixtures/gha_paste_non_ascii_default",
       "label": "vulnerable",
@@ -2023,6 +2033,14 @@
       "pair": "gha_paste_non_ascii_default"
     },
     {
+      "name": "safe_gha_paste_own_comment_after_check",
+      "path": "tests/fixtures/safe_gha_paste_own_comment_after_check",
+      "label": "safe",
+      "rules": [],
+      "what": "issue_comment: the job first looks the commenter up in MAINTAINERS, then pastes that person's own comment into run.",
+      "pair": "gha_paste_issue_body_after_check"
+    },
+    {
       "name": "safe_gha_paste_slug_cut",
       "path": "tests/fixtures/safe_gha_paste_slug_cut",
       "label": "safe",
@@ -2035,7 +2053,7 @@
       "path": "tests/fixtures/safe_gha_paste_test_result",
       "label": "safe",
       "rules": [],
-      "what": "Env values that hold only a test's result (`contains(...) && body == '/approve'`) carried through a shell variable and a step output into run: true or false, not text.",
+      "what": "Env values that hold only a test's result (`contains(...) && body == '/approve'`) carried through a shell variable and a step output into run: true or false, not text. And a github-script flag output (`skip_checks`) made from the comment.",
       "pair": "gha_paste_test_then_text"
     },
     {

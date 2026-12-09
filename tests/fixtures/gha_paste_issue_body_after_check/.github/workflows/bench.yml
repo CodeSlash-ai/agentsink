@@ -1,0 +1,21 @@
+name: Bench on command
+on:
+  issue_comment:
+    types: [created]
+jobs:
+  bench:
+    if: github.event.issue.pull_request && contains(github.event.comment.body, '/bench')
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Is a keeper?
+        env:
+          WHO: ${{ github.event.comment.user.login }}
+        run: |
+          if ! grep -Fxq "$WHO" .github/MAINTAINERS; then
+            echo "not a keeper"
+            exit 1
+          fi
+      - run: echo "${{ github.event.issue.body }}" | grep -o 'suite-[a-z]*'

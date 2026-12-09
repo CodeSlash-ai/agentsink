@@ -21,3 +21,12 @@ jobs:
       - run: |
           echo "keeper: ${{ steps.vet.outputs.is_keeper }}"
           echo "go: ${{ steps.vet.outputs.go }}"
+      - id: plan
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = context.payload.comment.body;
+            const skipAll = body.includes('--skip');
+            core.setOutput('skip_checks', skipAll ? 'true' : 'false');
+            core.setOutput('note', body);
+      - run: echo "skip ${{ steps.plan.outputs.skip_checks }}"

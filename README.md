@@ -360,7 +360,8 @@ For the GHA rules:
   read through the API, names it for a number or a hash (`PR_NUMBER=`), or a title, login or branch.
   Nor when it is set by a `jq` filter that reads only fields with a fixed set of values (`.state`,
   `.merged`, a number), or when a variable earlier on its way was checked against such a pattern
-  (the number a lookup was made with). `jq --ascii-output` leaves one line too.
+  (the number a lookup was made with). `jq --ascii-output` leaves one line too, and so does a
+  `jq` pick of one field that holds a line (`.head.ref`, `.title`, `.user.login`).
 - A value cut down on its way by `grep -o` to a class of letters, digits, `_` and `-`
   (`'@[a-zA-Z0-9_-]\+'`), and a field named for a number of a grouped expression
   (`(github.event.pull_request || github.event.issue).number`), are not reported.
@@ -418,6 +419,9 @@ For the GHA rules:
   none of them runs for pull requests, the triggering run's branch, commit message and artifacts
   are not an outsider's and nothing is reported; when one cannot be found, the finding is one
   level lower and says so.
+- A paste or `$GITHUB_ENV` write of the comment's own text is not reported when the job first
+  checks the person who commented (a permission lookup, `MAINTAINERS`): the comment is theirs.
+- An output named for a flag (`skip_tests`) is not text.
 - A called workflow with no `permissions:` block gets the token its caller's job allows; a
   caller that sets one rates the called job by it.
 - A label that asks for a mechanical action (`rebase`, `update-branch`, `backport`) does not lower
@@ -655,8 +659,7 @@ that copies the author's association into an output or the prompt and names no r
   before the paste, and a `workflow_run` of a workflow named for a gate are each one level lower
   whether or not the processing, list or gate holds. A step that writes `$GITHUB_OUTPUT` through a
   here-document taints every output of the step, so a base branch or a number written beside a
-  title is reported. `jq` picks of `.base.ref` or `.head.ref` written to `$GITHUB_ENV` are reported
-  though a branch name cannot hold a newline.
+  title is reported.
 - `github.event.workflow_run.pull_requests[*]` is empty for a fork's pull request, so a checkout
   of its head is not counted; a checkout of `workflow_run.head_branch` by name is the base
   repository's branch of that name, not counted either (its `head_sha` is).

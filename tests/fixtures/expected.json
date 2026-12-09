@@ -1721,5 +1721,15 @@
   "safe_gha_budget_spent": {
     "vulnerable": false,
     "rules": []
+  },
+  "safe_gha_paste_own_comment_after_check": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_paste_issue_body_after_check": {
+    "vulnerable": false,
+    "rules": [
+      "GHA001"
+    ]
   }
 }

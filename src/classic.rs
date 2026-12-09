@@ -43,6 +43,9 @@ pub struct JobState {
     pub art_ids: Vec<String>,
 }
 
+/// How a gate that checks the person who commented names them.
+pub const COMMENTER: &str = "the person who commented";
+
 /// The gate of a job that stops for a fork's pull request.
 pub const FORK_GATE: &str = "a step that stops the job for a fork's pull request";
 
@@ -585,7 +588,7 @@ pub fn ref_names_head(refv: &str, events: &[&str]) -> bool {
 /// flag (`pr_number`, `head_sha`, `submission_id`, `is_draft`). What arrives under such a name
 /// was picked out of the text, not the text itself.
 pub fn textless_name(name: &str) -> bool {
-    rx!(r"(?i)(?:^|[_-])(?:id|ids|sha|shas|number|num|nr|count|draft|date|time|size|ok|exists|enabled|skip|conclusion|outcome|digest|hash|port|pr|issue|index|is[_-]\w+|has[_-]\w+|should[_-]\w+)$|^(?:is|has|should)[A-Z_]").is_match(name)
+    rx!(r"(?i)(?:^|[_-])(?:id|ids|sha|shas|number|num|nr|count|draft|date|time|size|ok|exists|enabled|skip|conclusion|outcome|digest|hash|port|pr|issue|index|run_url|is[_-]\w+|has[_-]\w+|should[_-]\w+)$|^(?:is|has|should)[A-Z_]|^skip[_-](?!.*(?:reason|message|msg|text|body|title|name))\w+$").is_match(name)
 }
 
 /// A name for what the base repository holds, not the pull request's author (`base_ref`,
@@ -613,6 +616,10 @@ pub fn enum_var(script: &str, name: &str) -> bool {
             continue;
         }
         let filter = m.get(2).unwrap_or("");
+        // one path to a field that holds one line: a branch name, a title, a login
+        if rx!(r"^\s*\.[A-Za-z_][\w.]*\.(?:ref|title|login|head_branch)\s*$|^\s*\.(?:title|head_branch)\s*$").is_match(filter) {
+            return true;
+        }
         let fields: Vec<&str> = rx!(r"\.([A-Za-z_]\w*)").find_all(filter).into_iter().filter_map(|f| f.get(1)).collect();
         return !fields.is_empty()
             && fields.iter().all(|f| textless_name(f) || rx!(r"^(?:state|merged|mergeable|mergeable_state|locked|status|conclusion|event|action)$").is_match(f));
@@ -821,10 +828,11 @@ mod tests {
 
     #[test]
     fn enum_fields() {
-        let s = "phase=\"$(jq -r 'if .merged then \"merged\" else .state end' pr.json)\"\ntitle=$(jq -r '.title' pr.json)\n";
+        let s = "phase=\"$(jq -r 'if .merged then \"merged\" else .state end' pr.json)\"\nbody=$(jq -r '.body' pr.json)\n";
         assert!(enum_var(s, "phase"));
-        assert!(!enum_var(s, "title"));
+        assert!(!enum_var(s, "body"));
         assert!(!enum_var(s, "other"));
+        assert!(enum_var("H=$(echo \"$D\" | jq -r '.head.ref')", "H") && !enum_var("H=$(echo \"$D\" | jq -r '.head.body')", "H"));
     }
 
     #[test]
