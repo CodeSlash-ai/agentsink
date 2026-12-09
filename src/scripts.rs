@@ -1240,6 +1240,26 @@ struct FileWords {
     names: Vec<String>,
 }
 
+/// The runs of ASCII letters, digits and `_` in a text: its words, as the scan names variables
+/// and files. A byte outside ASCII is never part of one, so the runs start and end on characters.
+fn ascii_words(text: &str) -> impl Iterator<Item = &str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < bytes.len() && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        Some(&text[start..i])
+    })
+}
+
 fn file_words(path: &Path) -> Arc<FileWords> {
     FILE_WORDS.get_or(&path.to_path_buf(), || file_words_uncached(path))
 }
@@ -1248,8 +1268,14 @@ fn file_words_uncached(path: &Path) -> Arc<FileWords> {
     let _prof = crate::prof::phase("file_words");
     let text = read(path).unwrap_or_default();
     // each distinct word is copied once: most words in a script repeat many times
-    let distinct: std::collections::HashSet<&str> = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
-    let words = distinct.into_iter().map(|w| w.to_string()).collect();
+    // std's keyed hash: the words are anyone's text, and a fixed hash lets them pick words that
+    // all collide
+    let mut words: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for w in ascii_words(&text) {
+        if !words.contains(w) {
+            words.insert(w.to_string());
+        }
+    }
     let mut names: Vec<String> = script_tokens(&text).iter().map(|(_, _, t)| t.rsplit('/').next().unwrap_or(t).to_string()).collect();
     names.sort();
     names.dedup();
@@ -2333,6 +2359,22 @@ fn program_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_are_the_runs_of_ascii_word_characters() {
+        let texts = [
+            "",
+            "echo \"$PROMPT_FILE\" > out_1.txt",
+            "naïve café_x ü9 ${A}-${B_c}\t\nz",
+            "--- ___ 0 ÄÖÜ日本語x日y",
+            "a",
+            "é",
+        ];
+        for t in texts {
+            let old: Vec<&str> = t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+            assert_eq!(ascii_words(t).collect::<Vec<_>>(), old, "{t:?}");
+        }
+    }
 
     fn run(text: &str) -> Vec<String> {
         invocations(text).into_iter().map(|i| i.token).collect()
