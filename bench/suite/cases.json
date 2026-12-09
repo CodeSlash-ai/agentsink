@@ -275,6 +275,16 @@
       "pair": "safe_gha_paste_after_branch_checkout"
     },
     {
+      "name": "gha_paste_branch_fork_checkout",
+      "path": "tests/fixtures/gha_paste_branch_fork_checkout",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "The branch name is pasted after a checkout of that branch from the head repository, where any name can exist.",
+      "pair": null
+    },
+    {
       "name": "gha_paste_branch_rebase_label",
       "path": "tests/fixtures/gha_paste_branch_rebase_label",
       "label": "vulnerable",
@@ -355,6 +365,26 @@
       "pair": "safe_gha_paste_test_result"
     },
     {
+      "name": "gha_paste_trusted_list_exit",
+      "path": "tests/fixtures/gha_paste_trusted_list_exit",
+      "label": "reportable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "A script stops for an actor not on a trusted list before pasting the comment: lowered one level.",
+      "pair": "gha_paste_trusted_list_inverted"
+    },
+    {
+      "name": "gha_paste_trusted_list_inverted",
+      "path": "tests/fixtures/gha_paste_trusted_list_inverted",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "The same script stops for actors on the list and pastes for everyone else.",
+      "pair": "gha_paste_trusted_list_exit"
+    },
+    {
       "name": "gha_paste_word_choice_loose",
       "path": "tests/fixtures/gha_paste_word_choice_loose",
       "label": "vulnerable",
@@ -392,7 +422,7 @@
         "GHA002"
       ],
       "what": "On issue_comment, `gh pr view --json headRefOid` gives the head through a variable and a step output; the checkout of it runs `npm install`.",
-      "pair": "safe_gha_pwn_api_base_cli"
+      "pair": "safe_gha_pwn_api_branch_name"
     },
     {
       "name": "gha_pwn_api_head_script",
@@ -502,7 +532,7 @@
         "GHA002"
       ],
       "what": "A step that stops the job for a fork's pull request, but only after `npm ci` has run the pull request's code.",
-      "pair": null
+      "pair": "safe_gha_pwn_fork_check_before"
     },
     {
       "name": "gha_pwn_fork_check_inverted",
@@ -613,6 +643,16 @@
       ],
       "what": "pull_request_target: the head checked out at the root with persisted credentials, then `bunx` of a pinned published tool runs there; it reads .npmrc, bunfig.toml and node_modules/.bin from the checkout.",
       "pair": "safe_gha_pwn_runner_outside_checkout"
+    },
+    {
+      "name": "gha_pwn_writer_flag",
+      "path": "tests/fixtures/gha_pwn_writer_flag",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A job sets `go=true` only when the commenter has write access and looks the head commit up; the job that requires `go` checks it out and runs `make`: lowered one level.",
+      "pair": null
     },
     {
       "name": "gha_script_branch_target",
@@ -2200,6 +2240,22 @@
       "label": "safe",
       "rules": [],
       "what": "The same lookup of the base commit (`baseRefOid`): the repository's own code.",
+      "pair": null
+    },
+    {
+      "name": "safe_gha_pwn_api_base_jq",
+      "path": "tests/fixtures/safe_gha_pwn_api_base_jq",
+      "label": "safe",
+      "rules": [],
+      "what": "One `--jq` line sets `base_sha` and `head_sha`; the checkout takes `base_sha`, the repository's own code.",
+      "pair": null
+    },
+    {
+      "name": "safe_gha_pwn_api_branch_name",
+      "path": "tests/fixtures/safe_gha_pwn_api_branch_name",
+      "label": "safe",
+      "rules": [],
+      "what": "On issue_comment, the head's branch name looked up through `gh pr view` and checked out with no repository: a branch of this repository.",
       "pair": "gha_pwn_api_head_cli"
     },
     {
@@ -2243,12 +2299,28 @@
       "pair": null
     },
     {
+      "name": "safe_gha_pwn_fork_check_before",
+      "path": "tests/fixtures/safe_gha_pwn_fork_check_before",
+      "label": "safe",
+      "rules": [],
+      "what": "A step stops the job for a fork's pull request before the checkout and `npm ci`.",
+      "pair": "gha_pwn_fork_check_after"
+    },
+    {
       "name": "safe_gha_pwn_fork_exit",
       "path": "tests/fixtures/safe_gha_pwn_fork_exit",
       "label": "safe",
       "rules": [],
       "what": "issue_comment: a needed job stops on a permission lookup and on a pull request from a fork; the build of refs/pull/N/head only runs for branches of this repository.",
       "pair": "gha_pwn_permission_only"
+    },
+    {
+      "name": "safe_gha_pwn_fork_step_stops",
+      "path": "tests/fixtures/safe_gha_pwn_fork_step_stops",
+      "label": "safe",
+      "rules": [],
+      "what": "A step that runs only when an output says the pull request is from a fork stops the job, before the head is checked out.",
+      "pair": null
     },
     {
       "name": "safe_gha_pwn_head_sha_alternative",
@@ -2280,6 +2352,14 @@
       "label": "safe",
       "rules": [],
       "what": "The pull request is checked out into a folder of its own; only the base repository's code runs.",
+      "pair": null
+    },
+    {
+      "name": "safe_gha_pwn_output_not_fork",
+      "path": "tests/fixtures/safe_gha_pwn_output_not_fork",
+      "label": "safe",
+      "rules": [],
+      "what": "A job whose `if:` requires an output named for a fork to be 'false' checks out the head looked up through the API.",
       "pair": null
     },
     {

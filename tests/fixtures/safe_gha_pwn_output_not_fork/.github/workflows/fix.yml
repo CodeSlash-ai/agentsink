@@ -1,0 +1,30 @@
+name: Fix on command
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    if: github.event.issue.pull_request && contains(github.event.comment.body, '/fix')
+    outputs:
+      sha: ${{ steps.pr.outputs.sha }}
+      is_fork: ${{ steps.pr.outputs.is_fork }}
+    steps:
+      - id: pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({ owner: context.repo.owner, repo: context.repo.repo, pull_number: context.issue.number });
+            core.setOutput('sha', pr.head.sha);
+            core.setOutput('is_fork', String(pr.head.repo.full_name !== `${context.repo.owner}/${context.repo.repo}`));
+  fix:
+    needs: look
+    if: needs.look.outputs.is_fork == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.look.outputs.sha }}
+      - run: make fix

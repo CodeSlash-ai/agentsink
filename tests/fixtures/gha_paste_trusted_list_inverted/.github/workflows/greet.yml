@@ -1,0 +1,15 @@
+name: Greet
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  issues: write
+jobs:
+  greet:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          if grep -qx "$GITHUB_ACTOR" .github/trusted-people.txt; then
+            exit 0
+          fi
+          echo "${{ github.event.comment.body }}" > reply.txt

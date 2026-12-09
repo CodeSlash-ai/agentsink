@@ -1,0 +1,32 @@
+name: Fix on command
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    if: github.event.issue.pull_request && contains(github.event.comment.body, '/fix')
+    steps:
+      - id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DATA=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.issue.number }}")
+          HEAD_SHA=$(echo "$DATA" | jq -r '.head.sha')
+          echo "sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          if [ "$(echo "$DATA" | jq -r '.head.repo.full_name')" != "${{ github.repository }}" ]; then
+            echo "is_fork=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_fork=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Turn away forks
+        if: steps.pr.outputs.is_fork == 'true'
+        run: |
+          echo "Fixes are not pushed to forks."
+          exit 1
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr.outputs.sha }}
+      - run: make fix

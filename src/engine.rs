@@ -3438,7 +3438,7 @@ impl Analyzer {
                 out.push((crate::classic::FORK_GATE.to_string(), from));
             }
             // a step that runs only for a fork's pull request and stops the job there
-            let only_forks = rx!(r"outputs\.[\w-]*(?:fork|cross)[\w-]*\s*(?:==\s*'?true'?|!=\s*'?false'?)").is_match(step.get("if").text());
+            let only_forks = rx!(r"outputs\.[\w-]*(?:fork|cross[_-]?repo)[\w-]*\s*(?:==\s*'?true'?|!=\s*'?false'?)").is_match(step.get("if").text());
             if only_forks && crate::classic::stops_job(&t) && !rx!(r"(?m)^\s*(?:if|elif)\b|\|\||&&").is_match(&t) {
                 out.push((crate::classic::FORK_GATE.to_string(), from));
             }
@@ -3645,6 +3645,8 @@ impl Analyzer {
                 && rx!(r"sender\.login|github\.actor|GITHUB_ACTOR|triggering_actor|author_association").is_match(pre)
                 && rx!(r"(?i)trusted|allow|permission|collaborator|maintainer|member").is_match(pre)
                 && rx!(r"\bexit\b").is_match(pre)
+                && self.classic_spend(pre.len() * 2)
+                && crate::classic::turns_away_untrusted(pre)
             {
                 (-1, vec!["Before the paste, the script stops for whoever is not on a list of trusted people; the paste only runs for those it lets through.".to_string()])
             } else {

@@ -581,3 +581,24 @@ fn artifact_finding_points_past_a_fallback_step() {
     let f = findings.iter().find(|f| f.rule == "GHA003").expect("GHA003");
     assert_eq!(f.line, 21);
 }
+
+#[test]
+fn gha_gates_set_the_level() {
+    // each check lowers by its own amount: the level, not only the rule, is what they decide
+    for (case, rule, level) in [
+        ("gha_pwn_called_v7_run_head", "GHA002", "info"),
+        ("gha_pwn_one_author", "GHA002", "info"),
+        ("gha_pwn_author_list_output", "GHA002", "medium"),
+        ("gha_paste_comment_lax_check", "GHA001", "medium"),
+        ("gha_paste_comment_before_check", "GHA001", "high"),
+        ("gha_pwn_fork_check_after", "GHA002", "high"),
+        ("gha_pwn_fork_check_inverted", "GHA002", "high"),
+        ("gha_pwn_writer_flag", "GHA002", "medium"),
+        ("gha_paste_trusted_list_exit", "GHA001", "medium"),
+        ("gha_paste_trusted_list_inverted", "GHA001", "high"),
+    ] {
+        let (_, findings) = scan(&fix(case), &Options::default());
+        let f = findings.iter().find(|f| f.rule == rule && f.suppressed.is_none()).unwrap_or_else(|| panic!("{case}: no {rule}"));
+        assert_eq!(f.severity, level, "{case}");
+    }
+}

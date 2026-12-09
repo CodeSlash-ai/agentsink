@@ -399,13 +399,18 @@ For the GHA rules:
   the first step that runs the code. A job behind a step that stops it for a pull request from a
   fork (the head repository tested against this one, then `exit 1` on the fork's side of the test,
   in an earlier step or in a job it needs), or whose `if:` keeps forks out
-  (`!github.event.pull_request.head.repo.fork`, `head.repo.full_name == github.repository`), is not
+  (`!github.event.pull_request.head.repo.fork`, `head.repo.full_name == github.repository`, an
+  output named for a fork that has to be `'false'`), or that comes after a step that runs only for a
+  fork's pull request (`if: steps.pr.outputs.is_fork == 'true'`) and stops the job, is not
   reported. A test whose failing side is the repository's own branches, or that runs after the
   code, does not count. A checkout into a folder named by an expression (`path: ${{ env.DIR }}`)
   is a folder of its own, not the root.
 - On `issue_comment`, a checkout of an output set from the pull request's head looked up through
   the API (`pulls.get` then `core.setOutput('sha', pr.head.sha)`, or `gh pr view --json
-  headRefOid`, directly or through one variable) is a checkout of the pull request's code.
+  headRefOid`, directly or through one variable) is a checkout of the pull request's code. Only
+  the head's commit counts (or its branch name together with the head's repository): a branch name
+  alone is a branch of this repository, and of a line that sets several outputs only the part for
+  the named output is read.
 - For GHA003, artifacts fetched by `actions/download-artifact` with the triggering run's id,
   `dawidd6/action-download-artifact`, `gh run download`, and a zip saved by `actions/github-script`
   then unpacked with `unzip`. A step that only runs when the download failed
@@ -601,12 +606,15 @@ path, a label, a home-made authorisation job or an approval environment lowers i
 check (`gate`, `approve`, `check-permissions`, `authorize`) or one that is behind such a check,
 has an `if:` that lets only one named account start it (`github.actor == 'some-bot[bot]'`), has a
 step that writes `NAME=false` to its outputs and exits for authors who are not allowed (when an
-`if:` reads that output; one more level when it lets a single named account through), has a step that stops the job on a permission lookup or looks the user up in `CODEOWNERS` or
+`if:` reads that output; one more level when it lets a single named account through), has a step
+that sets an output to `true` only on the side of a permission test that has write access, which a
+later `if:` requires, has a step that stops the job on a permission lookup or looks the user up in `CODEOWNERS` or
 `MAINTAINERS`, uses a command action that checks the commenter's permission or team membership, or sits in a reusable
 workflow whose caller needs a label. A job that needs a job waiting for a label is behind that
 label too; a workflow that follows (`workflow_run`) only workflows named for a gate is behind that
 gate; a `run:` script that, before the paste, stops for an actor who is not on a list of trusted
-people lowers the paste one level. For GHA002 a check on the commenter (`/ok-to-test` by a member) lowers it
+people (the side of the test that stops is the one of someone not on the list) lowers the paste one
+level. For GHA002 a check on the commenter (`/ok-to-test` by a member) lowers it
 one level rather than clearing it: the code that runs is still the pull request author's.
 
 A check in a step counts only for what runs after that step, and a step that stops the job counts

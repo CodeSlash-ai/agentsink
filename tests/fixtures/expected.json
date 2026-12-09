@@ -1841,5 +1841,49 @@
     "rules": [
       "GHA002"
     ]
+  },
+  "safe_gha_pwn_fork_check_before": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_paste_branch_fork_checkout": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_pwn_writer_flag": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "safe_gha_pwn_fork_step_stops": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_gha_pwn_output_not_fork": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_gha_pwn_api_branch_name": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "safe_gha_pwn_api_base_jq": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_paste_trusted_list_exit": {
+    "vulnerable": false,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_paste_trusted_list_inverted": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
   }
 }
