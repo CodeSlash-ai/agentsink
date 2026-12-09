@@ -67,7 +67,8 @@ pub const MAX_THREADS: usize = 16;
 pub fn scan(path: &Path, opts: &Options) -> (engine::Analyzer, Vec<model::Finding>) {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let root = opts.root.clone().unwrap_or_else(|| root_for(&path));
-    cache::forget_paths();
+    // nothing from an earlier scan in this process: its files may have changed since
+    cache::new_scan();
     let mut an = engine::Analyzer::new(&root, &opts.repos, opts.name.as_deref());
     an.follow_scripts = opts.follow_scripts;
     let files = {

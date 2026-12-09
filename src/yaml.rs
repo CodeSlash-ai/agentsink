@@ -217,12 +217,12 @@ pub fn parse(text: &str) -> Option<Y> {
 /// Parse a YAML file. None when the file is unreadable, empty or not valid YAML.
 /// A file that many steps point at (a composite action, a called workflow), parsed once per thread.
 pub fn load_shared(path: &Path) -> Option<std::rc::Rc<Y>> {
-    thread_local! { static SEEN: std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, Option<std::rc::Rc<Y>>>> = Default::default(); }
-    if let Some(hit) = SEEN.with(|s| s.borrow().get(path).cloned()) {
+    thread_local! { static SEEN: crate::cache::Memo<std::path::PathBuf, Option<std::rc::Rc<Y>>> = Default::default(); }
+    if let Some(hit) = SEEN.with(|s| s.get(path)) {
         return hit;
     }
     let parsed = load(path).map(std::rc::Rc::new);
-    SEEN.with(|s| s.borrow_mut().insert(path.to_path_buf(), parsed.clone()));
+    SEEN.with(|s| s.insert(path.to_path_buf(), parsed.clone()));
     parsed
 }
 

@@ -18,12 +18,12 @@ pub fn expressions(text: &str) -> Vec<(usize, &str)> {
 
 /// Context references in an expression body, lower-cased, in dotted form.
 pub fn refs(body: &str) -> Vec<String> {
-    thread_local! { static SEEN: std::cell::RefCell<std::collections::HashMap<String, Vec<String>>> = Default::default(); }
-    if let Some(hit) = SEEN.with(|s| s.borrow().get(body).cloned()) {
+    thread_local! { static SEEN: crate::cache::Memo<String, Vec<String>> = Default::default(); }
+    if let Some(hit) = SEEN.with(|s| s.get(body)) {
         return hit;
     }
     let out = refs_uncached(body);
-    SEEN.with(|s| s.borrow_mut().insert(body.to_string(), out.clone()));
+    SEEN.with(|s| s.insert(body.to_string(), out.clone()));
     out
 }
 
@@ -332,17 +332,17 @@ pub fn author_gated_events(cond: &str, triggers: &BTreeSet<String>) -> BTreeSet<
 /// Reason text when an `if:` only lets trusted users through on every external event, else None.
 pub fn trust_gate(cond: &str, triggers: &BTreeSet<String>) -> Option<String> {
     // asked again for every step that a composite action or a called workflow brings along
-    type Seen = std::collections::HashMap<(String, BTreeSet<String>), Option<String>>;
-    thread_local! { static SEEN: std::cell::RefCell<Seen> = Default::default(); }
+    type Seen = crate::cache::Memo<(String, BTreeSet<String>), Option<String>>;
+    thread_local! { static SEEN: Seen = Default::default(); }
     if cond.trim().is_empty() {
         return None;
     }
     let key = (cond.to_string(), triggers.clone());
-    if let Some(hit) = SEEN.with(|s| s.borrow().get(&key).cloned()) {
+    if let Some(hit) = SEEN.with(|s| s.get(&key)) {
         return hit;
     }
     let out = trust_gate_uncached(cond, triggers);
-    SEEN.with(|s| s.borrow_mut().insert(key, out.clone()));
+    SEEN.with(|s| s.insert(key, out.clone()));
     out
 }
 
@@ -397,12 +397,12 @@ pub fn requirements(cond: &str) -> Vec<String> {
     if cond.trim().is_empty() {
         return vec![String::new()];
     }
-    thread_local! { static SEEN: std::cell::RefCell<std::collections::HashMap<String, Vec<String>>> = Default::default(); }
-    if let Some(hit) = SEEN.with(|s| s.borrow().get(cond).cloned()) {
+    thread_local! { static SEEN: crate::cache::Memo<String, Vec<String>> = Default::default(); }
+    if let Some(hit) = SEEN.with(|s| s.get(cond)) {
         return hit;
     }
     let out = requirements_uncached(cond);
-    SEEN.with(|s| s.borrow_mut().insert(cond.to_string(), out.clone()));
+    SEEN.with(|s| s.insert(cond.to_string(), out.clone()));
     out
 }
 
