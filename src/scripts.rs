@@ -2026,6 +2026,8 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
     // The answer holds the trace of the run that worked it out (which step, which line), so it
     // is shared only within one workflow file, where the steps run in a fixed order: the first
     // caller's trace is the one every caller of that workflow sees, whichever thread runs it.
+    // The scripts already running are part of it too, as for `QUIET`: one of them is not
+    // followed again, so the answer (and its cost) depends on which ones they are.
     let key = (
         path.to_path_buf(),
         format!(
@@ -2038,7 +2040,7 @@ fn shell_script(host: &mut RunHost, path: &Path, rel: &str, vars: &TMap, files: 
             host.cx.gated,
             host.cx.guard,
             host.guard,
-            host.stack.len(),
+            format!("{:?}", host.stack),
             signature_in(&env, Some(&reach)),
             signature_in(files, Some(&reach))
         ),
