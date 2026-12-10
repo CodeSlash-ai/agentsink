@@ -33,10 +33,13 @@ pub struct JobState {
     /// A zip of them saved by a script, not unpacked yet.
     pub art_zip: Option<Taint>,
     /// Steps that wrote what an artifact unpacked at the root holds to their outputs.
-    pub art_outputs: Vec<(String, Taint)>,
+    pub art_outputs: std::collections::HashMap<String, Vec<Taint>>,
+    /// Variables a step set in `$GITHUB_ENV` from a file of such an artifact, by name in lower
+    /// case: what `${{ env.NAME }}` holds in the later steps (until a step writes the name again).
+    pub art_env: std::collections::HashMap<String, Taint>,
     /// Outputs of actions/github-script steps that read the pull request or issue back through
     /// the API and set a field its author wrote (a title, a branch name): step id, output name.
-    pub api_outputs: Vec<(String, String, Taint)>,
+    pub api_outputs: std::collections::HashMap<(String, String), Vec<Taint>>,
     pub pwn_reported: bool,
     pub art_run_reported: bool,
     /// An earlier step checked the pull request's branch out of this repository by its name.
@@ -461,7 +464,7 @@ pub fn job_requirements(job_if: &str) -> std::collections::HashSet<String> {
 /// may be skipped for anyone (another event, a fixed account, a fork-named output that forks
 /// fail). A check in a step that may be skipped vouches for nothing, and one that runs on a
 /// condition only for some.
-pub fn step_if_holds(step_if: &str, job: &std::collections::HashSet<String>, events: &[String]) -> Option<bool> {
+pub fn step_if_holds(step_if: &str, job: &std::collections::HashSet<String>, events: &[String], fork_outs: &std::collections::HashSet<String>) -> Option<bool> {
     if step_if.trim().trim_start_matches("${{").trim_end_matches("}}").trim().is_empty() {
         return Some(true);
     }
@@ -471,9 +474,12 @@ pub fn step_if_holds(step_if: &str, job: &std::collections::HashSet<String>, eve
         if rx!(r"^(?:success\(\)|always\(\)|!\s*cancelled\(\))$").is_match(&t) || job.contains(&t) {
             return 0;
         }
-        // an output named for a fork: the step runs for forks, or forks skip it
-        if rx!(r"(?i)outputs\.[\w-]*(?:fork|cross[_-]?repo)").is_match(&t) {
-            return if rx!(r"^[\w.-]+\s*(?:==\s*'?true'?|!=\s*'?false'?)$").is_match(&t) { 0 } else { 2 };
+        // an output that a step sets from the pull request's head repository (`fork_outs`): the
+        // step runs for forks, or forks skip it; one only named for a fork is any other output
+        if let Some(r) = rx!(r"(?i)^((?:steps|needs)\.[\w-]+\.outputs\.[\w-]*(?:fork|cross[_-]?repo)[\w-]*)").find(&t).and_then(|m| m.get(1)) {
+            if fork_outs.contains(&r.to_lowercase()) {
+                return if rx!(r"^[\w.-]+\s*(?:==\s*'?true'?|!=\s*'?false'?)$").is_match(&t) { 0 } else { 2 };
+            }
         }
         if rx!(r"^!?\s*\(?\s*(?:(?:steps|needs)\.[\w-]+\.outputs\.[\w-]+|(?:github\.event\.)?inputs\.[\w-]+)\b[^&|]*$").is_match(&t) {
             return 1;
@@ -505,6 +511,33 @@ pub fn step_if_holds(step_if: &str, job: &std::collections::HashSet<String>, eve
     }
 }
 
+/// Outputs of a job's steps that say whether the pull request comes from a fork and are worked
+/// out from its head repository (`steps.ID.outputs.NAME`, lower case): the step reads
+/// `head.repo.fork`, `head.repo.full_name` or the like from an event that has them, or looks the
+/// pull request up through the API. An output only named for a fork vouches for nothing.
+pub fn fork_outputs(steps: &[(String, String)], events: &[String]) -> std::collections::HashSet<String> {
+    let pr_event = events.iter().any(|e| rx!(r"^pull_request(?:_target|_review|_review_comment)?$").is_match(e));
+    let run_event = events.iter().any(|e| e == "workflow_run");
+    let mut out = std::collections::HashSet::new();
+    for (id, t) in steps {
+        if id.is_empty() || !rx!(r"(?i)fork|cross[_-]?repo").is_match(t) {
+            continue;
+        }
+        let reads = rx!(r"head\.repo\.(?:fork|full_name)|head_repository|isCrossRepository|headRepository|head\.repo\b").is_match(t);
+        let api = rx!(r"pulls\.get\b|\bgh\s+pr\s+view\b|\bgh\s+api\b[^\n]*pulls/").is_match(t);
+        let from_event = (pr_event && rx!(r"(?:github\.event|context\.payload)\.pull_request\.head").is_match(t)) || (run_event && rx!(r"workflow_run\.head_repository").is_match(t));
+        if !(reads && (api || from_event)) {
+            continue;
+        }
+        for m in rx!(r#"(?i)\b([\w-]*(?:fork|cross[_-]?repo)[\w-]*)\s*=|setOutput\(\s*['"]([\w-]*(?:fork|cross[_-]?repo)[\w-]*)['"]"#).find_all(t) {
+            if let Some(n) = m.first_group() {
+                out.insert(format!("steps.{}.outputs.{}", id.to_lowercase(), n.to_lowercase()));
+            }
+        }
+    }
+    out
+}
+
 /// Whether every branch of a job's `if:` requires `want` to be true (`want == 'true'`,
 /// `want == true`, or `want` alone): a branch without it runs whatever the output says.
 pub fn every_branch_requires(cond: &str, want: &str) -> bool {
@@ -523,6 +556,42 @@ pub fn every_branch_requires(cond: &str, want: &str) -> bool {
 pub fn every_branch_mentions(cond: &str, needle: &str) -> bool {
     let branches = crate::expr::or_branches(&cond.to_lowercase());
     !branches.is_empty() && branches.iter().all(|b| crate::expr::requirements(b).iter().any(|t| t.contains(needle)))
+}
+
+/// The name a line writes to `$GITHUB_ENV` (`echo "NAME=..." >> $GITHUB_ENV`): the one in the
+/// command whose output goes there, not another assignment on the line (`FOO=1; echo "X=..."`).
+pub fn env_write_name(l: &str) -> Option<&str> {
+    let mut at = 0;
+    let mut segs = Vec::new();
+    for (a, b) in rx!(r";|&&|\|\|").spans(l) {
+        segs.push(&l[at..a]);
+        at = b;
+    }
+    segs.push(&l[at..]);
+    let seg = segs.into_iter().find(|s| s.contains("GITHUB_ENV"))?;
+    rx!(r#"(?:^|\s)(?:echo|printf)\s+(?:-\w+\s+)*['"]?([A-Za-z_]\w*)="#).find(seg).and_then(|m| m.get(1))
+}
+
+/// Files a script checks against a pattern anchored at both ends that cannot take a newline,
+/// and stops on (`[[ "$(cat pr.txt)" =~ ^[0-9]+$ ]] || exit 1`): what is read from them after
+/// that is a number or a word, not lines of its own.
+pub fn checked_files(script: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for l in script.lines() {
+        if !l.contains("=~") || !stops_job(l) {
+            continue;
+        }
+        let Some(m) = rx!(r#"\$\(\s*(?:cat\s+|<\s*)['"]?([\w./-]+)['"]?\s*\)['"]?\s*=~\s*['"]?\^([^\s'"]*)\$"#).find(l) else { continue };
+        if m.get(2).map(|p| !p.contains('.') && !p.contains("\\s") && !p.contains("[^")).unwrap_or(false) {
+            out.extend(m.get(1).map(|f| f.to_string()));
+        }
+    }
+    out
+}
+
+/// The file a line reads into a value (`$(cat FILE)`, `$(< FILE)`).
+pub fn read_file(l: &str) -> Option<&str> {
+    rx!(r#"\$\(\s*(?:cat\s+|<\s*)['"]?([\w./-]+)['"]?\s*\)"#).find(l).and_then(|m| m.get(1))
 }
 
 /// Whether a permission lookup asks about a fixed account (`collaborators/octocat/permission`,
@@ -1351,18 +1420,33 @@ mod tests {
         assert!(!stops_job(&strip_comments("echo fork # exit 1", true)));
         let ev = vec!["pull_request_target".to_string()];
         assert_eq!(strip_comments("cat > g.sh <<'EOS'\nexit 1\nEOS\necho ok", true), "cat > g.sh <<'EOS'\n\n\necho ok");
-        assert_eq!(step_if_holds("", &Default::default(), &ev), Some(true));
-        assert_eq!(step_if_holds("${{ github.event_name == 'pull_request_target' }}", &Default::default(), &ev), Some(true));
-        assert_eq!(step_if_holds("github.event_name == 'push'", &Default::default(), &ev), None);
-        assert_eq!(step_if_holds("github.event.comment.user.login == 'nobody'", &Default::default(), &ev), None);
-        assert_eq!(step_if_holds("steps.f.outputs.should_run == 'true'", &Default::default(), &ev), Some(false));
-        assert_eq!(step_if_holds("inputs.pull-request != ''", &Default::default(), &ev), Some(false));
-        assert_eq!(step_if_holds("steps.pr.outputs.is_fork != 'true'", &Default::default(), &ev), None);
-        assert_eq!(step_if_holds("steps.pr.outputs.is_fork == 'true'", &Default::default(), &ev), Some(true));
-        assert_eq!(step_if_holds("success() && contains(github.event.comment.body, '/go')", &job_requirements("contains(github.event.comment.body, '/go')"), &ev), Some(true));
+        assert_eq!(step_if_holds("", &Default::default(), &ev, &Default::default()), Some(true));
+        assert_eq!(step_if_holds("${{ github.event_name == 'pull_request_target' }}", &Default::default(), &ev, &Default::default()), Some(true));
+        assert_eq!(step_if_holds("github.event_name == 'push'", &Default::default(), &ev, &Default::default()), None);
+        assert_eq!(step_if_holds("github.event.comment.user.login == 'nobody'", &Default::default(), &ev, &Default::default()), None);
+        assert_eq!(step_if_holds("steps.f.outputs.should_run == 'true'", &Default::default(), &ev, &Default::default()), Some(false));
+        assert_eq!(step_if_holds("inputs.pull-request != ''", &Default::default(), &ev, &Default::default()), Some(false));
+        let fo: std::collections::HashSet<String> = ["steps.pr.outputs.is_fork".to_string()].into_iter().collect();
+        assert_eq!(step_if_holds("steps.pr.outputs.is_fork != 'true'", &Default::default(), &ev, &fo), None);
+        assert_eq!(step_if_holds("steps.pr.outputs.is_fork == 'true'", &Default::default(), &ev, &fo), Some(true));
+        assert_eq!(step_if_holds("steps.pr.outputs.is_fork == 'true'", &Default::default(), &ev, &Default::default()), Some(false));
+        let prt = vec!["pull_request_target".to_string()];
+        let ic = vec!["issue_comment".to_string()];
+        let st = vec![("meta".to_string(), "echo \"is_fork=${{ github.event.pull_request.head.repo.fork }}\" >> $GITHUB_OUTPUT".to_string())];
+        assert!(fork_outputs(&st, &prt).contains("steps.meta.outputs.is_fork"));
+        assert!(fork_outputs(&st, &ic).is_empty());
+        let named = vec![("meta".to_string(), "echo \"is_fork=${{ contains(github.event.comment.body, 'x') }}\" >> $GITHUB_OUTPUT".to_string())];
+        assert!(fork_outputs(&named, &prt).is_empty());
+        assert_eq!(step_if_holds("success() && contains(github.event.comment.body, '/go')", &job_requirements("contains(github.event.comment.body, '/go')"), &ev, &Default::default()), Some(true));
         assert!(every_branch_requires("needs.check.outputs.ok == 'true' && x", "needs.check.outputs.ok"));
         assert!(!every_branch_requires("needs.check.outputs.ok == 'true' || startsWith(github.event.comment.body, '/force')", "needs.check.outputs.ok"));
         assert!(fixed_lookup("gh api repos/$R/collaborators/someone/permission"));
+        assert_eq!(env_write_name("FOO=1; echo \"X=$(cat f)\" >> $GITHUB_ENV"), Some("X"));
+        assert_eq!(env_write_name("echo \"PR=$(cat f)\" >> \"$GITHUB_ENV\""), Some("PR"));
+        assert_eq!(env_write_name("cat f >> $GITHUB_ENV"), None);
+        assert_eq!(checked_files("if ! [[ \"$(cat pr.txt)\" =~ ^[0-9]+$ ]]; then exit 1; fi"), vec!["pr.txt".to_string()]);
+        assert!(checked_files("if ! [[ \"$(cat pr.txt)\" =~ ^.*$ ]]; then exit 1; fi").is_empty());
+        assert!(checked_files("[[ \"$(cat pr.txt)\" =~ ^[0-9]+$ ]] && echo ok").is_empty());
         assert!(!fixed_lookup("gh api repos/$R/collaborators/$GITHUB_ACTOR/permission"));
         assert!(!fixed_lookup("gh api repos/$R/collaborators/${{ github.actor }}/permission"));
         assert_eq!(strict_check("if (!['admin', 'write'].includes(p) && !override) {\n  core.setFailed('no');\n  return;\n}"), Some(false));

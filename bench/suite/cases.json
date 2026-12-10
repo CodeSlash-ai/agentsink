@@ -195,6 +195,46 @@
       "pair": null
     },
     {
+      "name": "gha_artifact_env_after_assignment",
+      "path": "tests/fixtures/gha_artifact_env_after_assignment",
+      "label": "vulnerable",
+      "rules": [
+        "GHA003"
+      ],
+      "what": "A shell assignment before the write of an artifact's file to $GITHUB_ENV, whose name is then pasted.",
+      "pair": null
+    },
+    {
+      "name": "gha_artifact_env_assignment_not_written",
+      "path": "tests/fixtures/gha_artifact_env_assignment_not_written",
+      "label": "vulnerable",
+      "rules": [
+        "GHA003"
+      ],
+      "what": "A shell assignment beside the write of an artifact's file to $GITHUB_ENV; the assignment's name is pasted, not the written one.",
+      "pair": null
+    },
+    {
+      "name": "gha_artifact_env_other_job",
+      "path": "tests/fixtures/gha_artifact_env_other_job",
+      "label": "vulnerable",
+      "rules": [
+        "GHA003"
+      ],
+      "what": "A file of an artifact written to $GITHUB_ENV in one job; another job pastes its own variable of that name.",
+      "pair": null
+    },
+    {
+      "name": "gha_artifact_env_overwritten",
+      "path": "tests/fixtures/gha_artifact_env_overwritten",
+      "label": "vulnerable",
+      "rules": [
+        "GHA003"
+      ],
+      "what": "A file of an artifact written to $GITHUB_ENV, then the same name written again from the event before it is pasted.",
+      "pair": null
+    },
+    {
       "name": "gha_artifact_env_pasted_into_script",
       "path": "tests/fixtures/gha_artifact_env_pasted_into_script",
       "label": "vulnerable",
@@ -203,6 +243,26 @@
       ],
       "what": "A file of an artifact read into $GITHUB_ENV and then pasted by ${{ env.NAME }} into actions/github-script.",
       "pair": null
+    },
+    {
+      "name": "gha_artifact_env_second_write",
+      "path": "tests/fixtures/gha_artifact_env_second_write",
+      "label": "vulnerable",
+      "rules": [
+        "GHA003"
+      ],
+      "what": "Two files of an artifact written to $GITHUB_ENV in one step; the second is pasted into a script.",
+      "pair": null
+    },
+    {
+      "name": "gha_artifact_env_unchecked",
+      "path": "tests/fixtures/gha_artifact_env_unchecked",
+      "label": "vulnerable",
+      "rules": [
+        "GHA003"
+      ],
+      "what": "A file of an artifact written to $GITHUB_ENV unchecked and then pasted by ${{ env.NAME }} into a script.",
+      "pair": "safe_gha_artifact_env_checked_number"
     },
     {
       "name": "gha_artifact_fallback_step_line",
@@ -342,6 +402,16 @@
         "GHA001"
       ],
       "what": "A commenter permission check in a step that runs only when an output parsed from the comment says so, before the comment is pasted into a script.",
+      "pair": null
+    },
+    {
+      "name": "gha_paste_comment_check_on_fork_named_output",
+      "path": "tests/fixtures/gha_paste_comment_check_on_fork_named_output",
+      "label": "reportable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "A commenter permission check that runs only when an output named for a fork, set from the comment, says so.",
       "pair": null
     },
     {
@@ -715,6 +785,16 @@
       "pair": null
     },
     {
+      "name": "gha_pwn_fork_check_on_fork_named_output",
+      "path": "tests/fixtures/gha_pwn_fork_check_on_fork_named_output",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A fork check that runs only when an output named for a fork, set from the changed files, says so.",
+      "pair": null
+    },
+    {
       "name": "gha_pwn_fork_check_one_term",
       "path": "tests/fixtures/gha_pwn_fork_check_one_term",
       "label": "vulnerable",
@@ -737,11 +817,31 @@
     {
       "name": "gha_pwn_fork_check_skipped_for_forks",
       "path": "tests/fixtures/gha_pwn_fork_check_skipped_for_forks",
-      "label": "vulnerable",
+      "label": "reportable",
       "rules": [
         "GHA002"
       ],
-      "what": "A fork check in a step whose if: skips it when an output says the pull request is from a fork.",
+      "what": "A fork check in a step whose if: tests an output named for a fork that no step sets from the head repository, so it lowers the finding but does not clear it.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_fork_output_name_only",
+      "path": "tests/fixtures/gha_pwn_fork_output_name_only",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A step that stops the job when an output named for a fork is true, set from the comment.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_fork_output_wrong_event",
+      "path": "tests/fixtures/gha_pwn_fork_output_wrong_event",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A step that stops the job when an output named for a fork is true, set from a field issue_comment does not have.",
       "pair": null
     },
     {
@@ -2313,6 +2413,14 @@
       "rules": [],
       "what": "The same fetch and agent, but only for issues from owners, members and collaborators.",
       "pair": "p2a_gh_fetch"
+    },
+    {
+      "name": "safe_gha_artifact_env_checked_number",
+      "path": "tests/fixtures/safe_gha_artifact_env_checked_number",
+      "label": "safe",
+      "rules": [],
+      "what": "A file of an artifact checked against a number pattern before it is written to $GITHUB_ENV and pasted into a script.",
+      "pair": "gha_artifact_env_unchecked"
     },
     {
       "name": "safe_gha_artifact_kept_zipped",

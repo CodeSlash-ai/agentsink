@@ -44,8 +44,26 @@ impl<V> OMap<V> {
     where
         V: Clone,
     {
+        // a step's result carries every file the job tracks so far: with one search per key the
+        // merge would cost the square of their number at every step
+        if other.items.len() < 16 {
+            for (k, v) in other.iter() {
+                self.insert(k.clone(), v.clone());
+            }
+            return;
+        }
+        let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::with_capacity(self.items.len());
+        for (i, (k, _)) in self.items.iter().enumerate() {
+            at.entry(k.clone()).or_insert(i);
+        }
         for (k, v) in other.iter() {
-            self.insert(k.clone(), v.clone());
+            match at.get(k) {
+                Some(&i) => self.items[i].1 = v.clone(),
+                None => {
+                    at.insert(k.clone(), self.items.len());
+                    self.items.push((k.clone(), v.clone()));
+                }
+            }
         }
     }
 }

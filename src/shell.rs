@@ -416,6 +416,8 @@ fn command_position(text: &str, tv: &TMap) -> bool {
 /// them on every line.
 #[derive(Default)]
 struct Lookup {
+    /// the map the index was built for (its address), its count and its last name
+    map: usize,
     mark: (usize, String),
     by_word: std::collections::HashMap<String, Vec<usize>>,
     always: Vec<usize>,
@@ -430,6 +432,12 @@ impl Lookup {
         // files are only added at the end or taken out one at a time, so the count and the last
         // name together say whether the set changed
         let last = &files.items[n - 1].0;
+        let map = files as *const TMap as usize;
+        if self.map != map {
+            // another map: nothing placed so far applies to it
+            self.map = map;
+            self.mark = (0, String::new());
+        }
         if self.mark.0 != n || self.mark.1 != *last {
             // names added at the end since the last look: only those need placing
             let from = if self.mark.0 > 0 && n > self.mark.0 && files.items[self.mark.0 - 1].0 == self.mark.1 {
@@ -447,10 +455,10 @@ impl Lookup {
                 }
             }
         }
-        let mut out = self.always.clone();
+        let mut out: Vec<usize> = self.always.iter().copied().filter(|&i| i < n).collect();
         for w in runs_of(text) {
             if let Some(ix) = self.by_word.get(w) {
-                out.extend(ix);
+                out.extend(ix.iter().filter(|&&i| i < n));
             }
         }
         out.sort_unstable();
@@ -533,6 +541,35 @@ pub fn analyze_prepared(
     file: &str,
     files_in: &TMap,
 ) -> ScriptResult {
+    let mut files: TMap = files_in.clone();
+    let mut res = analyze_into(script, prep, line_of, env, host, file, &mut files, false);
+    res.files = files;
+    res
+}
+
+/// `analyze`, writing what the script leaves in files straight into `files` (which it only adds
+/// to or replaces in), with `files` in the result left empty: a job of many steps does not copy
+/// every file it tracks at each of them.
+pub fn analyze_in_place(script: &str, line_of: &dyn Fn(usize) -> usize, env: &TMap, host: &mut dyn Host, file: &str, files: &mut TMap) -> ScriptResult {
+    analyze_into(script, &prepare(script), line_of, env, host, file, files, true)
+}
+
+/// Forget the index of files kept between scripts: a new job starts a new files map.
+pub fn new_files_map() {
+    LOOKUP.with(|l| *l.borrow_mut() = Lookup::default());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_into(
+    script: &str,
+    prep: &Prepared,
+    line_of: &dyn Fn(usize) -> usize,
+    env: &TMap,
+    host: &mut dyn Host,
+    file: &str,
+    files: &mut TMap,
+    keep_index: bool,
+) -> ScriptResult {
     let _prof = crate::prof::phase("shell_analyze");
     let mut res = ScriptResult::default();
     let mut tv: TMap = OMap::new();
@@ -541,9 +578,12 @@ pub fn analyze_prepared(
             tv.insert(k.clone(), v.clone());
         }
     }
-    let mut files: TMap = files_in.clone();
     let lines = &prep.lines;
-    let mut look = Lookup::default();
+    // in place, the index of the files map outlives the script: the steps of a job that tracks
+    // many files each read the same map, and placing every name again at each of them costs
+    // their number times the steps (a script run from this one finds the index taken and builds
+    // its own; each job starts afresh, see `new_files_map`)
+    let mut look = if keep_index { LOOKUP.with(|l| std::mem::take(&mut *l.borrow_mut())) } else { Lookup::default() };
     // Everything tainted the script mentions anywhere: the fallback input of an agent whose own
     // line shows no tainted text (prompt built in a heredoc, a file, or an earlier variable).
     let anywhere = {
@@ -722,7 +762,7 @@ pub fn analyze_prepared(
                 what: None,
             });
             agentish = true;
-        } else if let Some(nested) = inline_code(text, &lines, idx).and_then(|(code, ext)| host.inline(&code, ext, ln, &tv, &merge2(&here, &body))).or_else(|| host.call(text, ln, &tv, &mut files, &here)) {
+        } else if let Some(nested) = inline_code(text, &lines, idx).and_then(|(code, ext)| host.inline(&code, ext, ln, &tv, &merge2(&here, &body))).or_else(|| host.call(text, ln, &tv, files, &here)) {
             res.agents.extend(nested.agents);
             res.sinks.extend(nested.sinks);
             for (k, v) in nested.outputs.iter() {
@@ -951,8 +991,14 @@ pub fn analyze_prepared(
             }
         }
     }
-    res.files = files;
+    if keep_index {
+        LOOKUP.with(|l| *l.borrow_mut() = look);
+    }
     res
+}
+
+thread_local! {
+    static LOOKUP: std::cell::RefCell<Lookup> = std::cell::RefCell::new(Lookup::default());
 }
 
 #[cfg(test)]

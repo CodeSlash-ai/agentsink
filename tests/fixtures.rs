@@ -595,6 +595,10 @@ fn gha_gates_set_the_level() {
         ("gha_pwn_fork_check_after", "GHA002", "high"),
         ("gha_pwn_fork_check_inverted", "GHA002", "high"),
         ("gha_pwn_fork_check_one_term", "GHA002", "high"),
+        ("gha_pwn_fork_output_wrong_event", "GHA002", "medium"),
+        ("gha_pwn_fork_output_name_only", "GHA002", "medium"),
+        ("gha_paste_comment_check_on_fork_named_output", "GHA001", "medium"),
+        ("gha_pwn_fork_check_on_fork_named_output", "GHA002", "medium"),
         ("gha_paste_comment_check_on_command", "GHA001", "medium"),
         ("gha_paste_comment_check_on_option", "GHA001", "medium"),
         ("gha_pwn_fork_check_docs_only", "GHA002", "medium"),
@@ -603,7 +607,7 @@ fn gha_gates_set_the_level() {
         ("gha_pwn_fork_check_in_heredoc", "GHA002", "high"),
         ("gha_paste_comment_flag_or_word", "GHA001", "high"),
         ("gha_artifact_env_pasted_into_script", "GHA003", "high"),
-        ("gha_pwn_fork_check_skipped_for_forks", "GHA002", "high"),
+        ("gha_pwn_fork_check_skipped_for_forks", "GHA002", "medium"),
         ("gha_pwn_fork_check_gate_job_may_fail", "GHA002", "high"),
         ("gha_pwn_fork_check_may_fail", "GHA002", "high"),
         ("gha_pwn_fork_check_skipped", "GHA002", "high"),
@@ -620,5 +624,24 @@ fn gha_gates_set_the_level() {
         let (_, findings) = scan(&fix(case), &Options::default());
         let f = findings.iter().find(|f| f.rule == rule && f.suppressed.is_none()).unwrap_or_else(|| panic!("{case}: no {rule}"));
         assert_eq!(f.severity, level, "{case}");
+    }
+}
+
+#[test]
+fn gha_artifact_env_reaches_its_paste() {
+    // a file of an artifact written to $GITHUB_ENV is reported where `${{ env.NAME }}` pastes it,
+    // and only for the name it writes, in its own job, until the name is written again
+    for (case, file, line, reported) in [
+        ("gha_artifact_env_unchecked", "comment.yml", 20, true),
+        ("gha_artifact_env_second_write", "comment.yml", 21, true),
+        ("gha_artifact_env_after_assignment", "comment.yml", 20, true),
+        ("gha_artifact_env_pasted_into_script", "comment.yml", 25, true),
+        ("gha_artifact_env_assignment_not_written", "comment.yml", 20, false),
+        ("gha_artifact_env_overwritten", "comment.yml", 20, false),
+        ("gha_artifact_env_other_job", "comment.yml", 24, false),
+    ] {
+        let (_, findings) = scan(&fix(case), &Options::default());
+        let at = findings.iter().any(|f| f.rule == "GHA003" && f.file.ends_with(file) && f.line == line && f.suppressed.is_none());
+        assert_eq!(at, reported, "{case}:{line}");
     }
 }

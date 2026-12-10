@@ -1951,7 +1951,7 @@
     ]
   },
   "gha_pwn_fork_check_skipped_for_forks": {
-    "vulnerable": true,
+    "vulnerable": false,
     "rules": [
       "GHA002"
     ]
@@ -2008,6 +2008,70 @@
     "vulnerable": true,
     "rules": [
       "GHA003"
+    ]
+  },
+  "safe_gha_artifact_env_checked_number": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_artifact_env_unchecked": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "gha_artifact_env_other_job": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "gha_artifact_env_overwritten": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "gha_artifact_env_second_write": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "gha_artifact_env_after_assignment": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "gha_artifact_env_assignment_not_written": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "gha_pwn_fork_output_wrong_event": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_fork_output_name_only": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_paste_comment_check_on_fork_named_output": {
+    "vulnerable": false,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_pwn_fork_check_on_fork_named_output": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
     ]
   }
 }

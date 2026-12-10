@@ -1,0 +1,24 @@
+name: Post results
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  pull-requests: write
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - run: echo "PR_NUMBER=$(cat pr.txt)" >> $GITHUB_ENV
+  b:
+    runs-on: ubuntu-latest
+    env:
+      PR_NUMBER: 1
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: console.log(${{ env.PR_NUMBER }})

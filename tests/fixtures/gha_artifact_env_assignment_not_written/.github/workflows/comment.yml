@@ -1,0 +1,20 @@
+name: Post results
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  contents: write
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - run: |
+          FOO=1; echo "X=$(cat f)" >> $GITHUB_ENV
+      - uses: actions/github-script@v7
+        with:
+          script: console.log(${{ env.FOO }})

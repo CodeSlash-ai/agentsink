@@ -209,6 +209,9 @@ pub struct Analyzer {
     /// owner/repo -> local checkout, so `uses: owner/repo/path@ref` can be followed offline.
     pub repos: Vec<(String, PathBuf)>,
     findings: RefCell<Vec<Finding>>,
+    /// Where each finding sits in `findings`, by its dedup key: a second report of one finds it
+    /// without a pass over all the others.
+    finding_at: RefCell<HashMap<String, usize>>,
     pub unresolved: RefCell<BTreeSet<String>>,
     pub files_scanned: RefCell<Vec<String>>,
     pub agent_steps: Cell<usize>,
@@ -388,6 +391,7 @@ impl Analyzer {
             root,
             repos: map,
             findings: RefCell::new(Vec::new()),
+            finding_at: RefCell::new(HashMap::new()),
             unresolved: RefCell::new(BTreeSet::new()),
             files_scanned: RefCell::new(Vec::new()),
             agent_steps: Cell::new(0),
@@ -803,8 +807,16 @@ impl Analyzer {
     fn merge_in(&self, f: Finding) {
         let fp = f.dedup_key();
         let mut all = self.findings.borrow_mut();
-        match all.iter_mut().find(|c| c.dedup_key() == fp) {
-            None => all.push(f),
+        let mut at = self.finding_at.borrow_mut();
+        // the findings were taken since: the places are stale
+        if all.len() < at.len() || (all.is_empty() && !at.is_empty()) {
+            at.clear();
+        }
+        match at.get(&fp).copied().filter(|i| *i < all.len()).and_then(|i| all.get_mut(i)) {
+            None => {
+                at.insert(fp, all.len());
+                all.push(f);
+            }
             Some(cur) => {
                 let same_kind = cur.suppressed.is_some() == f.suppressed.is_some();
                 let better = (cur.suppressed.is_some() && f.suppressed.is_none())
@@ -1783,6 +1795,7 @@ impl Analyzer {
         }
 
         let mut files: TMap = OMap::new();
+        shell::new_files_map();
         // what an earlier job of this workflow uploaded and this one downloads: the files keep
         // what they held, whichever job reads them
         if !st.artifacts.is_empty() {
@@ -2511,9 +2524,8 @@ impl Analyzer {
             let own: std::collections::HashSet<String> = st.get("env").as_map().map(|m| m.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
             creds.extend(jc.creds.iter().filter(|c| !own.contains(*c)).cloned());
             let mut host = RunHost { an: self, cx, lv, guard, depth, stack: Vec::new(), workdir, script_dir: None, in_script: None, creds };
-            shell::analyze(&run.s, &|off| run.line_of(off), env, &mut host, &cx.file, files)
+            shell::analyze_in_place(&run.s, &|off| run.line_of(off), env, &mut host, &cx.file, files)
         };
-        files.extend_from(&res.files);
         for call in &res.agents {
             self.agent_steps.set(self.agent_steps.get() + 1);
             if !call.tools {
@@ -3421,6 +3433,20 @@ impl Analyzer {
         let start = |s: &Y| [s.get("uses").line(), s.get("run").line(), s.line()].into_iter().find(|l| *l > 0).unwrap_or(0);
         // the terms of the job's `if:`, worked out once for all its steps
         let mut job_reqs: Option<std::collections::HashSet<String>> = None;
+        // outputs of its steps that tell a fork's pull request from the head repository
+        let fork_outs = {
+            let mut texts = Vec::new();
+            for s in steps {
+                let mut t = Vec::new();
+                s.get("run").strings(&mut t);
+                s.get("with").get("script").strings(&mut t);
+                let t = t.join("\n");
+                if rx!(r"(?i)fork|cross[_-]?repo").is_match(&t) && self.classic_spend(t.len()) {
+                    texts.push((s.get("id").text().to_string(), t));
+                }
+            }
+            crate::classic::fork_outputs(&texts, events)
+        };
         for (i, step) in steps.iter().enumerate() {
             // what runs before the next step is not behind this step's check
             let from = steps.get(i + 1).map(start).filter(|l| *l > 0).unwrap_or(usize::MAX);
@@ -3440,10 +3466,18 @@ impl Analyzer {
             if !matches!(step.get("continue-on-error").text().trim(), "" | "false") {
                 continue;
             }
-            // a step that runs only for a fork's pull request and stops the job there
-            let only_forks = rx!(r"outputs\.[\w-]*(?:fork|cross[_-]?repo)[\w-]*\s*(?:==\s*'?true'?|!=\s*'?false'?)").is_match(step.get("if").text());
-            if only_forks && crate::classic::stops_job(&t) && !rx!(r"(?m)^\s*(?:if|elif)\b|\|\||&&").is_match(&t) {
-                out.push((crate::classic::FORK_GATE.to_string(), from));
+            // a step that runs only for a fork's pull request and stops the job there; when the
+            // output is only named for a fork, it stops the job on some condition
+            let only_forks = rx!(r"((?:steps|needs)\.[\w-]+\.outputs\.[\w-]*(?:fork|cross[_-]?repo)[\w-]*)\s*(?:==\s*'?true'?|!=\s*'?false'?)").find(step.get("if").text()).and_then(|m| m.get(1)).map(|r| r.to_lowercase());
+            if let Some(r) = &only_forks {
+                if crate::classic::stops_job(&t) && !rx!(r"(?m)^\s*(?:if|elif)\b|\|\||&&").is_match(&t) {
+                    out.push(if fork_outs.contains(r) {
+                        (crate::classic::FORK_GATE.to_string(), from)
+                    } else {
+                        (format!("a step that stops the job, in a step that runs only when `{}`", step.get("if").text().trim().chars().take(120).collect::<String>()), from)
+                    });
+                    continue;
+                }
             }
             let step_if = step.get("if").text();
             let holds = if step_if.trim().is_empty() {
@@ -3453,7 +3487,7 @@ impl Analyzer {
                     let _ = self.classic_spend(cond.len());
                     job_reqs = Some(crate::classic::job_requirements(cond));
                 }
-                match crate::classic::step_if_holds(step_if, job_reqs.as_ref().unwrap_or(&Default::default()), events) {
+                match crate::classic::step_if_holds(step_if, job_reqs.as_ref().unwrap_or(&Default::default()), events, &fork_outs) {
                     Some(h) => h,
                     None => continue,
                 }
@@ -3571,12 +3605,7 @@ impl Analyzer {
             return;
         }
         let shut = crate::classic::shut_lines(s, comment);
-        let (art_outs, api_outs, name_checkout) = self
-            .classic_jobs
-            .borrow()
-            .last()
-            .map(|j| (j.art_outputs.clone(), j.api_outputs.clone(), j.name_checkout))
-            .unwrap_or_default();
+        let name_checkout = self.classic_jobs.borrow().last().map(|j| j.name_checkout).unwrap_or(false);
         // an earlier step checked the branch out of this repository by its name: a name that
         // carries a payload is not a branch there, so the checkout failed and this step is not
         // reached (unless it runs after a failure)
@@ -3611,15 +3640,24 @@ impl Analyzer {
                     }
                 }
                 let mut ts = guarded(self.ref_taints(&r, cx, lv, ln), guard);
-                if r.starts_with("env.") {
-                    ts.extend(art_outs.iter().filter(|(i, _)| i.eq_ignore_ascii_case(&r)).map(|(_, t)| t.clone()));
+                // what the job's earlier steps set from an artifact, looked up by name (charged, as a
+                // job can have many)
+                if let Some(name) = r.strip_prefix("env.") {
+                    if self.classic_spend(64) {
+                        ts.extend(self.classic_jobs.borrow().last().and_then(|j| j.art_env.get(&name.to_lowercase()).cloned()));
+                    }
                 }
                 if let Some(rest) = r.strip_prefix("steps.") {
                     let mut parts = rest.split('.');
                     let (id, kind, out) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
                     if kind == "outputs" {
-                        ts.extend(art_outs.iter().filter(|(i, _)| i == id).map(|(_, t)| t.clone()));
-                        ts.extend(api_outs.iter().filter(|(i, o, _)| i == id && o == out).map(|(_, _, t)| t.clone()));
+                        if self.classic_spend(64) {
+                            let jobs = self.classic_jobs.borrow();
+                            if let Some(j) = jobs.last() {
+                                ts.extend(j.art_outputs.get(id).into_iter().flatten().cloned());
+                                ts.extend(j.api_outputs.get(&(id.to_string(), out.to_string())).into_iter().flatten().cloned());
+                            }
+                        }
                     }
                 }
                 for t in ts {
@@ -3754,8 +3792,13 @@ impl Analyzer {
             }
             // the variable it sets is named for a number or a hash: what a fetch picked out under that
             // name has one line (an artifact's file is whatever its maker wrote)
-            let set_name = rx!(r"^\s*(?:echo|printf)\s+(?:-\w+\s+)*['\x22]?([A-Za-z_]\w*)=").find(text).and_then(|m| m.get(1)).unwrap_or("");
+            let set_name = crate::classic::env_write_name(text).unwrap_or("");
+            // a file the script checked against a pattern first holds a number or a word
+            let file_checked = run.s.contains("=~") && crate::classic::read_file(text).map(|f| crate::classic::checked_files(&run.s).iter().any(|c| c == f)).unwrap_or(false);
             for t in ts {
+                if t.source == ARTIFACT && file_checked {
+                    continue;
+                }
                 if t.source != ARTIFACT && crate::classic::textless_name(set_name) {
                     continue;
                 }
@@ -3784,7 +3827,7 @@ impl Analyzer {
                     if !set_name.is_empty() {
                         let v = t.then("passed through $GITHUB_ENV to the later steps of the job", &cx.file, sink.line);
                         if let Some(j) = self.classic_jobs.borrow_mut().last_mut() {
-                            j.art_outputs.push((format!("env.{set_name}"), v));
+                            j.art_env.insert(set_name.to_lowercase(), v);
                         }
                     }
                     art_ln = if art_ln == 0 { sink.line } else { art_ln };
@@ -4022,10 +4065,27 @@ impl Analyzer {
             }
         }
         // a file of an artifact unpacked at the root, read into $GITHUB_ENV or a step output
+        // a later write of a name the job set from an artifact, from no file, replaces it
+        if self.classic_jobs.borrow().last().map(|j| !j.art_env.is_empty()).unwrap_or(false) {
+            for (_, l) in &lines {
+                if l.contains("GITHUB_ENV") && !l.contains("$(") && !rx!(r"\bcat\b|<\s*['\x22]?[\w./-]").is_match(l) {
+                    if let Some(name) = crate::classic::env_write_name(l) {
+                        self.classic_jobs.borrow_mut().last_mut().unwrap().art_env.remove(&name.to_lowercase());
+                    }
+                }
+            }
+        }
         if let Some(t) = &art_root {
+            let mut env_reported = false;
+            // files the script checked against a pattern first: a number or a word
+            let checked = if lines.iter().any(|(_, l)| l.contains("=~")) {
+                crate::classic::checked_files(&lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"))
+            } else {
+                Vec::new()
+            };
             for (i, l) in &lines {
                 let reads = rx!(r#"\$\(\s*(?:cat\s+|<\s*)['"]?\.?/?[\w.-]+['"]?\s*\)|\bcat\s+['"]?\.?/?[\w][\w.-]*['"]?\s*>>"#).is_match(l);
-                if !reads {
+                if !reads || crate::classic::read_file(l).map(|f| checked.iter().any(|c| c == f)).unwrap_or(false) {
                     continue;
                 }
                 let at = line_at(*i);
@@ -4033,18 +4093,22 @@ impl Analyzer {
                     let t = t.then("read from a file of the artifact and written to $GITHUB_ENV, where a second line sets any variable for the later steps", &cx.file, at);
                     let msg = "What an artifact of the triggering run holds is written to $GITHUB_ENV: a line of its own (`BASH_ENV=...`, `LD_PRELOAD=...`) sets a variable that runs code in every later step.".to_string();
                     // the variable it sets, for a later paste of `${{ env.NAME }}` in this job
-                    if let Some(name) = rx!(r"\b([A-Za-z_]\w*)=").find(l).and_then(|m| m.get(1)) {
+                    if let Some(name) = crate::classic::env_write_name(l) {
                         // (the hop does not name it: what the file holds is not cut down to a number
                         // by a name like `PR_NUMBER`)
                         let v = t.then("passed through $GITHUB_ENV to the later steps of the job", &cx.file, at);
-                        self.classic_jobs.borrow_mut().last_mut().unwrap().art_outputs.push((format!("env.{name}"), v));
+                        self.classic_jobs.borrow_mut().last_mut().unwrap().art_env.insert(name.to_lowercase(), v);
                     }
-                    self.classic_report("GHA003", crate::classic::TITLE_ARTIFACT, msg, vec![t], cx, jc, at, crate::classic::FIX_ARTIFACT, 0, Vec::new());
-                    break;
+                    // one finding for the step, every name it sets
+                    if !env_reported {
+                        self.classic_report("GHA003", crate::classic::TITLE_ARTIFACT, msg, vec![t], cx, jc, at, crate::classic::FIX_ARTIFACT, 0, Vec::new());
+                        env_reported = true;
+                    }
+                    continue;
                 }
                 if l.contains("GITHUB_OUTPUT") && !sid.is_empty() {
                     let t = t.then(format!("read from a file of the artifact into an output of step `{sid}`"), &cx.file, at);
-                    self.classic_jobs.borrow_mut().last_mut().unwrap().art_outputs.push((sid.clone(), t));
+                    self.classic_jobs.borrow_mut().last_mut().unwrap().art_outputs.entry(sid.clone()).or_default().push(t);
                     break;
                 }
             }
@@ -4165,7 +4229,7 @@ impl Analyzer {
                 });
                 let name = m.get(1).unwrap_or("").to_lowercase();
                 for t in ts.iter() {
-                    state.api_outputs.push((sid.clone(), name.clone(), t.then(format!("set as step output `{name}`"), &cx.file, ln)));
+                    state.api_outputs.entry((sid.clone(), name.clone())).or_default().push(t.then(format!("set as step output `{name}`"), &cx.file, ln));
                 }
             }
         }
