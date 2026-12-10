@@ -447,45 +447,62 @@ pub fn if_refuses_forks(cond: &str) -> bool {
         })
 }
 
-/// Whether a step's `if:` holds whenever the job runs on `events`: no `if:`, or one branch whose
-/// every term is a status check (`success()`, `always()`, `!cancelled()`), a test of the event
-/// that one of `events` passes, or a term the job's own `if:` (`job_if`) already requires. A
-/// check in a step that may be skipped vouches for nothing.
-pub fn step_if_holds(step_if: &str, job_if: &str, events: &[String]) -> bool {
+/// The terms of a job's `if:` that every run of it meets, with their spaces evened out: worked
+/// out once per job and handed to [`step_if_holds`] for each of its steps.
+pub fn job_requirements(job_if: &str) -> std::collections::HashSet<String> {
+    crate::expr::requirements(job_if).iter().map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty()).collect()
+}
+
+/// Whether a step's `if:` holds whenever the job runs on `events`: `Some(true)` with no `if:`, or
+/// with a branch whose every term is a status check (`success()`, `always()`, `!cancelled()`), a
+/// test of the event that one of `events` passes, or a term the job's own `if:` already requires
+/// (`job`, from [`job_requirements`]); `Some(false)` when such a branch also leans on an output of
+/// the workflow's steps or jobs or on its inputs, which an outsider may steer; None when the step
+/// may be skipped for anyone (another event, a fixed account, a fork-named output that forks
+/// fail). A check in a step that may be skipped vouches for nothing, and one that runs on a
+/// condition only for some.
+pub fn step_if_holds(step_if: &str, job: &std::collections::HashSet<String>, events: &[String]) -> Option<bool> {
     if step_if.trim().trim_start_matches("${{").trim_end_matches("}}").trim().is_empty() {
-        return true;
+        return Some(true);
     }
-    let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-    let job: Vec<String> = crate::expr::requirements(job_if).iter().map(|t| norm(t)).filter(|t| !t.is_empty()).collect();
-    crate::expr::or_branches(step_if).iter().any(|b| {
-        let reqs = crate::expr::requirements(b);
-        !reqs.is_empty()
-            && reqs.iter().all(|t| {
-                let t = norm(t);
-                if rx!(r"^(?:success\(\)|always\(\)|!\s*cancelled\(\))$").is_match(&t) || job.contains(&t) {
-                    return true;
-                }
-                // what an earlier step or job worked out, or the inputs a writer gave: the same
-                // values the rest of the job goes by
-                // an output named for a fork holds for forks only when the step runs for them
-                if rx!(r"(?i)outputs\.[\w-]*(?:fork|cross[_-]?repo)").is_match(&t) {
-                    return rx!(r"^[\w.-]+\s*(?:==\s*'?true'?|!=\s*'?false'?)$").is_match(&t);
-                }
-                if rx!(r"^!?\s*\(?\s*(?:(?:steps|needs)\.[\w-]+\.outputs\.[\w-]+|(?:github\.event\.)?inputs\.[\w-]+)\b[^&|]*$").is_match(&t) {
-                    return true;
-                }
-                match rx!(r"^github\.event_name\s*(==|!=)\s*'([\w-]+)'$").find(&t) {
-                    Some(m) => {
-                        // the events an outsider starts are the ones the finding is about
-                        let named = m.get(2).unwrap_or("");
-                        let outsider = rx!(r"^(?:pull_request_target|issue_comment|issues|workflow_run|pull_request_review(?:_comment)?|discussion(?:_comment)?|workflow_call)$").is_match(named);
-                        let has = events.iter().any(|e| e == named);
-                        if m.get(1) == Some("==") { has && (outsider || events.len() == 1) } else { !has || !outsider }
-                    }
-                    None => false,
-                }
-            })
-    })
+    // 0: holds, 1: holds when an output or input says so, 2: may be skipped
+    let term = |t: &str| -> u8 {
+        let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        if rx!(r"^(?:success\(\)|always\(\)|!\s*cancelled\(\))$").is_match(&t) || job.contains(&t) {
+            return 0;
+        }
+        // an output named for a fork: the step runs for forks, or forks skip it
+        if rx!(r"(?i)outputs\.[\w-]*(?:fork|cross[_-]?repo)").is_match(&t) {
+            return if rx!(r"^[\w.-]+\s*(?:==\s*'?true'?|!=\s*'?false'?)$").is_match(&t) { 0 } else { 2 };
+        }
+        if rx!(r"^!?\s*\(?\s*(?:(?:steps|needs)\.[\w-]+\.outputs\.[\w-]+|(?:github\.event\.)?inputs\.[\w-]+)\b[^&|]*$").is_match(&t) {
+            return 1;
+        }
+        match rx!(r"^github\.event_name\s*(==|!=)\s*'([\w-]+)'$").find(&t) {
+            Some(m) => {
+                // the events an outsider starts are the ones the finding is about
+                let named = m.get(2).unwrap_or("");
+                let outsider = rx!(r"^(?:pull_request_target|issue_comment|issues|workflow_run|pull_request_review(?:_comment)?|discussion(?:_comment)?|workflow_call)$").is_match(named);
+                let has = events.iter().any(|e| e == named);
+                let holds = if m.get(1) == Some("==") { has && (outsider || events.len() == 1) } else { !has || !outsider };
+                if holds { 0 } else { 2 }
+            }
+            None => 2,
+        }
+    };
+    let best = crate::expr::or_branches(step_if)
+        .iter()
+        .map(|b| {
+            let reqs = crate::expr::requirements(b);
+            if reqs.is_empty() { 2 } else { reqs.iter().map(|t| term(t)).max().unwrap_or(2) }
+        })
+        .min()
+        .unwrap_or(2);
+    match best {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether every branch of a job's `if:` requires `want` to be true (`want == 'true'`,
@@ -521,9 +538,22 @@ pub fn fixed_lookup(t: &str) -> bool {
 /// in a comment (`echo fork # exit 1`) stops nothing.
 pub fn strip_comments(t: &str, shell: bool) -> String {
     let mut out = String::with_capacity(t.len());
+    // a here-document's body is text, not commands, as in `command_lines`
+    let mut doc_end: Option<String> = None;
     for (n, line) in t.split('\n').enumerate() {
         if n > 0 {
             out.push('\n');
+        }
+        if shell {
+            if let Some(d) = &doc_end {
+                if line.trim() == d {
+                    doc_end = None;
+                }
+                continue;
+            }
+            if line.contains("<<") && !line.contains("<<<") {
+                doc_end = rx!(r#"<<-?\s*['"\\]?([A-Za-z_][\w-]*)"#).find(line).and_then(|m| m.get(1)).map(|d| d.to_string());
+            }
         }
         let b = line.as_bytes();
         let (mut q, mut cut) = (0u8, line.len());
@@ -1320,15 +1350,16 @@ mod tests {
         assert_eq!(strip_comments("fail(); // core.setFailed('x')\nconst u = 'https://x//y';", false), "fail(); \nconst u = 'https://x//y';");
         assert!(!stops_job(&strip_comments("echo fork # exit 1", true)));
         let ev = vec!["pull_request_target".to_string()];
-        assert!(step_if_holds("", "", &ev));
-        assert!(step_if_holds("${{ github.event_name == 'pull_request_target' }}", "", &ev));
-        assert!(!step_if_holds("github.event_name == 'push'", "", &ev));
-        assert!(!step_if_holds("github.event.comment.user.login == 'nobody'", "", &ev));
-        assert!(step_if_holds("steps.f.outputs.should_run == 'true'", "", &ev));
-        assert!(step_if_holds("inputs.pull-request != ''", "", &ev));
-        assert!(!step_if_holds("steps.pr.outputs.is_fork != 'true'", "", &ev));
-        assert!(step_if_holds("steps.pr.outputs.is_fork == 'true'", "", &ev));
-        assert!(step_if_holds("success() && contains(github.event.comment.body, '/go')", "contains(github.event.comment.body, '/go')", &ev));
+        assert_eq!(strip_comments("cat > g.sh <<'EOS'\nexit 1\nEOS\necho ok", true), "cat > g.sh <<'EOS'\n\n\necho ok");
+        assert_eq!(step_if_holds("", &Default::default(), &ev), Some(true));
+        assert_eq!(step_if_holds("${{ github.event_name == 'pull_request_target' }}", &Default::default(), &ev), Some(true));
+        assert_eq!(step_if_holds("github.event_name == 'push'", &Default::default(), &ev), None);
+        assert_eq!(step_if_holds("github.event.comment.user.login == 'nobody'", &Default::default(), &ev), None);
+        assert_eq!(step_if_holds("steps.f.outputs.should_run == 'true'", &Default::default(), &ev), Some(false));
+        assert_eq!(step_if_holds("inputs.pull-request != ''", &Default::default(), &ev), Some(false));
+        assert_eq!(step_if_holds("steps.pr.outputs.is_fork != 'true'", &Default::default(), &ev), None);
+        assert_eq!(step_if_holds("steps.pr.outputs.is_fork == 'true'", &Default::default(), &ev), Some(true));
+        assert_eq!(step_if_holds("success() && contains(github.event.comment.body, '/go')", &job_requirements("contains(github.event.comment.body, '/go')"), &ev), Some(true));
         assert!(every_branch_requires("needs.check.outputs.ok == 'true' && x", "needs.check.outputs.ok"));
         assert!(!every_branch_requires("needs.check.outputs.ok == 'true' || startsWith(github.event.comment.body, '/force')", "needs.check.outputs.ok"));
         assert!(fixed_lookup("gh api repos/$R/collaborators/someone/permission"));

@@ -1,0 +1,27 @@
+name: Post results
+on:
+  workflow_run:
+    workflows: ["Bench"]
+    types: [completed]
+jobs:
+  comment:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+          name: results
+      - name: Read the pull request number
+        run: echo "PR_NUMBER=$(cat .PR_NUMBER)" >> $GITHUB_ENV
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: ${{ env.PR_NUMBER }},
+              body: 'done',
+            });

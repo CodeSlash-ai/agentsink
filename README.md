@@ -244,7 +244,7 @@ The action above takes the same file as its `baseline` input.
 | GHA001 | Expression injection: text an outsider controls (an issue's, pull request's, comment's or discussion's title or body, a branch name, a wiki page name, the triggering run's branch or commit message, an issue or pull request read back through the API, and inputs, outputs and `env:` values made from them) is pasted by `${{ }}` into a `run:` script, the JavaScript of `actions/github-script`, or the script input of a few actions that run one. High when the job holds a secret, a write token, `id-token: write`, or no `permissions:` block; medium with a read-only token and nothing else; low on `pull_request` alone. |
 | GHA002 | A pull request's code is run in a privileged job ("pwn request"): on `pull_request_target`, `issue_comment` or `workflow_run`, after a checkout of the pull request's head, a step installs (`npm ci` without `--ignore-scripts`, `pip install .`, `poetry install`, ...), builds or tests it (`make`, `cargo`, `gradle`, `mvn`, `go test`, `docker build`, `pytest`, `pre-commit`, ...), runs one of its scripts, uses a local action (`uses: ./...`), or runs in it a tool that loads code from the folder it runs in (`python3 -c`, `python3 -` and `python3 -m`, which put that folder first on `sys.path`; `npx`, `bunx`, `pnpm dlx`, which read `.npmrc`, `bunfig.toml` and `node_modules/.bin` there; `eslint`, `prettier`, `jest`, `vitest`, which load a JavaScript configuration file found there). High with a secret or a write token, medium otherwise. |
 | GHA003 | Artifact poisoning: a `workflow_run` job takes the artifacts of a run that a fork's pull request can start, and runs what they hold, unpacks them over the workspace and then runs code from it, or reads them into code by `${{ }}` or into `$GITHUB_ENV`. |
-| GHA004 | Text an outsider controls that can hold a newline (a body, a comment, a commit message) is written to `$GITHUB_ENV` through a variable: a line of its own sets `BASH_ENV`, `NODE_OPTIONS` or the like for every later step. |
+| GHA004 | Text an outsider controls that can hold a newline (a body, a comment, a commit message) is written to `$GITHUB_ENV` through a variable: a line of its own sets `BASH_ENV`, `LD_PRELOAD` or the like for every later step (the runner refuses `NODE_OPTIONS`). |
 | AWI101–AWI111 | Configuration notes, medium at most, so they never fail a scan at the default threshold: permission checks switched off (101), an agent open to every user (102), an unpinned agent action (103), a broad token on an outsider trigger (104), no egress block (105), an unpinned MCP server (106), a checkout that keeps credentials (107), `pull_request_target` (108), a privileged `workflow_run` (109), a push to the default branch after an agent (110), an agent workflow in another repository that the scan cannot read (111). |
 
 ## What it follows
@@ -624,9 +624,11 @@ A check in a step counts only for what runs after that step, and a step that sto
 as a check only when it stops on the side of the test that is the outsider's. For the GHA rules a
 step with `continue-on-error`, or with an `if:` that may skip it on the event (one that tests another
 event, a fixed account or another field of the event that the job's own `if:` does not already
-require, or a fork-named output that forks fail), checks nothing; an `if:` on other outputs of the
-workflow's own steps and jobs, or on its inputs, is taken to hold. Nor does a needed job with
-`continue-on-error` check anything, whatever its name, and nor do a stop inside a comment (`echo fork # exit 1`), a
+require, or a fork-named output that forks fail), checks nothing. A check whose step runs only when an
+output of the workflow's steps or jobs or one of its inputs says so (which an outsider may steer)
+lowers the finding one level with a note and never clears it. A needed job with
+`continue-on-error` checks nothing either, whatever its name, and nor do a stop inside a comment (`echo fork # exit 1`) or a
+here-document (`cat > guard.sh <<'EOS'`), a
 permission lookup of a fixed account (`collaborators/someone/permission`), or an output of a
 checking job that one branch of the `if:` does without (`needs.check.outputs.ok == 'true' ||
 startsWith(github.event.comment.body, '/force')`).

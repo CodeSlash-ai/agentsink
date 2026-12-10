@@ -42,7 +42,7 @@ pub const CLASSIC_RULES: [(&str, &str, &str); 4] = [
     (
         "GHA004",
         crate::classic::TITLE_ENV,
-        "Text an outsider controls that can hold a newline is written to $GITHUB_ENV, where an extra line sets a variable such as BASH_ENV or NODE_OPTIONS for every later step.",
+        "Text an outsider controls that can hold a newline is written to $GITHUB_ENV, where an extra line sets a variable such as BASH_ENV or LD_PRELOAD for every later step (the runner refuses NODE_OPTIONS).",
     ),
 ];
 

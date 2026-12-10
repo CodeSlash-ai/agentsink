@@ -195,6 +195,16 @@
       "pair": null
     },
     {
+      "name": "gha_artifact_env_pasted_into_script",
+      "path": "tests/fixtures/gha_artifact_env_pasted_into_script",
+      "label": "vulnerable",
+      "rules": [
+        "GHA003"
+      ],
+      "what": "A file of an artifact read into $GITHUB_ENV and then pasted by ${{ env.NAME }} into actions/github-script.",
+      "pair": null
+    },
+    {
       "name": "gha_artifact_fallback_step_line",
       "path": "tests/fixtures/gha_artifact_fallback_step_line",
       "label": "vulnerable",
@@ -325,6 +335,26 @@
       "pair": null
     },
     {
+      "name": "gha_paste_comment_check_on_command",
+      "path": "tests/fixtures/gha_paste_comment_check_on_command",
+      "label": "reportable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "A commenter permission check in a step that runs only when an output parsed from the comment says so, before the comment is pasted into a script.",
+      "pair": null
+    },
+    {
+      "name": "gha_paste_comment_check_on_option",
+      "path": "tests/fixtures/gha_paste_comment_check_on_option",
+      "label": "reportable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "A commenter permission check in a step that runs only when the comment asks for an option, before the comment is pasted into a script.",
+      "pair": null
+    },
+    {
       "name": "gha_paste_comment_check_one_term",
       "path": "tests/fixtures/gha_paste_comment_check_one_term",
       "label": "reportable",
@@ -352,6 +382,16 @@
         "GHA001"
       ],
       "what": "A job that requires a write-access flag or, failing that, a command word in the comment, so anyone can start it and paste their comment.",
+      "pair": null
+    },
+    {
+      "name": "gha_paste_comment_flag_or_word",
+      "path": "tests/fixtures/gha_paste_comment_flag_or_word",
+      "label": "vulnerable",
+      "rules": [
+        "GHA001"
+      ],
+      "what": "A job that requires a write-access flag or a word in the comment, so anyone can start it and paste their comment.",
       "pair": null
     },
     {
@@ -595,6 +635,16 @@
       "pair": null
     },
     {
+      "name": "gha_pwn_fork_check_docs_only",
+      "path": "tests/fixtures/gha_pwn_fork_check_docs_only",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A fork check in a step that runs only when the pull request touches docs, before the pull request's code runs.",
+      "pair": null
+    },
+    {
       "name": "gha_pwn_fork_check_gate_job_may_fail",
       "path": "tests/fixtures/gha_pwn_fork_check_gate_job_may_fail",
       "label": "vulnerable",
@@ -602,6 +652,36 @@
         "GHA002"
       ],
       "what": "A needed job named for a permission check that has continue-on-error, so its failure does not hold back the job that runs the pull request's code.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_fork_check_in_heredoc",
+      "path": "tests/fixtures/gha_pwn_fork_check_in_heredoc",
+      "label": "vulnerable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A fork check written into a here-document that is never run, before the pull request's code runs.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_fork_check_input",
+      "path": "tests/fixtures/gha_pwn_fork_check_input",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A fork check in a called workflow that runs only when the caller's input asks for it.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_fork_check_internal_only",
+      "path": "tests/fixtures/gha_pwn_fork_check_internal_only",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A fork check in a step that runs only when an output says the pull request is internal, so forks skip it.",
       "pair": null
     },
     {

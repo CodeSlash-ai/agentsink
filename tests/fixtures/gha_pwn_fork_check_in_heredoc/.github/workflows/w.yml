@@ -1,0 +1,21 @@
+name: Preview
+on: pull_request_target
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: write a helper, never run
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          cat > /tmp/guard.sh <<'EOS'
+          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            exit 1
+          fi
+          EOS
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - run: npm install

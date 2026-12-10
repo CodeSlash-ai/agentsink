@@ -3419,6 +3419,8 @@ impl Analyzer {
         }
         let steps = job.get("steps").as_seq().map(|v| &v[..]).unwrap_or(&[]);
         let start = |s: &Y| [s.get("uses").line(), s.get("run").line(), s.line()].into_iter().find(|l| *l > 0).unwrap_or(0);
+        // the terms of the job's `if:`, worked out once for all its steps
+        let mut job_reqs: Option<std::collections::HashSet<String>> = None;
         for (i, step) in steps.iter().enumerate() {
             // what runs before the next step is not behind this step's check
             let from = steps.get(i + 1).map(start).filter(|l| *l > 0).unwrap_or(usize::MAX);
@@ -3443,9 +3445,21 @@ impl Analyzer {
             if only_forks && crate::classic::stops_job(&t) && !rx!(r"(?m)^\s*(?:if|elif)\b|\|\||&&").is_match(&t) {
                 out.push((crate::classic::FORK_GATE.to_string(), from));
             }
-            if !crate::classic::step_if_holds(step.get("if").text(), cond, events) {
-                continue;
-            }
+            let step_if = step.get("if").text();
+            let holds = if step_if.trim().is_empty() {
+                true
+            } else {
+                if job_reqs.is_none() {
+                    let _ = self.classic_spend(cond.len());
+                    job_reqs = Some(crate::classic::job_requirements(cond));
+                }
+                match crate::classic::step_if_holds(step_if, job_reqs.as_ref().unwrap_or(&Default::default()), events) {
+                    Some(h) => h,
+                    None => continue,
+                }
+            };
+            let (n0, f0) = (out.len(), st_flags.len());
+            'step: {
             // who the check vouches for: the commenter (whose comment is then trusted text)
             let commenter = rx!(r"comment\.user\.login|github\.actor\b|sender\.login|GITHUB_ACTOR|triggering_actor").is_match(&t)
                 && !rx!(r"(?:issue|pull_request)\.user\.login|pr_?author|PR_AUTHOR").is_match(&t);
@@ -3467,7 +3481,7 @@ impl Analyzer {
                     let held = held || !crate::classic::stops_job(&t);
                     let whom = if commenter && held { crate::classic::COMMENTER } else { "the user" };
                     out.push((format!("a step that looks {whom} up in {file}"), from));
-                    continue;
+                    break 'step;
                 }
             }
             if crate::classic::refuses_forks(&t) {
@@ -3520,6 +3534,19 @@ impl Analyzer {
             let u = step.get("uses").text().to_lowercase();
             if rx!(r"check-user-permission|permission-check|actor-permission|check-permissions|slash-command-action|^github/command@|teams?-membership|org-member").is_match(&u) {
                 out.push((format!("`{}`", step.get("uses").text()), from));
+            }
+            }
+            // a check that runs only when an output or input says so (which an outsider may
+            // steer) lowers a finding without clearing it
+            if !holds {
+                let cut: String = step_if.trim().chars().take(120).collect();
+                let lax = |g: &str| format!("{}, in a step that runs only when `{cut}`", g.replace(crate::classic::COMMENTER, "the commenter"));
+                for (g, _) in out[n0..].iter_mut() {
+                    *g = lax(g);
+                }
+                for (_, g) in st_flags[f0..].iter_mut() {
+                    *g = lax(g);
+                }
             }
         }
         (out, st_flags)
@@ -3584,6 +3611,9 @@ impl Analyzer {
                     }
                 }
                 let mut ts = guarded(self.ref_taints(&r, cx, lv, ln), guard);
+                if r.starts_with("env.") {
+                    ts.extend(art_outs.iter().filter(|(i, _)| i.eq_ignore_ascii_case(&r)).map(|(_, t)| t.clone()));
+                }
                 if let Some(rest) = r.strip_prefix("steps.") {
                     let mut parts = rest.split('.');
                     let (id, kind, out) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
@@ -3643,7 +3673,9 @@ impl Analyzer {
                     if cut.unwrap_or(false) {
                         continue;
                     }
-                    if crate::classic::textless_name(r.rsplit('.').next().unwrap_or("")) && !r.starts_with("github.") {
+                    // (an environment variable that holds a file of an artifact holds whatever its
+                    // maker wrote, whatever it is named)
+                    if crate::classic::textless_name(r.rsplit('.').next().unwrap_or("")) && !r.starts_with("github.") && !(r.starts_with("env.") && t.source == ARTIFACT) {
                         continue;
                     }
                     let artifact = t.source == ARTIFACT;
@@ -3694,7 +3726,7 @@ impl Analyzer {
 
     /// GHA004 (GHA003 for an artifact's contents): text that can hold a newline written to
     /// `$GITHUB_ENV` through a shell variable or a file, where a second line sets another
-    /// variable (`BASH_ENV`, `NODE_OPTIONS`) for every later step. A paste by `${{ }}` on the
+    /// variable (`BASH_ENV`, `LD_PRELOAD`) for every later step. A paste by `${{ }}` on the
     /// same line is GHA001's.
     fn classic_env(&self, run: &crate::yaml::YStr, sinks: &[shell::Sink], cx: &Ctx, jc: &JobCtx) {
         let mut lines: Option<Vec<&str>> = None;
@@ -3748,6 +3780,13 @@ impl Analyzer {
                 }
                 let t = t.then("written to $GITHUB_ENV, where a second line sets any variable for the later steps", &cx.file, sink.line);
                 if t.source == ARTIFACT {
+                    // the variable it sets, for a later paste of `${{ env.NAME }}` in this job
+                    if !set_name.is_empty() {
+                        let v = t.then("passed through $GITHUB_ENV to the later steps of the job", &cx.file, sink.line);
+                        if let Some(j) = self.classic_jobs.borrow_mut().last_mut() {
+                            j.art_outputs.push((format!("env.{set_name}"), v));
+                        }
+                    }
                     art_ln = if art_ln == 0 { sink.line } else { art_ln };
                     art.push(t);
                 } else {
@@ -3757,11 +3796,11 @@ impl Analyzer {
             }
         }
         if !env.is_empty() {
-            let msg = "Text an outsider controls, which can hold a newline, is written to $GITHUB_ENV: a line of its own (`BASH_ENV=...`, `NODE_OPTIONS=...`) sets a variable that runs code in every later step.".to_string();
+            let msg = "Text an outsider controls, which can hold a newline, is written to $GITHUB_ENV: a line of its own (`BASH_ENV=...`, `LD_PRELOAD=...`) sets a variable that runs code in every later step.".to_string();
             self.classic_report("GHA004", crate::classic::TITLE_ENV, msg, merge([&env[..]]), cx, jc, env_ln, crate::classic::FIX_ENV, 0, Vec::new());
         }
         if !art.is_empty() {
-            let msg = "What an artifact of the triggering run holds is written to $GITHUB_ENV: a line of its own (`BASH_ENV=...`, `NODE_OPTIONS=...`) sets a variable that runs code in every later step.".to_string();
+            let msg = "What an artifact of the triggering run holds is written to $GITHUB_ENV: a line of its own (`BASH_ENV=...`, `LD_PRELOAD=...`) sets a variable that runs code in every later step.".to_string();
             self.classic_report("GHA003", crate::classic::TITLE_ARTIFACT, msg, merge([&art[..]]), cx, jc, art_ln, crate::classic::FIX_ARTIFACT, 0, Vec::new());
         }
     }
@@ -3992,7 +4031,14 @@ impl Analyzer {
                 let at = line_at(*i);
                 if l.contains("GITHUB_ENV") {
                     let t = t.then("read from a file of the artifact and written to $GITHUB_ENV, where a second line sets any variable for the later steps", &cx.file, at);
-                    let msg = "What an artifact of the triggering run holds is written to $GITHUB_ENV: a line of its own (`BASH_ENV=...`, `NODE_OPTIONS=...`) sets a variable that runs code in every later step.".to_string();
+                    let msg = "What an artifact of the triggering run holds is written to $GITHUB_ENV: a line of its own (`BASH_ENV=...`, `LD_PRELOAD=...`) sets a variable that runs code in every later step.".to_string();
+                    // the variable it sets, for a later paste of `${{ env.NAME }}` in this job
+                    if let Some(name) = rx!(r"\b([A-Za-z_]\w*)=").find(l).and_then(|m| m.get(1)) {
+                        // (the hop does not name it: what the file holds is not cut down to a number
+                        // by a name like `PR_NUMBER`)
+                        let v = t.then("passed through $GITHUB_ENV to the later steps of the job", &cx.file, at);
+                        self.classic_jobs.borrow_mut().last_mut().unwrap().art_outputs.push((format!("env.{name}"), v));
+                    }
                     self.classic_report("GHA003", crate::classic::TITLE_ARTIFACT, msg, vec![t], cx, jc, at, crate::classic::FIX_ARTIFACT, 0, Vec::new());
                     break;
                 }

@@ -1,0 +1,12 @@
+name: Bench
+on: pull_request
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "${{ github.event.number }}" > .PR_NUMBER
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results
+          path: .PR_NUMBER

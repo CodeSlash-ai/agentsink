@@ -1961,5 +1961,53 @@
     "rules": [
       "GHA002"
     ]
+  },
+  "gha_paste_comment_check_on_command": {
+    "vulnerable": false,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_paste_comment_check_on_option": {
+    "vulnerable": false,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_pwn_fork_check_docs_only": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_fork_check_internal_only": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_fork_check_input": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_fork_check_in_heredoc": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_paste_comment_flag_or_word": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_artifact_env_pasted_into_script": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
   }
 }

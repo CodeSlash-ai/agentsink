@@ -1,0 +1,9 @@
+on: pull_request_target
+permissions:
+  contents: write
+jobs:
+  call:
+    uses: ./.github/workflows/build.yml
+    with:
+      check_forks: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+    secrets: inherit
