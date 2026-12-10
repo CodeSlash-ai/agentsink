@@ -3440,6 +3440,8 @@ impl Analyzer {
                 let mut t = Vec::new();
                 s.get("run").strings(&mut t);
                 s.get("with").get("script").strings(&mut t);
+                // (what its `env:` hands the script: `HEAD_FORK: ${{ ...head.repo.fork }}`)
+                s.get("env").strings(&mut t);
                 let t = t.join("\n");
                 if rx!(r"(?i)fork|cross[_-]?repo").is_match(&t) && self.classic_spend(t.len()) {
                     texts.push((s.get("id").text().to_string(), t));
@@ -3794,7 +3796,7 @@ impl Analyzer {
             // name has one line (an artifact's file is whatever its maker wrote)
             let set_name = crate::classic::env_write_name(text).unwrap_or("");
             // a file the script checked against a pattern first holds a number or a word
-            let file_checked = run.s.contains("=~") && crate::classic::read_file(text).map(|f| crate::classic::checked_files(&run.s).iter().any(|c| c == f)).unwrap_or(false);
+            let file_checked = run.s.contains("=~") && crate::classic::read_file(text).map(|f| crate::classic::checked_files(&run.s).iter().any(|(c, at)| c == f && *at < idx)).unwrap_or(false);
             for t in ts {
                 if t.source == ARTIFACT && file_checked {
                     continue;
@@ -4066,7 +4068,11 @@ impl Analyzer {
         }
         // a file of an artifact unpacked at the root, read into $GITHUB_ENV or a step output
         // a later write of a name the job set from an artifact, from no file, replaces it
-        if self.classic_jobs.borrow().last().map(|j| !j.art_env.is_empty()).unwrap_or(false) {
+        // (only by a step that runs whenever the job does: one the event can skip leaves it)
+        let events: Vec<String> = cx.triggers.iter().map(|(k, _)| k.clone()).collect();
+        if self.classic_jobs.borrow().last().map(|j| !j.art_env.is_empty()).unwrap_or(false)
+            && crate::classic::step_if_holds(step_if, &Default::default(), &events, &Default::default()) == Some(true)
+        {
             for (_, l) in &lines {
                 if l.contains("GITHUB_ENV") && !l.contains("$(") && !rx!(r"\bcat\b|<\s*['\x22]?[\w./-]").is_match(l) {
                     if let Some(name) = crate::classic::env_write_name(l) {
@@ -4077,15 +4083,16 @@ impl Analyzer {
         }
         if let Some(t) = &art_root {
             let mut env_reported = false;
-            // files the script checked against a pattern first: a number or a word
+            // files the script checked against a pattern first: a number or a word (the check's
+            // place among `lines`)
             let checked = if lines.iter().any(|(_, l)| l.contains("=~")) {
                 crate::classic::checked_files(&lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"))
             } else {
                 Vec::new()
             };
-            for (i, l) in &lines {
+            for (k, (i, l)) in lines.iter().enumerate() {
                 let reads = rx!(r#"\$\(\s*(?:cat\s+|<\s*)['"]?\.?/?[\w.-]+['"]?\s*\)|\bcat\s+['"]?\.?/?[\w][\w.-]*['"]?\s*>>"#).is_match(l);
-                if !reads || crate::classic::read_file(l).map(|f| checked.iter().any(|c| c == f)).unwrap_or(false) {
+                if !reads || crate::classic::read_file(l).map(|f| checked.iter().any(|(c, at)| c == f && *at < k)).unwrap_or(false) {
                     continue;
                 }
                 let at = line_at(*i);

@@ -1,0 +1,7 @@
+name: CI
+on: pull_request
+jobs:
+  a:
+    runs-on: x
+    steps:
+      - run: echo

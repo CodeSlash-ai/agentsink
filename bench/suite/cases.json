@@ -215,6 +215,36 @@
       "pair": null
     },
     {
+      "name": "gha_artifact_env_check_inverted",
+      "path": "tests/fixtures/gha_artifact_env_check_inverted",
+      "label": "vulnerable",
+      "rules": [
+        "GHA003"
+      ],
+      "what": "A file of an artifact written to $GITHUB_ENV after a check that stops the job when it is a number, not when it is not.",
+      "pair": null
+    },
+    {
+      "name": "gha_artifact_env_check_takes_spaces",
+      "path": "tests/fixtures/gha_artifact_env_check_takes_spaces",
+      "label": "vulnerable",
+      "rules": [
+        "GHA003"
+      ],
+      "what": "A file of an artifact written to $GITHUB_ENV after a pattern check whose class takes spaces and newlines.",
+      "pair": null
+    },
+    {
+      "name": "gha_artifact_env_cleared_on_push_only",
+      "path": "tests/fixtures/gha_artifact_env_cleared_on_push_only",
+      "label": "vulnerable",
+      "rules": [
+        "GHA003"
+      ],
+      "what": "A file of an artifact written to $GITHUB_ENV, then overwritten by a step that runs only for push runs, before the paste.",
+      "pair": null
+    },
+    {
       "name": "gha_artifact_env_other_job",
       "path": "tests/fixtures/gha_artifact_env_other_job",
       "label": "vulnerable",

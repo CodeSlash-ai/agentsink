@@ -2073,5 +2073,23 @@
     "rules": [
       "GHA002"
     ]
+  },
+  "gha_artifact_env_check_inverted": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "gha_artifact_env_check_takes_spaces": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "gha_artifact_env_cleared_on_push_only": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
   }
 }

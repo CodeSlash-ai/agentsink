@@ -573,20 +573,70 @@ pub fn env_write_name(l: &str) -> Option<&str> {
 }
 
 /// Files a script checks against a pattern anchored at both ends that cannot take a newline,
-/// and stops on (`[[ "$(cat pr.txt)" =~ ^[0-9]+$ ]] || exit 1`): what is read from them after
-/// that is a number or a word, not lines of its own.
-pub fn checked_files(script: &str) -> Vec<String> {
+/// and stops on when the check fails (`[[ "$(cat pr.txt)" =~ ^[0-9]+$ ]] || exit 1`,
+/// `if ! [[ ... ]]; then exit 1`, or the stop under `else`), with the line of the check: what is
+/// read from them after that is a number or a word, not lines of its own. A stop on the side
+/// where the check holds (`if [[ ... ]]; then exit 1; fi`) lets everything else through.
+pub fn checked_files(script: &str) -> Vec<(String, usize)> {
     let mut out = Vec::new();
-    for l in script.lines() {
-        if !l.contains("=~") || !stops_job(l) {
+    let lines: Vec<&str> = script.lines().collect();
+    for (i, l) in lines.iter().enumerate() {
+        if !l.contains("=~") {
             continue;
         }
         let Some(m) = rx!(r#"\$\(\s*(?:cat\s+|<\s*)['"]?([\w./-]+)['"]?\s*\)['"]?\s*=~\s*['"]?\^([^\s'"]*)\$"#).find(l) else { continue };
-        if m.get(2).map(|p| !p.contains('.') && !p.contains("\\s") && !p.contains("[^")).unwrap_or(false) {
-            out.extend(m.get(1).map(|f| f.to_string()));
+        if !m.get(2).map(one_line_pattern).unwrap_or(false) {
+            continue;
+        }
+        let neg = rx!(r"(?:^|\bif|\belif|&&|\|\||;)\s*!\s*\[\[|\[\[\s*!\s").is_match(l);
+        let (then_f, else_f) = fail_sides(&lines, i, &stops_job);
+        let (and, or) = joins(l, &|_| false);
+        if (!neg && else_f && !or) || (neg && then_f && !and) {
+            out.extend(m.get(1).map(|f| (f.to_string(), i)));
         }
     }
     out
+}
+
+/// Whether a regular expression (between `^` and `$`) only matches digits, word characters and
+/// a few safe marks: no `.`, no negated class, no class that takes a space, a newline or a
+/// control character (`\s`, `[:space:]`, `[:print:]`, `[:cntrl:]`).
+fn one_line_pattern(p: &str) -> bool {
+    let b = p.as_bytes();
+    let (mut i, mut in_class) = (0, false);
+    while i < b.len() {
+        let c = b[i];
+        if in_class && p[i..].starts_with("[:") {
+            let Some(e) = p[i..].find(":]") else { return false };
+            if !matches!(&p[i + 2..i + e], "digit" | "alnum" | "alpha" | "upper" | "lower" | "xdigit") {
+                return false;
+            }
+            i += e + 2;
+            continue;
+        }
+        match c {
+            b'\\' => {
+                if !matches!(b.get(i + 1), Some(b'd' | b'w' | b'.' | b'-' | b'_' | b'/')) {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            b'[' if !in_class => {
+                if b.get(i + 1) == Some(&b'^') {
+                    return false;
+                }
+                in_class = true;
+            }
+            b']' if in_class => in_class = false,
+            b'.' | b'=' | b':' | b'@' if in_class => {}
+            b'.' => return false,
+            c if c.is_ascii_alphanumeric() || b"_-/+*?{},()|".contains(&c) => {}
+            _ => return false,
+        }
+        i += 1;
+    }
+    !in_class
 }
 
 /// The file a line reads into a value (`$(cat FILE)`, `$(< FILE)`).
@@ -1444,9 +1494,18 @@ mod tests {
         assert_eq!(env_write_name("FOO=1; echo \"X=$(cat f)\" >> $GITHUB_ENV"), Some("X"));
         assert_eq!(env_write_name("echo \"PR=$(cat f)\" >> \"$GITHUB_ENV\""), Some("PR"));
         assert_eq!(env_write_name("cat f >> $GITHUB_ENV"), None);
-        assert_eq!(checked_files("if ! [[ \"$(cat pr.txt)\" =~ ^[0-9]+$ ]]; then exit 1; fi"), vec!["pr.txt".to_string()]);
+        assert_eq!(checked_files("if ! [[ \"$(cat pr.txt)\" =~ ^[0-9]+$ ]]; then exit 1; fi"), vec![("pr.txt".to_string(), 0)]);
+        assert_eq!(checked_files("x=1\n[[ \"$(cat pr.txt)\" =~ ^[0-9]+$ ]] || exit 1"), vec![("pr.txt".to_string(), 1)]);
+        assert_eq!(checked_files("if [[ \"$(cat pr.txt)\" =~ ^[0-9]+$ ]]; then\n  echo ok\nelse\n  exit 1\nfi").len(), 1);
         assert!(checked_files("if ! [[ \"$(cat pr.txt)\" =~ ^.*$ ]]; then exit 1; fi").is_empty());
         assert!(checked_files("[[ \"$(cat pr.txt)\" =~ ^[0-9]+$ ]] && echo ok").is_empty());
+        // the stop on the side where it is a number lets everything else through
+        assert!(checked_files("if [[ \"$(cat pr.txt)\" =~ ^[0-9]+$ ]]; then exit 1; fi").is_empty());
+        assert!(checked_files("[[ \"$(cat pr.txt)\" =~ ^[0-9]+$ ]] && exit 1").is_empty());
+        assert!(checked_files("[[ \"$(cat pr.txt)\" =~ ^[[:alnum:][:space:]=_/]+$ ]] || exit 1").is_empty());
+        assert!(checked_files("[[ \"$(cat pr.txt)\" =~ ^[[:print:]]+$ ]] || exit 1").is_empty());
+        assert!(checked_files("[[ \"$(cat pr.txt)\" =~ ^\\s*[0-9]+$ ]] || exit 1").is_empty());
+        assert_eq!(checked_files("[[ \"$(cat b.txt)\" =~ ^[[:alnum:]._/-]+$ ]] || exit 1").len(), 1);
         assert!(!fixed_lookup("gh api repos/$R/collaborators/$GITHUB_ACTOR/permission"));
         assert!(!fixed_lookup("gh api repos/$R/collaborators/${{ github.actor }}/permission"));
         assert_eq!(strict_check("if (!['admin', 'write'].includes(p) && !override) {\n  core.setFailed('no');\n  return;\n}"), Some(false));

@@ -639,6 +639,10 @@ fn gha_artifact_env_reaches_its_paste() {
         ("gha_artifact_env_assignment_not_written", "comment.yml", 20, false),
         ("gha_artifact_env_overwritten", "comment.yml", 20, false),
         ("gha_artifact_env_other_job", "comment.yml", 24, false),
+        ("gha_artifact_env_check_inverted", "comment.yml", 22, true),
+        ("gha_artifact_env_check_takes_spaces", "comment.yml", 22, true),
+        ("gha_artifact_env_cleared_on_push_only", "comment.yml", 22, true),
+        ("safe_gha_artifact_env_checked_number", "comment.yml", 22, false),
     ] {
         let (_, findings) = scan(&fix(case), &Options::default());
         let at = findings.iter().any(|f| f.rule == "GHA003" && f.file.ends_with(file) && f.line == line && f.suppressed.is_none());

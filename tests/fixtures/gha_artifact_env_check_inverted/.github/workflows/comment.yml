@@ -1,0 +1,22 @@
+name: Post results
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  pull-requests: write
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - run: |
+          if [[ "$(cat pr.txt)" =~ ^[0-9]+$ ]]; then exit 1; fi
+          echo "PR_NUMBER=$(cat pr.txt)" >> $GITHUB_ENV
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({ ...context.repo, issue_number: ${{ env.PR_NUMBER }}, body: 'hi' })
