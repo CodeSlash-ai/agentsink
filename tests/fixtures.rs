@@ -597,6 +597,8 @@ fn gha_gates_set_the_level() {
         ("gha_pwn_fork_check_one_term", "GHA002", "high"),
         ("gha_pwn_fork_output_wrong_event", "GHA002", "medium"),
         ("gha_pwn_fork_output_mixed_events", "GHA002", "medium"),
+        ("gha_pwn_fork_output_setter_skipped", "GHA002", "medium"),
+        ("gha_pwn_fork_output_set_for_same_repo", "GHA002", "medium"),
         ("gha_pwn_fork_env_output_mixed_events", "GHA002", "medium"),
         ("gha_pwn_fork_output_name_only", "GHA002", "medium"),
         ("gha_paste_comment_check_on_fork_named_output", "GHA001", "medium"),

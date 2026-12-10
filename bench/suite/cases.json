@@ -895,6 +895,26 @@
       "pair": null
     },
     {
+      "name": "gha_pwn_fork_output_set_for_same_repo",
+      "path": "tests/fixtures/gha_pwn_fork_output_set_for_same_repo",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A fork flag set to true when the head repository is this one, not when it is a fork, stops a pull request checkout job.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_fork_output_setter_skipped",
+      "path": "tests/fixtures/gha_pwn_fork_output_setter_skipped",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A fork flag set by a step that runs only on pull_request_target stops a checkout job that issue_comment also starts, where the flag stays empty.",
+      "pair": null
+    },
+    {
       "name": "gha_pwn_fork_output_wrong_event",
       "path": "tests/fixtures/gha_pwn_fork_output_wrong_event",
       "label": "reportable",

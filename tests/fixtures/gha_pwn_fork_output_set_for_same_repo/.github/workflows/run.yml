@@ -1,0 +1,19 @@
+name: Build preview
+on: pull_request_target
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - id: meta
+        run: |
+          if [ "${{ github.event.pull_request.head.repo.full_name }}" == "$GITHUB_REPOSITORY" ]; then
+            echo "is_fork=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.meta.outputs.is_fork == 'true'
+        run: exit 1
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - run: npm install

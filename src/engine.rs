@@ -3435,7 +3435,7 @@ impl Analyzer {
         let mut job_reqs: Option<std::collections::HashSet<String>> = None;
         // outputs of its steps that tell a fork's pull request from the head repository
         let fork_outs = {
-            // the events that reach the job, and of those each step
+            // the events that reach the job
             let job_events = crate::classic::events_allowed(cond, events);
             let mut outs = std::collections::HashSet::new();
             for s in steps {
@@ -3449,8 +3449,9 @@ impl Analyzer {
                 }
                 let t = t.join("\n");
                 if rx!(r"(?i)fork|cross[_-]?repo").is_match(&t) && self.classic_spend(t.len()) {
-                    let ev = crate::classic::events_allowed(s.get("if").text(), &job_events);
-                    outs.extend(crate::classic::fork_outputs(&[(s.get("id").text().to_string(), t)], &ev));
+                    // (not by the setter's own `if:`: a setter skipped for an event leaves its
+                    // output empty, and a gate on it skipped)
+                    outs.extend(crate::classic::fork_outputs(&[(s.get("id").text().to_string(), t)], &job_events));
                 }
             }
             outs

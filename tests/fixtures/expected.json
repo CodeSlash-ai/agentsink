@@ -2109,5 +2109,17 @@
     "rules": [
       "GHA002"
     ]
+  },
+  "gha_pwn_fork_output_setter_skipped": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_fork_output_set_for_same_repo": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
   }
 }

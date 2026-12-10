@@ -538,15 +538,12 @@ pub fn fork_outputs(steps: &[(String, String)], events: &[String]) -> std::colle
         // what is written has to come from that read: the expression itself, or a variable (of
         // the script or of the step's `env:`) set from it; a constant or a misspelt name vouches
         // for nothing
-        let from_read = |v: &str| {
-            head.is_match(v)
-                || rx!(r"[A-Za-z_]\w*").find_all(v).iter().map(|m| m.as_str()).any(|n| {
-                    !matches!(n, "true" | "false" | "echo" | "GITHUB_OUTPUT" | "core" | "setOutput")
-                        && code.iter().any(|l| {
-                            rx!(r"^\s*(?:export\s+|const\s+|let\s+|var\s+|local\s+)?([A-Za-z_]\w*)\s*[:=]").find(l).and_then(|m| m.get(1)) == Some(n) && head.is_match(l)
-                        })
-                })
+        // a variable of the script or of the step's `env:` set from the head-repository read
+        let set_from_read = |n: &str| {
+            !matches!(n, "true" | "false" | "echo" | "GITHUB_OUTPUT" | "GITHUB_REPOSITORY" | "core" | "setOutput")
+                && code.iter().any(|l| rx!(r"^\s*(?:export\s+|const\s+|let\s+|var\s+|local\s+)?([A-Za-z_]\w*)\s*[:=]").find(l).and_then(|m| m.get(1)) == Some(n) && head.is_match(l))
         };
+        let from_read = |v: &str| head.is_match(v) || rx!(r"[A-Za-z_]\w*").find_all(v).iter().map(|m| m.as_str()).any(set_from_read);
         for (k, l) in code.iter().enumerate() {
             for m in rx!(r#"(?i)\b([\w-]*(?:fork|cross[_-]?repo)[\w-]*)=([^\n>]*)|setOutput\(\s*['"]([\w-]*(?:fork|cross[_-]?repo)[\w-]*)['"]\s*,([^\n]*)"#).find_all(l) {
                 let (n, v) = match (m.get(1), m.get(3)) {
@@ -554,9 +551,19 @@ pub fn fork_outputs(steps: &[(String, String)], events: &[String]) -> std::colle
                     (None, Some(n)) => (n, m.get(4).unwrap_or("")),
                     _ => continue,
                 };
-                // `true` or `false` under a test of the head repository (`if [ "$HEAD" != ... ]`)
-                let tested = rx!(r#"^\s*['"]?\s*(?:true|false)\b"#).is_match(v)
-                    && code[k.saturating_sub(8)..k].iter().any(|p| opens_test(p) && head.is_match(p));
+                // `true` written on the fork side of a test of the head repository, `false` on
+                // the other (`if [ "$HEAD" != "$GITHUB_REPOSITORY" ]; then echo is_fork=true`)
+                let tested = rx!(r#"^\s*['"]?\s*(?:true|false)\b"#).find(v).map(|t| {
+                    let says_fork = t.as_str().contains("true");
+                    (0..k).rev().take(20).find_map(|j| {
+                        let p = code[j];
+                        if !opens_test(p) || !(head.is_match(p) || rx!(r"[A-Za-z_]\w*").find_all(p).iter().map(|m| m.as_str()).any(set_from_read)) {
+                            return None;
+                        }
+                        let in_then = branch_of(&code, j, k)?;
+                        Some(in_then == test_holds_for_fork(p) && says_fork || in_then != test_holds_for_fork(p) && !says_fork)
+                    }).unwrap_or(false)
+                }).unwrap_or(false);
                 if from_read(v) || tested {
                     out.insert(format!("steps.{}.outputs.{}", id.to_lowercase(), n.to_lowercase()));
                 }
@@ -564,6 +571,66 @@ pub fn fork_outputs(steps: &[(String, String)], events: &[String]) -> std::colle
         }
     }
     out
+}
+
+/// Whether a test of the head repository holds for a fork's pull request: a comparison of its
+/// name with this repository's holds for a fork when negated (`!=`, `!==`, `-ne`, `!`); a test of
+/// `head.repo.fork` or `isCrossRepository` holds unless it is flipped (`!=`, `false`, `!`).
+fn test_holds_for_fork(l: &str) -> bool {
+    let cross = rx!(r"isCrossRepository|head\.repo\.fork\b").is_match(l) && !rx!(r"full_name|nameWithOwner|head_repository").is_match(l);
+    if cross {
+        let flips = [rx!(r"!==?|\s-ne\s").is_match(l), l.contains("false"), rx!(r"\bif\s+!|\[\[?\s+!|\(\s*!").is_match(l)];
+        flips.iter().filter(|f| **f).count() % 2 == 0
+    } else {
+        negated_test(l)
+    }
+}
+
+/// Where line `k` sits in the `if` opened on line `j`: `Some(true)` in its first branch,
+/// `Some(false)` under its `else`, None outside it (after `fi` or its closing brace, or in a
+/// nested `elif`). Shell `if ... then ... fi` and JavaScript `if (...) { } else { }`.
+fn branch_of(lines: &[&str], j: usize, k: usize) -> Option<bool> {
+    if k <= j {
+        return None;
+    }
+    if rx!(r"\bthen\b").is_match(lines[j]) || !lines[j].contains('{') {
+        let mut depth = 0i32;
+        let mut in_else = false;
+        for l in &lines[j + 1..k] {
+            for part in l.split(';') {
+                let p = part.trim();
+                if rx!(r"^(?:if|case)\b").is_match(p) {
+                    depth += 1;
+                } else if rx!(r"^(?:fi|esac)\b").is_match(p) {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                } else if depth == 0 && rx!(r"^elif\b").is_match(p) {
+                    return None;
+                } else if depth == 0 && rx!(r"^else\b").is_match(p) {
+                    in_else = true;
+                }
+            }
+        }
+        return Some(!in_else);
+    }
+    let mut depth = lines[j].matches('{').count() as i32 - lines[j].matches('}').count() as i32;
+    let mut in_else = false;
+    for l in &lines[j + 1..k] {
+        let t = l.trim_start();
+        if depth == 1 && rx!(r"^\}\s*else\b").is_match(t) {
+            if rx!(r"^\}\s*else\s+if\b").is_match(t) {
+                return None;
+            }
+            in_else = true;
+        }
+        depth += l.matches('{').count() as i32 - l.matches('}').count() as i32;
+        if depth <= 0 {
+            return None;
+        }
+    }
+    Some(!in_else)
 }
 
 /// The events a job or step `if:` lets through, of `events`: those every branch names with
@@ -1559,6 +1626,15 @@ mod tests {
         assert!(fork_outputs(&comment, &prt).is_empty());
         let tested = vec![("pr".to_string(), "D=$(gh api repos/o/r/pulls/1)\nif [ \"$(echo \"$D\" | jq -r .head.repo.full_name)\" != o/r ]; then\n  echo \"is_fork=true\" >> $GITHUB_OUTPUT\nfi".to_string())];
         assert!(fork_outputs(&tested, &ic).contains("steps.pr.outputs.is_fork"));
+        let side = |t: &str| fork_outputs(&[("pr".to_string(), t.to_string())], &prt).contains("steps.pr.outputs.is_fork");
+        let h = "${{ github.event.pull_request.head.repo.full_name }}";
+        assert!(side(&format!("if [ \"{h}\" != \"$GITHUB_REPOSITORY\" ]; then\n  echo \"is_fork=true\" >> $GITHUB_OUTPUT\nfi")));
+        assert!(!side(&format!("if [ \"{h}\" == \"$GITHUB_REPOSITORY\" ]; then\n  echo \"is_fork=true\" >> $GITHUB_OUTPUT\nfi")));
+        assert!(!side(&format!("if [ \"{h}\" != \"$GITHUB_REPOSITORY\" ]; then\n  echo fork\nelse\n  echo \"is_fork=true\" >> $GITHUB_OUTPUT\nfi")));
+        assert!(side(&format!("if [ \"{h}\" == \"$GITHUB_REPOSITORY\" ]; then\n  echo \"is_fork=false\" >> $GITHUB_OUTPUT\nelse\n  echo \"is_fork=true\" >> $GITHUB_OUTPUT\nfi")));
+        assert!(!side(&format!("if [ \"{h}\" != \"$GITHUB_REPOSITORY\" ]; then\n  echo fork\nfi\necho \"is_fork=false\" >> $GITHUB_OUTPUT")));
+        assert!(!side("if (context.payload.pull_request.head.repo.full_name === `${context.repo.owner}/${context.repo.repo}`) {\n  core.setOutput('is_fork', 'true')\n}"));
+        assert!(side("if (context.payload.pull_request.head.repo.full_name !== `${context.repo.owner}/${context.repo.repo}`) {\n  core.setOutput('is_fork', 'true')\n}"));
         let named = vec![("meta".to_string(), "echo \"is_fork=${{ contains(github.event.comment.body, 'x') }}\" >> $GITHUB_OUTPUT".to_string())];
         assert!(fork_outputs(&named, &prt).is_empty());
         assert_eq!(step_if_holds("success() && contains(github.event.comment.body, '/go')", &job_requirements("contains(github.event.comment.body, '/go')"), &ev, &Default::default()), Some(true));
