@@ -1,0 +1,19 @@
+name: Build preview
+on:
+  pull_request_target:
+  issue_comment:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - id: meta
+        run: echo "is_fork=${{ github.event.pull_request.head.repo.fork }}" >> "$GITHUB_OUTPUT"
+      - if: steps.meta.outputs.is_fork == 'true'
+        run: exit 1
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr checkout ${{ github.event.issue.number || github.event.pull_request.number }}
+          npm install

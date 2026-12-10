@@ -215,6 +215,16 @@
       "pair": null
     },
     {
+      "name": "gha_artifact_env_check_alternation",
+      "path": "tests/fixtures/gha_artifact_env_check_alternation",
+      "label": "vulnerable",
+      "rules": [
+        "GHA003"
+      ],
+      "what": "A file of an artifact written to $GITHUB_ENV after a pattern check whose top-level alternation anchors each side at one end only.",
+      "pair": null
+    },
+    {
       "name": "gha_artifact_env_check_inverted",
       "path": "tests/fixtures/gha_artifact_env_check_inverted",
       "label": "vulnerable",
@@ -852,6 +862,26 @@
         "GHA002"
       ],
       "what": "A fork check in a step whose if: tests an output named for a fork that no step sets from the head repository, so it lowers the finding but does not clear it.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_fork_env_output_mixed_events",
+      "path": "tests/fixtures/gha_pwn_fork_env_output_mixed_events",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A fork flag passed through the step's env: from the pull request's head repo stops a checkout job that issue_comment also starts.",
+      "pair": null
+    },
+    {
+      "name": "gha_pwn_fork_output_mixed_events",
+      "path": "tests/fixtures/gha_pwn_fork_output_mixed_events",
+      "label": "reportable",
+      "rules": [
+        "GHA002"
+      ],
+      "what": "A fork flag set from the pull request's head repo stops a checkout job that issue_comment also starts, where the flag is empty.",
       "pair": null
     },
     {

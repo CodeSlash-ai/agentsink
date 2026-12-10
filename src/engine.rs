@@ -3435,19 +3435,25 @@ impl Analyzer {
         let mut job_reqs: Option<std::collections::HashSet<String>> = None;
         // outputs of its steps that tell a fork's pull request from the head repository
         let fork_outs = {
-            let mut texts = Vec::new();
+            // the events that reach the job, and of those each step
+            let job_events = crate::classic::events_allowed(cond, events);
+            let mut outs = std::collections::HashSet::new();
             for s in steps {
                 let mut t = Vec::new();
                 s.get("run").strings(&mut t);
                 s.get("with").get("script").strings(&mut t);
+                let mut t: Vec<String> = t.into_iter().map(|x| x.to_string()).collect();
                 // (what its `env:` hands the script: `HEAD_FORK: ${{ ...head.repo.fork }}`)
-                s.get("env").strings(&mut t);
+                if let Some(m) = s.get("env").as_map() {
+                    t.extend(m.iter().map(|(k, v)| format!("{k}: {}", v.text())));
+                }
                 let t = t.join("\n");
                 if rx!(r"(?i)fork|cross[_-]?repo").is_match(&t) && self.classic_spend(t.len()) {
-                    texts.push((s.get("id").text().to_string(), t));
+                    let ev = crate::classic::events_allowed(s.get("if").text(), &job_events);
+                    outs.extend(crate::classic::fork_outputs(&[(s.get("id").text().to_string(), t)], &ev));
                 }
             }
-            crate::classic::fork_outputs(&texts, events)
+            outs
         };
         for (i, step) in steps.iter().enumerate() {
             // what runs before the next step is not behind this step's check

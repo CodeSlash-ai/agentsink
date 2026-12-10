@@ -596,6 +596,8 @@ fn gha_gates_set_the_level() {
         ("gha_pwn_fork_check_inverted", "GHA002", "high"),
         ("gha_pwn_fork_check_one_term", "GHA002", "high"),
         ("gha_pwn_fork_output_wrong_event", "GHA002", "medium"),
+        ("gha_pwn_fork_output_mixed_events", "GHA002", "medium"),
+        ("gha_pwn_fork_env_output_mixed_events", "GHA002", "medium"),
         ("gha_pwn_fork_output_name_only", "GHA002", "medium"),
         ("gha_paste_comment_check_on_fork_named_output", "GHA001", "medium"),
         ("gha_pwn_fork_check_on_fork_named_output", "GHA002", "medium"),
@@ -641,6 +643,7 @@ fn gha_artifact_env_reaches_its_paste() {
         ("gha_artifact_env_other_job", "comment.yml", 24, false),
         ("gha_artifact_env_check_inverted", "comment.yml", 22, true),
         ("gha_artifact_env_check_takes_spaces", "comment.yml", 22, true),
+        ("gha_artifact_env_check_alternation", "comment.yml", 22, true),
         ("gha_artifact_env_cleared_on_push_only", "comment.yml", 22, true),
         ("safe_gha_artifact_env_checked_number", "comment.yml", 22, false),
     ] {

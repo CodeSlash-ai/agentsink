@@ -516,26 +516,75 @@ pub fn step_if_holds(step_if: &str, job: &std::collections::HashSet<String>, eve
 /// `head.repo.fork`, `head.repo.full_name` or the like from an event that has them, or looks the
 /// pull request up through the API. An output only named for a fork vouches for nothing.
 pub fn fork_outputs(steps: &[(String, String)], events: &[String]) -> std::collections::HashSet<String> {
-    let pr_event = events.iter().any(|e| rx!(r"^pull_request(?:_target|_review|_review_comment)?$").is_match(e));
-    let run_event = events.iter().any(|e| e == "workflow_run");
+    // every event that reaches the step has to carry the field the step reads: on issue_comment
+    // `github.event.pull_request` is empty, and a flag worked out from it says "not a fork"
+    let pr_event = !events.is_empty() && events.iter().all(|e| rx!(r"^pull_request(?:_target|_review|_review_comment)?$").is_match(e));
+    let run_event = !events.is_empty() && events.iter().all(|e| e == "workflow_run");
+    let head = rx!(r"head\.repo\.(?:fork|full_name)|head_repository|isCrossRepository|headRepository|head\.repo\b");
     let mut out = std::collections::HashSet::new();
     for (id, t) in steps {
         if id.is_empty() || !rx!(r"(?i)fork|cross[_-]?repo").is_match(t) {
             continue;
         }
-        let reads = rx!(r"head\.repo\.(?:fork|full_name)|head_repository|isCrossRepository|headRepository|head\.repo\b").is_match(t);
-        let api = rx!(r"pulls\.get\b|\bgh\s+pr\s+view\b|\bgh\s+api\b[^\n]*pulls/").is_match(t);
-        let from_event = (pr_event && rx!(r"(?:github\.event|context\.payload)\.pull_request\.head").is_match(t)) || (run_event && rx!(r"workflow_run\.head_repository").is_match(t));
+        // a comment says nothing about what the step writes
+        let code: Vec<&str> = t.lines().filter(|l| !rx!(r"^\s*(?:#|//)").is_match(l)).collect();
+        let t = code.join("\n");
+        let reads = head.is_match(&t);
+        let api = rx!(r"pulls\.get\b|\bgh\s+pr\s+view\b|\bgh\s+api\b[^\n]*pulls/").is_match(&t);
+        let from_event = (pr_event && rx!(r"(?:github\.event|context\.payload)\.pull_request\.head").is_match(&t)) || (run_event && rx!(r"workflow_run\.head_repository").is_match(&t));
         if !(reads && (api || from_event)) {
             continue;
         }
-        for m in rx!(r#"(?i)\b([\w-]*(?:fork|cross[_-]?repo)[\w-]*)\s*=|setOutput\(\s*['"]([\w-]*(?:fork|cross[_-]?repo)[\w-]*)['"]"#).find_all(t) {
-            if let Some(n) = m.first_group() {
-                out.insert(format!("steps.{}.outputs.{}", id.to_lowercase(), n.to_lowercase()));
+        // what is written has to come from that read: the expression itself, or a variable (of
+        // the script or of the step's `env:`) set from it; a constant or a misspelt name vouches
+        // for nothing
+        let from_read = |v: &str| {
+            head.is_match(v)
+                || rx!(r"[A-Za-z_]\w*").find_all(v).iter().map(|m| m.as_str()).any(|n| {
+                    !matches!(n, "true" | "false" | "echo" | "GITHUB_OUTPUT" | "core" | "setOutput")
+                        && code.iter().any(|l| {
+                            rx!(r"^\s*(?:export\s+|const\s+|let\s+|var\s+|local\s+)?([A-Za-z_]\w*)\s*[:=]").find(l).and_then(|m| m.get(1)) == Some(n) && head.is_match(l)
+                        })
+                })
+        };
+        for (k, l) in code.iter().enumerate() {
+            for m in rx!(r#"(?i)\b([\w-]*(?:fork|cross[_-]?repo)[\w-]*)=([^\n>]*)|setOutput\(\s*['"]([\w-]*(?:fork|cross[_-]?repo)[\w-]*)['"]\s*,([^\n]*)"#).find_all(l) {
+                let (n, v) = match (m.get(1), m.get(3)) {
+                    (Some(n), _) => (n, m.get(2).unwrap_or("")),
+                    (None, Some(n)) => (n, m.get(4).unwrap_or("")),
+                    _ => continue,
+                };
+                // `true` or `false` under a test of the head repository (`if [ "$HEAD" != ... ]`)
+                let tested = rx!(r#"^\s*['"]?\s*(?:true|false)\b"#).is_match(v)
+                    && code[k.saturating_sub(8)..k].iter().any(|p| opens_test(p) && head.is_match(p));
+                if from_read(v) || tested {
+                    out.insert(format!("steps.{}.outputs.{}", id.to_lowercase(), n.to_lowercase()));
+                }
             }
         }
     }
     out
+}
+
+/// The events a job or step `if:` lets through, of `events`: those every branch names with
+/// `github.event_name == '...'`, or all of them when a branch names none.
+pub fn events_allowed(cond: &str, events: &[String]) -> Vec<String> {
+    let branches = crate::expr::or_branches(cond);
+    let mut named = Vec::new();
+    for b in &branches {
+        let ev: Vec<String> = crate::expr::requirements(b)
+            .iter()
+            .filter_map(|t| rx!(r"^github\.event_name\s*==\s*'([\w-]+)'$").find(t.trim()).and_then(|m| m.get(1)).map(|e| e.to_string()))
+            .collect();
+        if ev.is_empty() {
+            return events.to_vec();
+        }
+        named.extend(ev);
+    }
+    if branches.is_empty() {
+        return events.to_vec();
+    }
+    events.iter().filter(|e| named.contains(e)).cloned().collect()
 }
 
 /// Whether every branch of a job's `if:` requires `want` to be true (`want == 'true'`,
@@ -580,8 +629,18 @@ pub fn env_write_name(l: &str) -> Option<&str> {
 pub fn checked_files(script: &str) -> Vec<(String, usize)> {
     let mut out = Vec::new();
     let lines: Vec<&str> = script.lines().collect();
+    // a check in a function body or a subshell `( ... )` stops neither the script nor the job:
+    // the depth of those open on the lines before
+    let mut nest = 0i32;
     for (i, l) in lines.iter().enumerate() {
-        if !l.contains("=~") {
+        let opens = rx!(r"^\s*(?:function\s+[\w-]+|[\w-]+\s*\(\s*\))|^\s*\((?:\s|$)").is_match(l);
+        let outer = nest == 0 && !opens;
+        // a body or subshell on one line closes there; a longer one at its last brace
+        let bal = l.matches(['{', '(']).count() as i32 - l.matches(['}', ')']).count() as i32;
+        if opens || nest > 0 {
+            nest = (nest + bal).max(0);
+        }
+        if !outer || !l.contains("=~") {
             continue;
         }
         let Some(m) = rx!(r#"\$\(\s*(?:cat\s+|<\s*)['"]?([\w./-]+)['"]?\s*\)['"]?\s*=~\s*['"]?\^([^\s'"]*)\$"#).find(l) else { continue };
@@ -603,7 +662,7 @@ pub fn checked_files(script: &str) -> Vec<(String, usize)> {
 /// control character (`\s`, `[:space:]`, `[:print:]`, `[:cntrl:]`).
 fn one_line_pattern(p: &str) -> bool {
     let b = p.as_bytes();
-    let (mut i, mut in_class) = (0, false);
+    let (mut i, mut in_class, mut depth) = (0, false, 0i32);
     while i < b.len() {
         let c = b[i];
         if in_class && p[i..].starts_with("[:") {
@@ -631,7 +690,11 @@ fn one_line_pattern(p: &str) -> bool {
             b']' if in_class => in_class = false,
             b'.' | b'=' | b':' | b'@' if in_class => {}
             b'.' => return false,
-            c if c.is_ascii_alphanumeric() || b"_-/+*?{},()|".contains(&c) => {}
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            // `^a|b$` is `(^a)|(b$)`: each side is anchored at one end only
+            b'|' if depth <= 0 => return false,
+            c if c.is_ascii_alphanumeric() || b"_-/+*?{},|".contains(&c) => {}
             _ => return false,
         }
         i += 1;
@@ -1485,6 +1548,17 @@ mod tests {
         let st = vec![("meta".to_string(), "echo \"is_fork=${{ github.event.pull_request.head.repo.fork }}\" >> $GITHUB_OUTPUT".to_string())];
         assert!(fork_outputs(&st, &prt).contains("steps.meta.outputs.is_fork"));
         assert!(fork_outputs(&st, &ic).is_empty());
+        let both = vec!["pull_request_target".to_string(), "issue_comment".to_string()];
+        assert!(fork_outputs(&st, &both).is_empty());
+        assert_eq!(events_allowed("github.event_name == 'pull_request_target' && x", &both), prt);
+        let env = vec![("meta".to_string(), "echo \"is_fork=$HEAD_FORK\" >> $GITHUB_OUTPUT\nHEAD_FORK: ${{ github.event.pull_request.head.repo.fork }}".to_string())];
+        assert!(fork_outputs(&env, &prt).contains("steps.meta.outputs.is_fork"));
+        let typo = vec![("meta".to_string(), "echo \"is_fork=$HEAD_FROK\" >> $GITHUB_OUTPUT\nHEAD_FORK: ${{ github.event.pull_request.head.repo.fork }}".to_string())];
+        assert!(fork_outputs(&typo, &prt).is_empty());
+        let comment = vec![("meta".to_string(), "# was: ${{ github.event.pull_request.head.repo.fork }}\necho \"is_fork=false\" >> $GITHUB_OUTPUT".to_string())];
+        assert!(fork_outputs(&comment, &prt).is_empty());
+        let tested = vec![("pr".to_string(), "D=$(gh api repos/o/r/pulls/1)\nif [ \"$(echo \"$D\" | jq -r .head.repo.full_name)\" != o/r ]; then\n  echo \"is_fork=true\" >> $GITHUB_OUTPUT\nfi".to_string())];
+        assert!(fork_outputs(&tested, &ic).contains("steps.pr.outputs.is_fork"));
         let named = vec![("meta".to_string(), "echo \"is_fork=${{ contains(github.event.comment.body, 'x') }}\" >> $GITHUB_OUTPUT".to_string())];
         assert!(fork_outputs(&named, &prt).is_empty());
         assert_eq!(step_if_holds("success() && contains(github.event.comment.body, '/go')", &job_requirements("contains(github.event.comment.body, '/go')"), &ev, &Default::default()), Some(true));
@@ -1506,6 +1580,13 @@ mod tests {
         assert!(checked_files("[[ \"$(cat pr.txt)\" =~ ^[[:print:]]+$ ]] || exit 1").is_empty());
         assert!(checked_files("[[ \"$(cat pr.txt)\" =~ ^\\s*[0-9]+$ ]] || exit 1").is_empty());
         assert_eq!(checked_files("[[ \"$(cat b.txt)\" =~ ^[[:alnum:]._/-]+$ ]] || exit 1").len(), 1);
+        assert!(checked_files("[[ \"$(cat pr.txt)\" =~ ^[0-9]+|none$ ]] || exit 1").is_empty());
+        assert_eq!(checked_files("[[ \"$(cat pr.txt)\" =~ ^([0-9]+|none)$ ]] || exit 1").len(), 1);
+        // in a function or a subshell the stop ends that, not the job
+        assert!(checked_files("check() { [[ \"$(cat pr.txt)\" =~ ^[0-9]+$ ]] || exit 1; }").is_empty());
+        assert!(checked_files("( [[ \"$(cat pr.txt)\" =~ ^[0-9]+$ ]] || exit 1 )").is_empty());
+        assert!(checked_files("check() {\n  [[ \"$(cat pr.txt)\" =~ ^[0-9]+$ ]] || exit 1\n}").is_empty());
+        assert_eq!(checked_files("f() {\n  echo\n}\n[[ \"$(cat pr.txt)\" =~ ^[0-9]+$ ]] || exit 1").len(), 1);
         assert!(!fixed_lookup("gh api repos/$R/collaborators/$GITHUB_ACTOR/permission"));
         assert!(!fixed_lookup("gh api repos/$R/collaborators/${{ github.actor }}/permission"));
         assert_eq!(strict_check("if (!['admin', 'write'].includes(p) && !override) {\n  core.setFailed('no');\n  return;\n}"), Some(false));

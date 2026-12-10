@@ -2091,5 +2091,23 @@
     "rules": [
       "GHA003"
     ]
+  },
+  "gha_artifact_env_check_alternation": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "gha_pwn_fork_env_output_mixed_events": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_fork_output_mixed_events": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
   }
 }
