@@ -3667,12 +3667,21 @@ impl Analyzer {
             let text: Vec<&str> = ls.iter().map(|l| l.trim_start()).collect();
             let text = text.join("\n");
             if let Some(v) = &var {
-                let cut = text.lines().any(|l| l.strip_prefix(v.as_str()).map(|r| rx!(r"^=\x22?\$\{\w+//\[\^").is_match(r)).unwrap_or(false));
+                let cut = text.lines().any(|l| {
+                    let l = l.strip_prefix("local ").or_else(|| l.strip_prefix("export ")).unwrap_or(l);
+                    l.strip_prefix(v.as_str()).map(|r| rx!(r"^=\x22?\$\{\w+//\[\^").is_match(r) || (r.starts_with('=') && crate::classic::tr_keeps_safe(r))).unwrap_or(false)
+                });
                 if crate::classic::checked_var(&text, v) || cut {
                     return true;
                 }
             }
             // `[[ "$(cat pr.txt)" =~ ^[0-9]+$ ]] || exit 1`, then the file read again
+            // `echo "pr=$(cat pr.txt | tr -cd '[:digit:]')" >> "$GITHUB_OUTPUT"`
+            if file_read || var.is_none() {
+                if ls.last().map(|l| crate::classic::tr_keeps_safe(l)).unwrap_or(false) {
+                    return true;
+                }
+            }
             if text.contains("=~") && ls.last().and_then(|l| crate::classic::read_file(l)).map(|f| crate::classic::checked_files(&text).iter().any(|(c, _)| c == f)).unwrap_or(false) {
                 return true;
             }
@@ -4337,7 +4346,9 @@ impl Analyzer {
                     }
                 }
                 let name = name.to_lowercase();
-                for t in ts {
+                // the pull request the event is about, not one the job looks up on a timer (often
+                // its own bot's)
+                for t in ts.into_iter().filter(|t| !t.events.contains("stored")) {
                     state.api_outputs.entry((sid.clone(), name.clone())).or_default().push(t.then(format!("set as step output `{name}`"), &cx.file, ln));
                 }
             }

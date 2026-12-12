@@ -2203,5 +2203,13 @@
   "gha_pwn_run_fetch_pull_ref_diff_only": {
     "vulnerable": false,
     "rules": []
+  },
+  "gha_artifact_output_tr_digits": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_paste_gh_branch_on_schedule": {
+    "vulnerable": false,
+    "rules": []
   }
 }

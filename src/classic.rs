@@ -1604,6 +1604,19 @@ fn names_var(text: &str, name: &str) -> bool {
     })
 }
 
+/// Does the line keep only safe characters of what it reads (`| tr -cd '[:digit:]'`, `tr -dc
+/// 'a-zA-Z0-9_-'`): a class of letters, digits, `_`, `-` and `.`, everything else deleted?
+pub fn tr_keeps_safe(l: &str) -> bool {
+    rx!(r#"\btr\s+(?:-cd|-dc|-Cd|-dC|-c\s+-d|-d\s+-c)\s+['"]?([^'"\s)]+)"#)
+        .find(l)
+        .and_then(|m| m.get(1))
+        .map(|c| {
+            let plain = c.replace("[:digit:]", "").replace("[:alpha:]", "").replace("[:alnum:]", "").replace("[:upper:]", "").replace("[:lower:]", "");
+            !plain.contains("[:") && plain.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+        })
+        .unwrap_or(false)
+}
+
 /// The note on a pull request's code run on a self-hosted runner.
 pub const SELF_HOSTED_NOTE: &str = "The job runs on a self-hosted runner: code run there can stay on the machine (a process, a changed tool, a planted credential) and reach every later job that runs on it, and the network it sits in, whatever this job's token allows.";
 
@@ -1903,6 +1916,7 @@ mod tests {
         assert_eq!(gh_name_outputs("echo \"files=$(gh pr diff 7 --name-only | tr '\\n' ' ')\" >> $GITHUB_OUTPUT"), vec![("files".to_string(), "files")]);
         assert!(gh_name_outputs("N=$(gh pr view 7 --json files --jq '.files | length')\necho \"n=$N\" >> $GITHUB_OUTPUT").is_empty());
         assert!(gh_name_outputs("B=$(gh pr view 7 --json headRefName -q .headRefName)\necho \"ok=$BX\" >> $GITHUB_OUTPUT").is_empty());
+        assert!(tr_keeps_safe("pr=$(cat f | tr -cd '[:digit:]')") && tr_keeps_safe("x=$(cat f | tr -dc 'a-zA-Z0-9_-')") && !tr_keeps_safe("x=$(cat f | tr -d '\\n')") && !tr_keeps_safe("x=$(cat f | tr -cd '[:print:]')"));
         assert!(self_hosted(&["self-hosted"]) && self_hosted(&["[self-hosted, linux]"]) && self_hosted(&["Self-Hosted", "x64"]) && !self_hosted(&["ubuntu-latest"]) && !self_hosted(&["my-self-hosted-pool"]));
         assert!(gate_name("check-actor-permissions") && gate_name("wait_approve") && gate_name("pr-gate.yml") && !gate_name("build"));
     }
