@@ -1098,7 +1098,7 @@ pub fn runs_workspace_code(line: &str, dir: Option<&str>) -> Option<String> {
     }
     // what is quoted is an argument, not a command (`echo "run npm install"`)
     let bare = rx!(r#""(?:[^"\\]|\\.)*"|'[^']*'"#).replace_all(t, |_| "\"\"".to_string());
-    let at = r"(?:^|[;&|(`]\s*|\$\(\s*|\b(?:sudo|exec|time|then|do|else)\s+)(?:[A-Za-z_]\w*=[^\s`(]*\s+)*";
+    let at = r"(?:^|[;&|(`]\s*|\$\(\s*|\b(?:sudo(?:\s+-[A-Za-z]+)*|exec|time|then|do|else)\s+)(?:[A-Za-z_]\w*=[^\s`(]*\s+)*";
     let found = rx!(&format!(
         concat!(
             "{at}(",
@@ -1488,6 +1488,29 @@ pub fn bot_only(cond: &str) -> Option<String> {
     m.first_group().map(|s| s.to_string())
 }
 
+/// Whether the one account a job condition lets through ([`bot_only`]) is named only by who
+/// caused the event (`github.actor`, `github.triggering_actor`, `github.event.sender`), with no
+/// test of who wrote the item. On `pull_request_target` and `workflow_run` that is not the pull
+/// request's author: a fork's author can have a bot (Dependabot in their fork) push to the branch
+/// their pull request comes from, and the bot is then the actor of the event.
+pub fn actor_only(cond: &str) -> bool {
+    bot_only(cond).is_some()
+        && rx!(r"github\.(?:triggering_)?actor\s*==|github\.event\.sender\.(?:login|id)\s*==").is_match(cond)
+        && !rx!(r"github\.event\.(?:pull_request|issue|comment)\.user\.(?:login|id)\s*==").is_match(cond)
+}
+
+/// The note on a finding whose job only an `if:` of the kind [`actor_only`] keeps for one account.
+pub const ACTOR_NOTE: &str = "The job's `if:` tests `github.actor` (who caused the event), not who wrote the pull request: on `pull_request_target` and `workflow_run` a fork's author can make a bot the actor (Dependabot pushing to the branch their pull request comes from), so the test is not counted as a check.";
+
+/// The note on a pull request's code run on a self-hosted runner.
+pub const SELF_HOSTED_NOTE: &str = "The job runs on a self-hosted runner: code run there can stay on the machine (a process, a changed tool, a planted credential) and reach every later job that runs on it, and the network it sits in, whatever this job's token allows.";
+
+/// Whether a job's `runs-on` names a self-hosted runner: the `self-hosted` label, as a string,
+/// in a list or under `labels:`.
+pub fn self_hosted(runs_on: &[&str]) -> bool {
+    runs_on.iter().any(|l| l.split(|c: char| c == ',' || c.is_whitespace() || c == '[' || c == ']' || c == '"' || c == '\'').any(|w| w.eq_ignore_ascii_case("self-hosted")))
+}
+
 /// A job's name, or the file of the reusable workflow it calls, that says it decides who may go
 /// on: an approval, a gate, a permission or actor check.
 pub fn gate_name(name: &str) -> bool {
@@ -1539,6 +1562,8 @@ mod tests {
     #[test]
     fn commands_that_run_the_checkout() {
         assert!(runs_workspace_code("npm ci", None).is_some());
+        assert!(runs_workspace_code("sudo -E ./ci/install.sh x86_64", None).is_some());
+        assert!(runs_workspace_code("sudo -E apt-get install -y jq", None).is_none());
         assert!(runs_workspace_code("npm ci --ignore-scripts", None).is_none());
         assert!(runs_workspace_code("npm install -g some-cli", None).is_none());
         assert!(runs_workspace_code("npm install --no-audit", None).is_some());
@@ -1761,6 +1786,10 @@ mod tests {
         assert_eq!(bot_only("github.actor == 'renovate[bot]'").as_deref(), Some("renovate[bot]"));
         assert_eq!(bot_only("github.event.issue.state == 'open' && github.event.issue.user.id == 42").as_deref(), Some("42"));
         assert_eq!(bot_only("github.actor == 'a' || github.event_name == 'push'"), None);
+        assert!(actor_only("github.actor == 'dependabot[bot]'") && actor_only("${{ github.triggering_actor == 'renovate[bot]' }}"));
+        assert!(!actor_only("github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'"));
+        assert!(!actor_only("github.event.pull_request.user.login == 'dependabot[bot]'"));
+        assert!(self_hosted(&["self-hosted"]) && self_hosted(&["[self-hosted, linux]"]) && self_hosted(&["Self-Hosted", "x64"]) && !self_hosted(&["ubuntu-latest"]) && !self_hosted(&["my-self-hosted-pool"]));
         assert!(gate_name("check-actor-permissions") && gate_name("wait_approve") && gate_name("pr-gate.yml") && !gate_name("build"));
     }
 

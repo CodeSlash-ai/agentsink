@@ -69,6 +69,11 @@ pub struct JobCtx {
     pub env_text: HashMap<String, String>,
     /// The token can be exchanged for an OIDC identity token (`id-token: write`).
     pub id_token: bool,
+    /// For the GHA rules: the job runs on a self-hosted runner (`runs-on: [self-hosted, ...]`).
+    pub self_hosted: bool,
+    /// For the GHA rules: the job's `if:` lets one account through by `github.actor` alone, on
+    /// `pull_request_target` or `workflow_run`, where a fork's author can make a bot the actor.
+    pub actor_only: bool,
 }
 
 impl JobCtx {
@@ -1558,7 +1563,13 @@ impl Analyzer {
                 _ => false,
             }
         };
-        let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone(), text: strings.join("\n"), consts, creds, env_text, id_token };
+        let self_hosted = {
+            let mut labels = Vec::new();
+            job.get("runs-on").strings(&mut labels);
+            crate::classic::self_hosted(&labels)
+        };
+        let actor_only = base.triggers.iter().any(|(k, _)| k == "pull_request_target" || k == "workflow_run") && crate::classic::actor_only(job.get("if").text());
+        let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone(), text: strings.join("\n"), consts, creds, env_text, id_token, self_hosted, actor_only };
         // run logs the job reads, or sends an agent to read: which workflow's? Its name is looked
         // for where a name can stand: the command, a variable, a matrix value, the prompt (not in
         // the names of steps, which can say anything)
@@ -3285,6 +3296,8 @@ impl Analyzer {
                     creds: Vec::new(),
                     env_text: HashMap::new(),
                     id_token: jc.id_token,
+                    self_hosted: jc.self_hosted,
+                    actor_only: jc.actor_only,
                 };
                 &capped
             }
@@ -3314,6 +3327,15 @@ impl Analyzer {
             return;
         }
         let (mut base, mut notes) = self.classic_power(jc);
+        if rule == "GHA002" && jc.self_hosted {
+            // the runner outlives the job: what the code leaves there (a process, a changed tool,
+            // a credential file) is met by every later job on it, whatever its token
+            base = "critical";
+            notes.push(crate::classic::SELF_HOSTED_NOTE.to_string());
+        }
+        if jc.actor_only {
+            notes.push(crate::classic::ACTOR_NOTE.to_string());
+        }
         let from_run = |t: &Taint| !t.events.is_empty() && t.events.iter().all(|e| e == "workflow_run");
         let taints: Vec<Taint> = taints.into_iter().filter(|t| !(from_run(t) && (cx.run_upstream == Some(false) || cx.run_not_pr))).collect();
         if taints.is_empty() || ln == 0 {
@@ -3427,7 +3449,11 @@ impl Analyzer {
             out.push((crate::classic::FORK_GATE.to_string(), 0));
         }
         if let Some(bot) = crate::classic::bot_only(cond) {
-            out.push((format!("an `if:` that only lets the account `{bot}` start the job"), 0));
+            // `github.actor` on the events a fork's author can make a bot cause is no check
+            let spoofable = events.iter().any(|e| e == "pull_request_target" || e == "workflow_run") && crate::classic::actor_only(cond);
+            if !spoofable {
+                out.push((format!("an `if:` that only lets the account `{bot}` start the job"), 0));
+            }
         }
         let steps = job.get("steps").as_seq().map(|v| &v[..]).unwrap_or(&[]);
         let start = |s: &Y| [s.get("uses").line(), s.get("run").line(), s.line()].into_iter().find(|l| *l > 0).unwrap_or(0);

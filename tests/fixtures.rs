@@ -624,6 +624,12 @@ fn gha_gates_set_the_level() {
         ("gha_pwn_writer_flag", "GHA002", "medium"),
         ("gha_paste_trusted_list_exit", "GHA001", "medium"),
         ("gha_paste_trusted_list_inverted", "GHA001", "high"),
+        ("gha_pwn_bot_actor_spoofable", "GHA002", "high"),
+        ("gha_pwn_bot_author_login", "GHA002", "medium"),
+        ("gha_pwn_bot_actor_comment", "GHA002", "medium"),
+        ("gha_pwn_self_hosted_target", "GHA002", "critical"),
+        ("gha_pwn_self_hosted_sudo_script", "GHA002", "critical"),
+        ("gha_pwn_hosted_read_only", "GHA002", "medium"),
     ] {
         let (_, findings) = scan(&fix(case), &Options::default());
         let f = findings.iter().find(|f| f.rule == rule && f.suppressed.is_none()).unwrap_or_else(|| panic!("{case}: no {rule}"));

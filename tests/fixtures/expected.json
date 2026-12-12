@@ -2121,5 +2121,45 @@
     "rules": [
       "GHA002"
     ]
+  },
+  "gha_pwn_bot_actor_spoofable": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_bot_author_login": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_bot_actor_comment": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_self_hosted_target": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_self_hosted_sudo_script": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_self_hosted_same_repo_only": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_hosted_read_only": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
   }
 }

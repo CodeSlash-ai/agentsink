@@ -1,0 +1,17 @@
+name: Appliance build
+on:
+  pull_request_target:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  appliance:
+    runs-on:
+      labels: [self-hosted, x64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Install tools
+        run: sudo -E ./ci/install-tools.sh
