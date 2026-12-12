@@ -1502,6 +1502,91 @@ pub fn actor_only(cond: &str) -> bool {
 /// The note on a finding whose job only an `if:` of the kind [`actor_only`] keeps for one account.
 pub const ACTOR_NOTE: &str = "The job's `if:` tests `github.actor` (who caused the event), not who wrote the pull request: on `pull_request_target` and `workflow_run` a fork's author can make a bot the actor (Dependabot pushing to the branch their pull request comes from), so the test is not counted as a check.";
 
+/// What a `gh` command on this line reads that a pull request's author chose and the agent
+/// rules' text sources leave out: its branch's name (`gh pr view --json headRefName`, `gh api
+/// .../pulls/N --jq .head.ref`) or the names of the files it changes (`--json files`, `gh pr diff
+/// --name-only`, `gh api .../pulls/N/files --jq '.[].filename'`). A filter that picks something
+/// else (`.headRefOid`, `.number`) reads none of it.
+pub fn gh_name_fetch(line: &str) -> Option<&'static str> {
+    if !line.contains("gh ") || !rx!(r"\bgh\s+(?:pr\s|api\s)").is_match(line) {
+        return None;
+    }
+    let what = |t: &str| -> Option<&'static str> {
+        if rx!(r"headRefName|\.head\.(?:ref|label)\b|\bhead_ref\b").is_match(t) {
+            Some("branch")
+        } else if rx!(r"\bfiles\b|\bfilename\b|\.path\b").is_match(t) {
+            Some("files")
+        } else {
+            None
+        }
+    };
+    let filter = |rest: &str| rx!(r#"(?:--jq|-q|--template|-t)[= ]\s*("[^"]*"|'[^']*'|\S+)"#).find(rest).and_then(|m| m.get(1)).map(|f| f.to_string());
+    if let Some(m) = rx!(r"\bgh\s+pr\s+(?:view|list)\b([^|;&\n]*)").find(line) {
+        let rest = m.get(1).unwrap_or("");
+        let fields = rx!(r"--json[= ]\s*(\S+)").find(rest).and_then(|j| j.get(1))?;
+        return match filter(rest) {
+            Some(f) => what(&f),
+            None => what(fields),
+        };
+    }
+    if rx!(r"\bgh\s+pr\s+diff\b[^|;&\n]*--name-only").is_match(line) {
+        return Some("files");
+    }
+    if let Some(m) = rx!(r"\bgh\s+api\b([^|;&\n]*)").find(line) {
+        let rest = m.get(1).unwrap_or("");
+        let writes = rx!(r"(?:-X|--method)[= ]\s*(?i:post|patch|put|delete)|\s(?:-f|-F|--field|--raw-field|--input)\b").is_match(rest);
+        if writes || !rx!(r"/pulls/[^\s/'\x22]+(?:/files)?(?:[?\s'\x22]|$)").is_match(rest) {
+            return None;
+        }
+        // with no filter the whole pull request comes back as JSON, its text with it
+        return filter(rest).and_then(|f| what(&f));
+    }
+    None
+}
+
+/// Outputs a `run:` script sets (`echo "name=..." >> "$GITHUB_OUTPUT"`) from what
+/// [`gh_name_fetch`] reads, directly or through a variable set from it on an earlier line: the
+/// output's name and what it holds.
+pub fn gh_name_outputs(script: &str) -> Vec<(String, &'static str)> {
+    let mut vars: Vec<(String, &'static str)> = Vec::new();
+    let mut out = Vec::new();
+    for (_, l) in command_lines(script) {
+        if !l.contains("GITHUB_OUTPUT") {
+            if let Some(m) = rx!(r#"^\s*(?:export\s+|local\s+|readonly\s+)?([A-Za-z_]\w*)=["']?\$\("#).find(&l) {
+                let name = m.get(1).unwrap_or("").to_string();
+                vars.retain(|(v, _)| *v != name);
+                if let Some(w) = gh_name_fetch(&l).filter(|_| !counts(&l)) {
+                    vars.push((name, w));
+                }
+            }
+            continue;
+        }
+        let Some(m) = rx!(r#"(?:^|[\s;'"])([A-Za-z_][\w-]*)=([^\n]*?)['"]?\s*>>\s*['"]?\$\{?GITHUB_OUTPUT"#).find(&l) else { continue };
+        let (name, value) = (m.get(1).unwrap_or(""), m.get(2).unwrap_or(""));
+        let held = gh_name_fetch(value).filter(|_| !counts(value)).or_else(|| {
+            vars.iter().find(|(v, _)| names_var(value, v)).map(|(_, w)| *w)
+        });
+        if let Some(w) = held {
+            out.push((name.to_string(), w));
+        }
+    }
+    out
+}
+
+/// Does a line count what it reads rather than pass it on (`| wc -l`, `grep -c`, `| length`)?
+fn counts(l: &str) -> bool {
+    rx!(r"\|\s*wc\b|\bgrep\s+-\w*c|\blength\b|\btest\s|\[\[?\s").is_match(l)
+}
+
+/// Does `text` read the shell variable `name` (`$name`, `${name}`, `${name:-x}`)?
+fn names_var(text: &str, name: &str) -> bool {
+    text.match_indices('$').any(|(at, _)| {
+        let rest = &text[at + 1..];
+        let rest = rest.strip_prefix('{').unwrap_or(rest);
+        rest.strip_prefix(name).map(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')).unwrap_or(false)
+    })
+}
+
 /// The note on a pull request's code run on a self-hosted runner.
 pub const SELF_HOSTED_NOTE: &str = "The job runs on a self-hosted runner: code run there can stay on the machine (a process, a changed tool, a planted credential) and reach every later job that runs on it, and the network it sits in, whatever this job's token allows.";
 
@@ -1789,6 +1874,15 @@ mod tests {
         assert!(actor_only("github.actor == 'dependabot[bot]'") && actor_only("${{ github.triggering_actor == 'renovate[bot]' }}"));
         assert!(!actor_only("github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'"));
         assert!(!actor_only("github.event.pull_request.user.login == 'dependabot[bot]'"));
+        assert_eq!(gh_name_fetch("B=$(gh pr view 7 --json headRefName --jq .headRefName)"), Some("branch"));
+        assert_eq!(gh_name_fetch("S=$(gh pr view 7 --json headRefName,headRefOid -q .headRefOid)"), None);
+        assert_eq!(gh_name_fetch("gh api repos/o/r/pulls/7/files --jq '.[].filename'"), Some("files"));
+        assert_eq!(gh_name_fetch("gh api repos/o/r/pulls/7 --jq .head.sha"), None);
+        assert_eq!(gh_name_fetch("gh pr diff 7 --name-only"), Some("files"));
+        assert_eq!(gh_name_outputs("B=$(gh pr view 7 --json headRefName -q .headRefName)\necho \"branch=$B\" >> \"$GITHUB_OUTPUT\""), vec![("branch".to_string(), "branch")]);
+        assert_eq!(gh_name_outputs("echo \"files=$(gh pr diff 7 --name-only | tr '\\n' ' ')\" >> $GITHUB_OUTPUT"), vec![("files".to_string(), "files")]);
+        assert!(gh_name_outputs("N=$(gh pr view 7 --json files --jq '.files | length')\necho \"n=$N\" >> $GITHUB_OUTPUT").is_empty());
+        assert!(gh_name_outputs("B=$(gh pr view 7 --json headRefName -q .headRefName)\necho \"ok=$BX\" >> $GITHUB_OUTPUT").is_empty());
         assert!(self_hosted(&["self-hosted"]) && self_hosted(&["[self-hosted, linux]"]) && self_hosted(&["Self-Hosted", "x64"]) && !self_hosted(&["ubuntu-latest"]) && !self_hosted(&["my-self-hosted-pool"]));
         assert!(gate_name("check-actor-permissions") && gate_name("wait_approve") && gate_name("pr-gate.yml") && !gate_name("build"));
     }

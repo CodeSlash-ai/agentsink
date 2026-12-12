@@ -1,0 +1,23 @@
+name: Format command
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+jobs:
+  fmt:
+    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/format')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find branch
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          HEAD_NAME=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          echo "branch=$HEAD_NAME" >> "$GITHUB_OUTPUT"
+      - name: Push
+        run: |
+          git commit -am "style: format" || true
+          git push origin HEAD:refs/heads/${{ steps.pr.outputs.branch }}

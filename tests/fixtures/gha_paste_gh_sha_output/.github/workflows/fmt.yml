@@ -1,0 +1,22 @@
+name: Format command
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+jobs:
+  fmt:
+    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/format')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find commit
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          HEAD_OID=$(gh pr view ${{ github.event.issue.number }} --json headRefOid --jq '.headRefOid')
+          echo "sha=$HEAD_OID" >> "$GITHUB_OUTPUT"
+      - name: Report
+        run: |
+          echo "Formatting ${{ steps.pr.outputs.sha }}"

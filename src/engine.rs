@@ -240,6 +240,10 @@ pub struct Analyzer {
     /// The lines of the workflow file in hand, read once when a step pins an action by commit
     /// hash: the version is in the comment after it (`@3d3c42e... # v7.0.1`).
     classic_lines: RefCell<Option<(String, Vec<String>)>>,
+    /// For the GHA rules: outputs of a workflow's jobs set from what only they follow (an
+    /// artifact's file, a branch name looked up with `gh`), by workflow file, job and output (lower
+    /// case), for `${{ needs.JOB.outputs.NAME }}` in the jobs that need them.
+    classic_needs: RefCell<HashMap<(String, String, String), Vec<Taint>>>,
 }
 
 fn canon(p: &Path) -> PathBuf {
@@ -410,6 +414,7 @@ impl Analyzer {
             classic_work: Cell::new(0),
             classic_jobs: RefCell::new(Vec::new()),
             classic_lines: RefCell::new(None),
+            classic_needs: RefCell::new(HashMap::new()),
         }
     }
 
@@ -479,6 +484,7 @@ impl Analyzer {
             }
             self.script_work.set(0);
             self.classic_work.set(0);
+            self.classic_needs.borrow_mut().clear();
             if f.to_string_lossy().ends_with(".lock.yml") {
                 if let Ok(text) = std::fs::read_to_string(f) {
                     let names: Vec<String> = triggers.iter().map(|(k, _)| k.to_string()).collect();
@@ -1851,7 +1857,28 @@ impl Analyzer {
         }
         self.classic_jobs.borrow_mut().push(crate::classic::JobState::default());
         self.steps(job.get("steps"), &cx, &mut lv, &mut files, &jc, depth);
-        self.classic_jobs.borrow_mut().pop();
+        let done = self.classic_jobs.borrow_mut().pop();
+        // the job's outputs that pass on what its steps set from an artifact or a `gh` lookup
+        if let (Some(done), Some(m)) = (done, job.get("outputs").as_map()) {
+            if !done.art_outputs.is_empty() || !done.api_outputs.is_empty() {
+                for (name, v) in m.iter() {
+                    let text = v.text();
+                    if !self.classic_spend(text.len() + 64) {
+                        break;
+                    }
+                    let mut ts: Vec<Taint> = Vec::new();
+                    for m in rx!(r"steps\.([\w-]+)\.outputs\.([\w-]+)").find_all(&text.to_lowercase()) {
+                        let (id, out) = (m.get(1).unwrap_or(""), m.get(2).unwrap_or(""));
+                        ts.extend(done.art_outputs.get(id).into_iter().flatten().cloned());
+                        ts.extend(done.api_outputs.get(&(id.to_string(), out.to_string())).into_iter().flatten().cloned());
+                    }
+                    if !ts.is_empty() {
+                        let ts = ts.iter().map(|t| t.then(format!("exported as job output `{name}`"), &cx.file, v.line())).collect();
+                        self.classic_needs.borrow_mut().insert((cx.file.clone(), jid.to_lowercase(), name.to_lowercase()), ts);
+                    }
+                }
+            }
+        }
         for step in job.get("steps").as_seq().map(|v| &v[..]).unwrap_or(&[]) {
             if !step.get("uses").text().to_lowercase().starts_with("actions/upload-artifact") {
                 continue;
@@ -3621,6 +3648,38 @@ impl Analyzer {
         (out, st_flags)
     }
 
+    /// Was a value read from an artifact checked against a pattern on its way (a shell variable
+    /// it passed through tested with `[[ "$PR" =~ ^[0-9]+$ ]]`, cut down with `${v//[^0-9]/}`, or
+    /// the file it came from tested before the read)? Then it is a number or a word. Past the
+    /// work budget the answer is yes: nothing is reported.
+    fn artifact_value_checked(&self, t: &Taint, cx: &Ctx) -> bool {
+        for h in t.hops.iter().filter(|h| h.file == cx.file).take(8) {
+            let var = h.text.strip_prefix("read from shell variable $").map(|v| v.trim().to_string());
+            let file_read = h.text.starts_with("read from a file of the artifact");
+            if var.is_none() && !file_read && !h.text.contains("step output") {
+                continue;
+            }
+            let from = h.line.saturating_sub(30).max(1);
+            let ls = self.classic_raw_lines(&cx.file, from, h.line);
+            if !self.classic_spend(ls.iter().map(|l| (l.len() + 16).max(128)).sum()) {
+                return true;
+            }
+            let text: Vec<&str> = ls.iter().map(|l| l.trim_start()).collect();
+            let text = text.join("\n");
+            if let Some(v) = &var {
+                let cut = text.lines().any(|l| l.strip_prefix(v.as_str()).map(|r| rx!(r"^=\x22?\$\{\w+//\[\^").is_match(r)).unwrap_or(false));
+                if crate::classic::checked_var(&text, v) || cut {
+                    return true;
+                }
+            }
+            // `[[ "$(cat pr.txt)" =~ ^[0-9]+$ ]] || exit 1`, then the file read again
+            if text.contains("=~") && ls.last().and_then(|l| crate::classic::read_file(l)).map(|f| crate::classic::checked_files(&text).iter().any(|(c, _)| c == f)).unwrap_or(false) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Does `env.NAME` hold only the result of a test (`${{ contains(...) }}`, a comparison)?
     fn env_is_test(&self, name: &str, st: &Y, jc: &JobCtx) -> bool {
         let own = st.get("env").as_map().and_then(|m| m.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.text().to_string()));
@@ -3682,6 +3741,13 @@ impl Analyzer {
                         ts.extend(self.classic_jobs.borrow().last().and_then(|j| j.art_env.get(&name.to_lowercase()).cloned()));
                     }
                 }
+                if let Some(rest) = r.strip_prefix("needs.") {
+                    let mut parts = rest.split('.');
+                    let (job, kind, out) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                    if kind == "outputs" && self.classic_spend(64) {
+                        ts.extend(self.classic_needs.borrow().get(&(cx.file.clone(), job.to_lowercase(), out.to_lowercase())).into_iter().flatten().cloned());
+                    }
+                }
                 if let Some(rest) = r.strip_prefix("steps.") {
                     let mut parts = rest.split('.');
                     let (id, kind, out) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
@@ -3702,10 +3768,16 @@ impl Analyzer {
                     // picked out of the text under a name for an id, a number or a flag; or
                     // through actions/github-script, which is assumed to pass on every variable
                     // it reads
-                    if t.hops.iter().any(|h| h.text.starts_with("read from process.env") || crate::classic::hop_names(&h.text).map(crate::classic::textless_name).unwrap_or(false)) {
+                    // (an artifact's file holds whatever its maker wrote, whatever name it passed
+                    // under: only a check against a pattern on the way cuts it down)
+                    let from_artifact = t.source == ARTIFACT;
+                    if t.hops.iter().any(|h| h.text.starts_with("read from process.env") || (!from_artifact && crate::classic::hop_names(&h.text).map(crate::classic::textless_name).unwrap_or(false))) {
                         continue;
                     }
-                    if t.hops.iter().any(|h| crate::classic::hop_names(&h.text).map(crate::classic::base_name).unwrap_or(false)) {
+                    if !from_artifact && t.hops.iter().any(|h| crate::classic::hop_names(&h.text).map(crate::classic::base_name).unwrap_or(false)) {
+                        continue;
+                    }
+                    if from_artifact && self.artifact_value_checked(&t, cx) {
                         continue;
                     }
                     if cx.run_branches_fixed && t.source.ends_with("workflow_run.head_branch") {
@@ -3748,7 +3820,7 @@ impl Analyzer {
                     }
                     // (an environment variable that holds a file of an artifact holds whatever its
                     // maker wrote, whatever it is named)
-                    if crate::classic::textless_name(r.rsplit('.').next().unwrap_or("")) && !r.starts_with("github.") && !(r.starts_with("env.") && t.source == ARTIFACT) {
+                    if crate::classic::textless_name(r.rsplit('.').next().unwrap_or("")) && !r.starts_with("github.") && t.source != ARTIFACT {
                         continue;
                     }
                     let artifact = t.source == ARTIFACT;
@@ -4246,6 +4318,27 @@ impl Analyzer {
                         state.art_root = Some(t);
                         state.art_root_adds = !rx!(r"\s-\w*o\b").is_match(cmd);
                     }
+                }
+            }
+        }
+        // a pull request's branch name or the names of its files looked up with `gh` in a script
+        // and set as an output
+        if !sid.is_empty() && run.contains("GITHUB_OUTPUT") && run.contains("gh ") {
+            let outs = crate::classic::gh_name_outputs(run);
+            for (name, what) in outs {
+                let how = match what {
+                    "branch" => "`gh` reads the pull request's branch name, which its author chose (any characters a branch name may hold: `$`, `(`, `;`, quotes)",
+                    _ => "`gh` reads the names of the pull request's files, which its author chose (any characters but `/`)",
+                };
+                let mut ts = self.fetched_taints("gh pr view 0 --json body", ln, cx, &Level::default(), guard, &cx.file);
+                for t in ts.iter_mut() {
+                    if let Some(h) = t.hops.first_mut() {
+                        h.text = how.to_string();
+                    }
+                }
+                let name = name.to_lowercase();
+                for t in ts {
+                    state.api_outputs.entry((sid.clone(), name.clone())).or_default().push(t.then(format!("set as step output `{name}`"), &cx.file, ln));
                 }
             }
         }

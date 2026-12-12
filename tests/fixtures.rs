@@ -630,6 +630,10 @@ fn gha_gates_set_the_level() {
         ("gha_pwn_self_hosted_target", "GHA002", "critical"),
         ("gha_pwn_self_hosted_sudo_script", "GHA002", "critical"),
         ("gha_pwn_hosted_read_only", "GHA002", "medium"),
+        ("gha_artifact_output_pasted", "GHA003", "high"),
+        ("gha_artifact_output_via_job", "GHA003", "high"),
+        ("gha_paste_gh_branch_output", "GHA001", "high"),
+        ("gha_paste_api_files_output", "GHA001", "high"),
     ] {
         let (_, findings) = scan(&fix(case), &Options::default());
         let f = findings.iter().find(|f| f.rule == rule && f.suppressed.is_none()).unwrap_or_else(|| panic!("{case}: no {rule}"));

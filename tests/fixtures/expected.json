@@ -2161,5 +2161,37 @@
     "rules": [
       "GHA002"
     ]
+  },
+  "gha_artifact_output_pasted": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "gha_artifact_output_via_job": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "gha_artifact_output_checked": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_paste_gh_branch_output": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_paste_gh_sha_output": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_paste_api_files_output": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
   }
 }

@@ -1,0 +1,31 @@
+name: Publish preview
+on:
+  workflow_run:
+    workflows: ["Build preview"]
+    types: [completed]
+permissions:
+  pull-requests: write
+jobs:
+  meta:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      pr: ${{ steps.read.outputs.pr }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview-meta
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Read metadata
+        id: read
+        run: echo "pr=$(cat pr.txt)" >> "$GITHUB_OUTPUT"
+  deploy:
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy
+        run: |
+          curl -fsS -X POST -H "Authorization: Bearer $DEPLOY_TOKEN" "https://deploy.example.invalid/previews/pr-${{ needs.meta.outputs.pr }}"
+        env:
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
