@@ -33,7 +33,8 @@ pub struct JobState {
     /// A zip of them saved by a script, not unpacked yet.
     pub art_zip: Option<Taint>,
     /// Steps that wrote what an artifact unpacked at the root holds to their outputs.
-    pub art_outputs: std::collections::HashMap<String, Vec<Taint>>,
+    /// (by step id and output name, lower case; `*` when the line does not show the name)
+    pub art_outputs: std::collections::HashMap<(String, String), Vec<Taint>>,
     /// Variables a step set in `$GITHUB_ENV` from a file of such an artifact, by name in lower
     /// case: what `${{ env.NAME }}` holds in the later steps (until a step writes the name again).
     pub art_env: std::collections::HashMap<String, Taint>,
@@ -724,6 +725,33 @@ pub fn checked_files(script: &str) -> Vec<(String, usize)> {
     out
 }
 
+/// Does the script test `$name` against a pattern anchored at both ends that cannot take a
+/// newline or a shell's special characters, and stop when the test fails (`[[ "$PR" =~ ^[0-9]+$
+/// ]] || exit 1`, `if ! [[ ... ]]; then exit 1`, or the stop under `else`)? A stop on the side where
+/// the test holds lets everything else through.
+pub fn var_checked(script: &str, name: &str) -> bool {
+    if name.is_empty() || !script.contains("=~") {
+        return false;
+    }
+    let lines: Vec<&str> = script.lines().collect();
+    for (i, l) in lines.iter().enumerate() {
+        if !l.contains("=~") {
+            continue;
+        }
+        let Some(m) = rx!(r#"\$\{?([A-Za-z_]\w*)\}?['"]?\s*=~\s*['"]?\^([^\s'"]*)\$"#).find(l) else { continue };
+        if m.get(1) != Some(name) || !m.get(2).map(one_line_pattern).unwrap_or(false) {
+            continue;
+        }
+        let neg = rx!(r"(?:^|\bif|\belif|&&|\|\||;)\s*!\s*\[\[|\[\[\s*!\s").is_match(l);
+        let (then_f, else_f) = fail_sides(&lines, i, &stops_job);
+        let (and, or) = joins(l, &|_| false);
+        if (!neg && else_f && !or) || (neg && then_f && !and) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a regular expression (between `^` and `$`) only matches digits, word characters and
 /// a few safe marks: no `.`, no negated class, no class that takes a space, a newline or a
 /// control character (`\s`, `[:space:]`, `[:print:]`, `[:cntrl:]`).
@@ -1272,7 +1300,8 @@ pub fn pr_checkout_line_env(lines: &[(usize, String)], env: &[(String, String)])
     let mut fetched_pr = false;
     // local branches a fetch of a pull request's ref wrote (`git fetch origin pull/7/head:pr-7`)
     let mut pr_branches: Vec<String> = Vec::new();
-    let bare = |w: &str| w.trim_matches(|c| c == '"' || c == '\'').trim_start_matches('+').trim_start_matches("refs/heads/").to_string();
+    // (`${LOCAL}` and `$LOCAL` are one name)
+    let bare = |w: &str| w.trim_matches(|c| c == '"' || c == '\'' || c == ';').trim_start_matches('+').trim_start_matches("refs/heads/").replace("${", "$").replace('}', "");
     // a fetch from another remote (a fork's), after which a branch's name finds its commits
     let mut other_remote = false;
     for (i, (_, l)) in lines.iter().enumerate() {
@@ -1894,6 +1923,7 @@ mod tests {
         assert_eq!(pr_checkout_line(&lines("git fetch origin pull/${N}/head:${LOCAL}\ngit checkout ${LOCAL}")), Some(1));
         assert_eq!(pr_checkout_line(&lines("git fetch origin \"+refs/pull/$N/head:refs/heads/review\"\ngit switch review")), Some(1));
         assert_eq!(pr_checkout_line(&lines("git fetch origin pull/${N}/head:${LOCAL}\ngit checkout main")), None);
+        assert_eq!(pr_checkout_line(&lines("NAME=\"${BASE}-${N}\";\ngit fetch origin pull/${N}/head:${NAME};\ngit checkout $NAME;")), Some(2));
         assert_eq!(pr_checkout_line(&lines("git fetch origin +refs/pull/7/head\ngit checkout FETCH_HEAD -- spec.emu img/")), None);
         assert_eq!(pr_checkout_line(&lines("git fetch origin pull/7/head\ngit checkout FETCH_HEAD")), Some(1));
         assert_eq!(pr_checkout_line(&lines("git fetch origin pull/7/head:pr\ngit fetch origin main\ngit checkout -f FETCH_HEAD")), None);
@@ -1917,6 +1947,10 @@ mod tests {
         assert!(gh_name_outputs("N=$(gh pr view 7 --json files --jq '.files | length')\necho \"n=$N\" >> $GITHUB_OUTPUT").is_empty());
         assert!(gh_name_outputs("B=$(gh pr view 7 --json headRefName -q .headRefName)\necho \"ok=$BX\" >> $GITHUB_OUTPUT").is_empty());
         assert!(tr_keeps_safe("pr=$(cat f | tr -cd '[:digit:]')") && tr_keeps_safe("x=$(cat f | tr -dc 'a-zA-Z0-9_-')") && !tr_keeps_safe("x=$(cat f | tr -d '\\n')") && !tr_keeps_safe("x=$(cat f | tr -cd '[:print:]')"));
+        assert!(var_checked("PR=$(cat f)\n[[ \"$PR\" =~ ^[0-9]+$ ]] || exit 1", "PR"));
+        assert!(var_checked("if ! [[ \"${PR}\" =~ ^pr-[0-9]+$ ]]; then\n  exit 1\nfi", "PR"));
+        assert!(!var_checked("if [[ \"$PR\" =~ ^[0-9]+$ ]]; then\n  echo bad\n  exit 1\nfi", "PR"));
+        assert!(!var_checked("[[ \"$PR\" =~ ^.+$ ]] || exit 1", "PR"));
         assert!(self_hosted(&["self-hosted"]) && self_hosted(&["[self-hosted, linux]"]) && self_hosted(&["Self-Hosted", "x64"]) && !self_hosted(&["ubuntu-latest"]) && !self_hosted(&["my-self-hosted-pool"]));
         assert!(gate_name("check-actor-permissions") && gate_name("wait_approve") && gate_name("pr-gate.yml") && !gate_name("build"));
     }

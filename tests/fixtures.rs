@@ -634,6 +634,10 @@ fn gha_gates_set_the_level() {
         ("gha_artifact_output_via_job", "GHA003", "high"),
         ("gha_paste_gh_branch_output", "GHA001", "high"),
         ("gha_paste_api_files_output", "GHA001", "high"),
+        ("gha_artifact_output_check_inverted", "GHA003", "high"),
+        ("gha_pwn_run_fetch_pull_ref_named_braces", "GHA002", "high"),
+        ("gha_pwn_env_skipped_for_bot", "GHA002", "high"),
+        ("gha_pwn_env_always", "GHA002", "medium"),
     ] {
         let (_, findings) = scan(&fix(case), &Options::default());
         let f = findings.iter().find(|f| f.rule == rule && f.suppressed.is_none()).unwrap_or_else(|| panic!("{case}: no {rule}"));

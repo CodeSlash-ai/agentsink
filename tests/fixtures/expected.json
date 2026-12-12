@@ -2211,5 +2211,33 @@
   "gha_paste_gh_branch_on_schedule": {
     "vulnerable": false,
     "rules": []
+  },
+  "gha_artifact_output_constant_sibling": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_artifact_output_check_inverted": {
+    "vulnerable": true,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "gha_pwn_run_fetch_pull_ref_named_braces": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_env_skipped_for_bot": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_env_always": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
   }
 }

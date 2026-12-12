@@ -1,0 +1,25 @@
+name: Publish preview
+on:
+  workflow_run:
+    workflows: ["Build preview"]
+    types: [completed]
+permissions:
+  pull-requests: write
+jobs:
+  publish:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview-meta
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Read metadata
+        id: meta
+        run: |
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "pr=$(cat pr.txt)" >> "$GITHUB_OUTPUT"
+      - name: Report
+        run: |
+          echo "metadata found: ${{ steps.meta.outputs.found }}"

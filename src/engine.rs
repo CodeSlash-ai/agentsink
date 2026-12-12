@@ -1869,7 +1869,9 @@ impl Analyzer {
                     let mut ts: Vec<Taint> = Vec::new();
                     for m in rx!(r"steps\.([\w-]+)\.outputs\.([\w-]+)").find_all(&text.to_lowercase()) {
                         let (id, out) = (m.get(1).unwrap_or(""), m.get(2).unwrap_or(""));
-                        ts.extend(done.art_outputs.get(id).into_iter().flatten().cloned());
+                        for key in [(id.to_string(), out.to_string()), (id.to_string(), "*".to_string())] {
+                            ts.extend(done.art_outputs.get(&key).into_iter().flatten().cloned());
+                        }
                         ts.extend(done.api_outputs.get(&(id.to_string(), out.to_string())).into_iter().flatten().cloned());
                     }
                     if !ts.is_empty() {
@@ -3443,7 +3445,10 @@ impl Analyzer {
         let mut st_flags: Vec<(String, String)> = Vec::new();
         let env = job.get("environment");
         let env = if env.as_map().is_some() { env.get("name").text() } else { env.text() };
-        if !env.trim().is_empty() {
+        // an environment chosen by an expression that gives none when `github.actor` is a bot holds
+        // no run that a fork's author made a bot the actor of
+        let bot_skips = env.contains("${{") && rx!(r"github\.(?:triggering_)?actor\s*!=").is_match(env) && events.iter().any(|e| e == "pull_request_target" || e == "workflow_run");
+        if !env.trim().is_empty() && !bot_skips {
             out.push((format!("the environment `{}`", env.trim()), 0));
         }
         if crate::classic::gate_name(jid) && !job.get("uses").text().is_empty() {
@@ -3671,7 +3676,7 @@ impl Analyzer {
                     let l = l.strip_prefix("local ").or_else(|| l.strip_prefix("export ")).unwrap_or(l);
                     l.strip_prefix(v.as_str()).map(|r| rx!(r"^=\x22?\$\{\w+//\[\^").is_match(r) || (r.starts_with('=') && crate::classic::tr_keeps_safe(r))).unwrap_or(false)
                 });
-                if crate::classic::checked_var(&text, v) || cut {
+                if crate::classic::var_checked(&text, v) || cut {
                     return true;
                 }
             }
@@ -3764,7 +3769,9 @@ impl Analyzer {
                         if self.classic_spend(64) {
                             let jobs = self.classic_jobs.borrow();
                             if let Some(j) = jobs.last() {
-                                ts.extend(j.art_outputs.get(id).into_iter().flatten().cloned());
+                                for key in [(id.to_lowercase(), out.to_lowercase()), (id.to_lowercase(), "*".to_string())] {
+                                    ts.extend(j.art_outputs.get(&key).into_iter().flatten().cloned());
+                                }
                                 ts.extend(j.api_outputs.get(&(id.to_string(), out.to_string())).into_iter().flatten().cloned());
                             }
                         }
@@ -4229,8 +4236,9 @@ impl Analyzer {
                 }
                 if l.contains("GITHUB_OUTPUT") && !sid.is_empty() {
                     let t = t.then(format!("read from a file of the artifact into an output of step `{sid}`"), &cx.file, at);
-                    self.classic_jobs.borrow_mut().last_mut().unwrap().art_outputs.entry(sid.clone()).or_default().push(t);
-                    break;
+                    // the output the line sets; its other outputs (`found=true`) hold what they say
+                    let name = rx!(r#"(?:^|[\s;'"])([A-Za-z_][\w-]*)=\S*\$\("#).find(l).and_then(|m| m.get(1)).map(|n| n.to_lowercase()).unwrap_or_else(|| "*".to_string());
+                    self.classic_jobs.borrow_mut().last_mut().unwrap().art_outputs.entry((sid.clone(), name)).or_default().push(t);
                 }
             }
         }
