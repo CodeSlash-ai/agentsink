@@ -1540,9 +1540,40 @@ pub fn bot_only(cond: &str) -> Option<String> {
 /// request's author: a fork's author can have a bot (Dependabot in their fork) push to the branch
 /// their pull request comes from, and the bot is then the actor of the event.
 pub fn actor_only(cond: &str) -> bool {
-    bot_only(cond).is_some()
+    // a person's account cannot be made the actor by someone else; a bot's can
+    bot_only(cond).map(|a| a.ends_with("[bot]") || matches!(a.as_str(), "49699333" | "41898282")).unwrap_or(false)
         && rx!(r"github\.(?:triggering_)?actor\s*==|github\.event\.sender\.(?:login|id)\s*==").is_match(cond)
         && !rx!(r"github\.event\.(?:pull_request|issue|comment)\.user\.(?:login|id)\s*==").is_match(cond)
+}
+
+/// Whether a job's `if:` is [`actor_only`] and still lets in `pull_request_target` or
+/// `workflow_run` (of `events`, after its own `github.event_name` terms): then the test is no gate.
+pub fn actor_gate_spoofable(cond: &str, events: &[String]) -> bool {
+    actor_only(cond) && bot_spoofable_event(cond, events)
+}
+
+/// Can `pull_request_target` or `workflow_run` (of `events`) still start a job past `cond`, after
+/// its `github.event_name == '...'` terms, and, for a condition of one branch, its `!=` terms?
+fn bot_spoofable_event(cond: &str, events: &[String]) -> bool {
+    let refused: Vec<String> = if crate::expr::or_branches(cond).len() <= 1 {
+        crate::expr::requirements(cond)
+            .iter()
+            .filter_map(|t| rx!(r"^github\.event_name\s*!=\s*'([\w-]+)'$").find(t.trim()).and_then(|m| m.get(1)).map(|e| e.to_string()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    events_allowed(cond, events).iter().any(|e| (e == "pull_request_target" || e == "workflow_run") && !refused.contains(e))
+}
+
+/// Whether an `environment:` written as an expression gives no environment (`''`) on a branch
+/// where `github.actor` is a bot, on an event that a fork's author can make a bot cause: the
+/// environment's reviewers then hold nothing for such a run.
+pub fn env_skipped_for_bot(env: &str, cond: &str, events: &[String]) -> bool {
+    env.contains("${{")
+        && rx!(r"github\.(?:triggering_)?actor\s*!=\s*'[^']*\[bot\]'").is_match(env)
+        && rx!(r#"\|\|\s*(?:''|"")\s*\}\}"#).is_match(env)
+        && bot_spoofable_event(cond, events)
 }
 
 /// The note on a finding whose job only an `if:` of the kind [`actor_only`] keeps for one account.
@@ -1594,6 +1625,8 @@ pub fn gh_name_fetch(line: &str) -> Option<&'static str> {
 /// [`gh_name_fetch`] reads, directly or through a variable set from it on an earlier line: the
 /// output's name and what it holds.
 pub fn gh_name_outputs(script: &str) -> Vec<(String, &'static str)> {
+    // the variables held and the outputs found are capped, so a long script costs its length
+    const KEEP: usize = 16;
     let mut vars: Vec<(String, &'static str)> = Vec::new();
     let mut out = Vec::new();
     for (_, l) in command_lines(script) {
@@ -1602,6 +1635,9 @@ pub fn gh_name_outputs(script: &str) -> Vec<(String, &'static str)> {
                 let name = m.get(1).unwrap_or("").to_string();
                 vars.retain(|(v, _)| *v != name);
                 if let Some(w) = gh_name_fetch(&l).filter(|_| !counts(&l)) {
+                    if vars.len() == KEEP {
+                        vars.remove(0);
+                    }
                     vars.push((name, w));
                 }
             }
@@ -1614,6 +1650,9 @@ pub fn gh_name_outputs(script: &str) -> Vec<(String, &'static str)> {
         });
         if let Some(w) = held {
             out.push((name.to_string(), w));
+            if out.len() == KEEP {
+                break;
+            }
         }
     }
     out
@@ -1636,15 +1675,41 @@ fn names_var(text: &str, name: &str) -> bool {
 /// Does the line keep only safe characters of what it reads (`| tr -cd '[:digit:]'`, `tr -dc
 /// 'a-zA-Z0-9_-'`): a class of letters, digits, `_`, `-` and `.`, everything else deleted?
 pub fn tr_keeps_safe(l: &str) -> bool {
-    rx!(r#"\btr\s+(?:-cd|-dc|-Cd|-dC|-c\s+-d|-d\s+-c)\s+['"]?([^'"\s)]+)"#)
-        .find(l)
-        .and_then(|m| m.get(1))
-        .map(|c| {
-            let plain = c.replace("[:digit:]", "").replace("[:alpha:]", "").replace("[:alnum:]", "").replace("[:upper:]", "").replace("[:lower:]", "");
-            !plain.contains("[:") && plain.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
-        })
-        .unwrap_or(false)
+    rx!(r#"\btr\s+(?:-cd|-dc|-Cd|-dC|-c\s+-d|-d\s+-c)\s+['"]?([^'"\s)]+)"#).find(l).and_then(|m| m.get(1)).map(safe_chars).unwrap_or(false)
 }
+
+/// Is a character set (as `tr` or a bracket class writes it) only letters, digits, `_`, `-`, `.`?
+pub fn safe_chars(c: &str) -> bool {
+    let plain = c.replace("[:digit:]", "").replace("[:alpha:]", "").replace("[:alnum:]", "").replace("[:upper:]", "").replace("[:lower:]", "");
+    let ch: Vec<char> = plain.chars().collect();
+    let kind = |c: char| if c.is_ascii_digit() { 1 } else if c.is_ascii_lowercase() { 2 } else if c.is_ascii_uppercase() { 3 } else { 0 };
+    let mut i = 0;
+    while i < ch.len() {
+        if i + 2 < ch.len() && ch[i + 1] == '-' {
+            // a range: safe from a digit, lower or upper letter to one of the same kind (`A-z`
+            // holds `[`, `\`, `^`, a backquote), or backwards, when it holds nothing
+            let (lo, hi) = (ch[i], ch[i + 2]);
+            if !(lo > hi || (kind(lo) != 0 && kind(lo) == kind(hi))) {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        if !(ch[i].is_ascii_alphanumeric() || matches!(ch[i], '_' | '-' | '.')) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `name=${raw//[^CLASS]/}` with a CLASS of [`safe_chars`]: whatever else was in it is gone.
+pub fn cut_to_safe(rest_after_name: &str) -> bool {
+    rx!(r#"^="?\$\{\w+//\[\^((?:\[:\w+:\]|[^\]])*)\]/\}"#).find(rest_after_name).and_then(|m| m.get(1)).map(safe_chars).unwrap_or(false)
+}
+
+/// The note on code run from a checkout that actions/checkout v7 or later turns a fork away from.
+pub const CHECKOUT_V7_NOTE: &str = "The checkout is actions/checkout v7 or later without `allow-unsafe-pr-checkout`, which turns away a fork's pull request under `pull_request_target` and `workflow_run`; a branch of this repository, pushed by someone with write access, still runs.";
 
 /// The note on a pull request's code run on a self-hosted runner.
 pub const SELF_HOSTED_NOTE: &str = "The job runs on a self-hosted runner: code run there can stay on the machine (a process, a changed tool, a planted credential) and reach every later job that runs on it, and the network it sits in, whatever this job's token allows.";
@@ -1652,7 +1717,20 @@ pub const SELF_HOSTED_NOTE: &str = "The job runs on a self-hosted runner: code r
 /// Whether a job's `runs-on` names a self-hosted runner: the `self-hosted` label, as a string,
 /// in a list or under `labels:`.
 pub fn self_hosted(runs_on: &[&str]) -> bool {
-    runs_on.iter().any(|l| l.split(|c: char| c == ',' || c.is_whitespace() || c == '[' || c == ']' || c == '"' || c == '\'').any(|w| w.eq_ignore_ascii_case("self-hosted")))
+    // an expression counts only when every value it can give (each string after `&&`, and its
+    // last) names the label: one branch may pick another runner for a fork
+    let expr_self_hosted = |l: &str| {
+        let lits: Vec<(usize, &str)> = rx!(r"'[^']*'").spans(l).into_iter().map(|(a, b)| (a, &l[a + 1..b - 1])).collect();
+        let picked: Vec<&str> = lits
+            .iter()
+            .enumerate()
+            .filter(|(i, (at, _))| *i + 1 == lits.len() || l[..*at].trim_end().ends_with("&&"))
+            .map(|(_, (_, v))| *v)
+            .collect();
+        picked.len() >= 2 && picked.iter().all(|v| self_hosted(&[v]))
+    };
+    runs_on.iter().any(|l| l.contains("${{") && expr_self_hosted(l))
+        || runs_on.iter().filter(|l| !l.contains("${{")).any(|l| l.split(|c: char| c == ',' || c.is_whitespace() || c == '[' || c == ']' || c == '"' || c == '\'').any(|w| w.eq_ignore_ascii_case("self-hosted")))
 }
 
 /// A job's name, or the file of the reusable workflow it calls, that says it decides who may go
@@ -1952,6 +2030,24 @@ mod tests {
         assert!(!var_checked("if [[ \"$PR\" =~ ^[0-9]+$ ]]; then\n  echo bad\n  exit 1\nfi", "PR"));
         assert!(!var_checked("[[ \"$PR\" =~ ^.+$ ]] || exit 1", "PR"));
         assert!(self_hosted(&["self-hosted"]) && self_hosted(&["[self-hosted, linux]"]) && self_hosted(&["Self-Hosted", "x64"]) && !self_hosted(&["ubuntu-latest"]) && !self_hosted(&["my-self-hosted-pool"]));
+        assert!(!self_hosted(&["${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'self-hosted' }}"]));
+        assert!(self_hosted(&["${{ fromJSON(contains(fromJSON(needs.a.outputs.b || '[]'), matrix.s) && '[\"self-hosted\",\"big\"]' || '[\"self-hosted\",\"small\"]') }}"]));
+        assert!(!self_hosted(&["${{ matrix.os }}"]) && !self_hosted(&["${{ inputs.big && 'self-hosted' || 'ubuntu-latest' }}"]));
+        assert!(!actor_only("github.actor == 'maintainer-alice'") && actor_only("github.event.sender.id == 49699333"));
+        let ev = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(actor_gate_spoofable("github.actor == 'dependabot[bot]'", &ev(&["pull_request_target"])));
+        assert!(!actor_gate_spoofable("github.event_name == 'issue_comment' && github.actor == 'a[bot]'", &ev(&["pull_request_target", "issue_comment"])));
+        assert!(!actor_gate_spoofable("github.actor == 'dependabot[bot]'", &ev(&["push"])));
+        assert!(!actor_gate_spoofable("github.event_name != 'pull_request_target' && github.actor == 'a[bot]'", &ev(&["pull_request_target", "issue_comment"])));
+        assert!(env_skipped_for_bot("${{ github.actor != 'dependabot[bot]' && 'review' || '' }}", "", &ev(&["pull_request_target"])));
+        assert!(!env_skipped_for_bot("${{ github.actor != 'dependabot[bot]' && 'review' || 'review-bots' }}", "", &ev(&["pull_request_target"])));
+        assert!(cut_to_safe("=${RAW//[^0-9]/}") && cut_to_safe("=\"${RAW//[^[:alnum:]_-]/}\""));
+        assert!(!cut_to_safe("=${RAW//[^[:print:]]/}") && !cut_to_safe("=${RAW//[^a-z$();|]/}") && !cut_to_safe("=${RAW//[^.-z]/}"));
+        assert!(!cut_to_safe("=${RAW//[^A-z]/}") && !cut_to_safe("=${RAW//[^0-z]/}") && !tr_keeps_safe("x=$(cat f | tr -cd 'A-z')"));
+        assert!(tr_keeps_safe("x=$(cat f | tr -dc 'a-zA-Z0-9._-')") && cut_to_safe("=${RAW//[^a-zA-Z0-9_-.]/}"));
+        // a long script's variables and outputs are capped: its cost is its length
+        let long: String = (0..400).map(|i| format!("X{i}=$(gh pr view 1 --json headRefName --jq .headRefName)\necho \"o{i}=$X{i}\" >> $GITHUB_OUTPUT\n")).collect();
+        assert_eq!(gh_name_outputs(&long).len(), 16);
         assert!(gate_name("check-actor-permissions") && gate_name("wait_approve") && gate_name("pr-gate.yml") && !gate_name("build"));
     }
 

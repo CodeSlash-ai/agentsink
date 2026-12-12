@@ -2239,5 +2239,55 @@
     "rules": [
       "GHA002"
     ]
+  },
+  "gha_pwn_bot_actor_other_event": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_human_actor_gate": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_pwn_self_hosted_expr": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_self_hosted_checkout_v7": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_env_both_named": {
+    "vulnerable": false,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_artifact_output_cut_printable": {
+    "vulnerable": false,
+    "rules": [
+      "GHA003"
+    ]
+  },
+  "gha_artifact_output_cut_digits": {
+    "vulnerable": false,
+    "rules": []
+  },
+  "gha_paste_gh_branch_many_lookups": {
+    "vulnerable": true,
+    "rules": [
+      "GHA001"
+    ]
+  },
+  "gha_pwn_self_hosted_expr_every_branch": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
   }
 }

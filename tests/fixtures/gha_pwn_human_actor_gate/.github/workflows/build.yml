@@ -1,0 +1,13 @@
+name: Maintainer build
+on: pull_request_target
+permissions:
+  contents: write
+jobs:
+  build:
+    if: github.actor == 'release-maintainer'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - run: npm ci && npm run build

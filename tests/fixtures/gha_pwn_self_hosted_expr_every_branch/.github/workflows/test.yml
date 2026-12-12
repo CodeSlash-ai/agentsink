@@ -1,0 +1,13 @@
+name: Device tests
+on: pull_request_target
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ${{ fromJSON(contains(github.event.pull_request.labels.*.name, 'large') && '["self-hosted", "large"]' || '["self-hosted", "small"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - run: make check

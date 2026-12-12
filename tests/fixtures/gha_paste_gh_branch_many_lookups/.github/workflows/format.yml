@@ -1,0 +1,43 @@
+name: Format command
+on:
+  issue_comment:
+    types: [created]
+permissions:
+  contents: write
+jobs:
+  fmt:
+    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/format')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find branch
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REF_0=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_1=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_2=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_3=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_4=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_5=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_6=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_7=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_8=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_9=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_10=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_11=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_12=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_13=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_14=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_15=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_16=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_17=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_18=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          REF_19=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          HEAD_NAME=$(gh pr view ${{ github.event.issue.number }} --json headRefName --jq '.headRefName')
+          echo "branch=$HEAD_NAME" >> "$GITHUB_OUTPUT"
+      - name: Push
+        run: |
+          git commit -am "style: format" || true
+          git push origin HEAD:refs/heads/${{ steps.pr.outputs.branch }}

@@ -1,0 +1,13 @@
+name: Integration
+on: pull_request_target
+permissions:
+  contents: write
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    environment: ${{ github.actor != 'dependabot[bot]' && 'review' || 'review-bots' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - run: npm ci && npm test

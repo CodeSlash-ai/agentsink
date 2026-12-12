@@ -1,0 +1,20 @@
+name: Build preview
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          NUMBER: ${{ github.event.number }}
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          mkdir -p meta
+          echo "$NUMBER" > meta/pr.txt
+          jq -n --arg b "$BRANCH" '{branch: $b}' > meta/meta.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-meta
+          path: meta

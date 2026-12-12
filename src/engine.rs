@@ -1574,7 +1574,10 @@ impl Analyzer {
             job.get("runs-on").strings(&mut labels);
             crate::classic::self_hosted(&labels)
         };
-        let actor_only = base.triggers.iter().any(|(k, _)| k == "pull_request_target" || k == "workflow_run") && crate::classic::actor_only(job.get("if").text());
+        let actor_only = {
+            let events: Vec<String> = base.triggers.iter().map(|(k, _)| k.clone()).collect();
+            crate::classic::actor_gate_spoofable(job.get("if").text(), &events)
+        };
         let jc = JobCtx { writes, implicit_perms, secrets: secrets.clone(), text: strings.join("\n"), consts, creds, env_text, id_token, self_hosted, actor_only };
         // run logs the job reads, or sends an agent to read: which workflow's? Its name is looked
         // for where a name can stand: the command, a variable, a matrix value, the prompt (not in
@@ -3356,7 +3359,8 @@ impl Analyzer {
             return;
         }
         let (mut base, mut notes) = self.classic_power(jc);
-        if rule == "GHA002" && jc.self_hosted {
+        // not where actions/checkout v7 turns a fork away: only a branch of this repository runs there
+        if rule == "GHA002" && jc.self_hosted && !extra.iter().any(|e| e == crate::classic::CHECKOUT_V7_NOTE) {
             // the runner outlives the job: what the code leaves there (a process, a changed tool,
             // a credential file) is met by every later job on it, whatever its token
             base = "critical";
@@ -3447,7 +3451,7 @@ impl Analyzer {
         let env = if env.as_map().is_some() { env.get("name").text() } else { env.text() };
         // an environment chosen by an expression that gives none when `github.actor` is a bot holds
         // no run that a fork's author made a bot the actor of
-        let bot_skips = env.contains("${{") && rx!(r"github\.(?:triggering_)?actor\s*!=").is_match(env) && events.iter().any(|e| e == "pull_request_target" || e == "workflow_run");
+        let bot_skips = crate::classic::env_skipped_for_bot(env, cond, events);
         if !env.trim().is_empty() && !bot_skips {
             out.push((format!("the environment `{}`", env.trim()), 0));
         }
@@ -3482,7 +3486,7 @@ impl Analyzer {
         }
         if let Some(bot) = crate::classic::bot_only(cond) {
             // `github.actor` on the events a fork's author can make a bot cause is no check
-            let spoofable = events.iter().any(|e| e == "pull_request_target" || e == "workflow_run") && crate::classic::actor_only(cond);
+            let spoofable = crate::classic::actor_gate_spoofable(cond, events);
             if !spoofable {
                 out.push((format!("an `if:` that only lets the account `{bot}` start the job"), 0));
             }
@@ -3674,7 +3678,7 @@ impl Analyzer {
             if let Some(v) = &var {
                 let cut = text.lines().any(|l| {
                     let l = l.strip_prefix("local ").or_else(|| l.strip_prefix("export ")).unwrap_or(l);
-                    l.strip_prefix(v.as_str()).map(|r| rx!(r"^=\x22?\$\{\w+//\[\^").is_match(r) || (r.starts_with('=') && crate::classic::tr_keeps_safe(r))).unwrap_or(false)
+                    l.strip_prefix(v.as_str()).map(|r| crate::classic::cut_to_safe(r) || (r.starts_with('=') && crate::classic::tr_keeps_safe(r))).unwrap_or(false)
                 });
                 if crate::classic::var_checked(&text, v) || cut {
                     return true;
@@ -4145,7 +4149,7 @@ impl Analyzer {
                 let by_ref = rx!(r"github\.event\.(?:workflow_run\.head_|pull_request\.head\.)").is_match(&tree_ref) && (cx.unknown_caller || t.events.iter().all(|e| refused_on(e) || e == "workflow_call"));
                 if tree_blocked && ((!t.events.is_empty() && t.events.iter().all(refused_on)) || by_ref) && tree.as_ref().map(|(tt, _)| tt.hops.first().map(|h| h.line) == t.hops.first().map(|h| h.line)).unwrap_or(false) {
                     shift -= 2;
-                    extra.push("The checkout is actions/checkout v7 or later without `allow-unsafe-pr-checkout`, which turns away a fork's pull request under `pull_request_target` and `workflow_run`; a branch of this repository, pushed by someone with write access, still runs.".to_string());
+                    extra.push(crate::classic::CHECKOUT_V7_NOTE.to_string());
                 }
                 let msg = format!("{cmd} runs code from the pull request's checkout (its scripts, build files or configuration) in a job that holds the base repository's token and secrets.");
                 self.classic_report("GHA002", crate::classic::TITLE_PWN, msg, vec![t], cx, jc, at, crate::classic::FIX_PWN, shift, extra);
@@ -4340,8 +4344,11 @@ impl Analyzer {
         }
         // a pull request's branch name or the names of its files looked up with `gh` in a script
         // and set as an output
-        if !sid.is_empty() && run.contains("GITHUB_OUTPUT") && run.contains("gh ") {
+        if !sid.is_empty() && run.contains("GITHUB_OUTPUT") && run.contains("gh ") && self.classic_spend(run.len() * 4) {
             let outs = crate::classic::gh_name_outputs(run);
+            if !outs.is_empty() && !self.classic_spend(outs.len() * 256) {
+                return;
+            }
             for (name, what) in outs {
                 let how = match what {
                     "branch" => "`gh` reads the pull request's branch name, which its author chose (any characters a branch name may hold: `$`, `(`, `;`, quotes)",
