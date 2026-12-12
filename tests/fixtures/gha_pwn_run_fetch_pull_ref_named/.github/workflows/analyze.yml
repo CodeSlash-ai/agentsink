@@ -1,0 +1,34 @@
+name: Analyze
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+permissions:
+  contents: read
+jobs:
+  analyze:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      ANALYSIS_TOKEN: ${{ secrets.ANALYSIS_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Number
+        id: num
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          echo "number=$(gh pr list --search "$SHA" --state open --json number --jq '.[0].number')" >> "$GITHUB_OUTPUT"
+      - name: Merge the change
+        env:
+          NUMBER: ${{ steps.num.outputs.number }}
+        run: |
+          LOCAL="review-${NUMBER}"
+          git fetch origin pull/${NUMBER}/head:${LOCAL}
+          git checkout ${LOCAL}
+          git merge --no-edit origin/main
+      - name: Build and scan
+        run: ./gradlew build analyze

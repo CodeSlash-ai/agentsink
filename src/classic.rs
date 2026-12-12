@@ -1270,6 +1270,9 @@ fn branch_by_name(word: &str, before: &[(usize, String)], env: &[(String, String
 pub fn pr_checkout_line_env(lines: &[(usize, String)], env: &[(String, String)]) -> Option<usize> {
     let pr_ref = r"(?:[\w./${}-]*(?:pull/|refs/pull|pr[-_]?head|\bpr\b|HEAD_SHA|HEAD_REF|PR_SHA|PR_HEAD|PR_REF|PR_BRANCH|head\.sha|head\.ref|head_ref|pr-sha|pr_sha)[\w./${}-]*)";
     let mut fetched_pr = false;
+    // local branches a fetch of a pull request's ref wrote (`git fetch origin pull/7/head:pr-7`)
+    let mut pr_branches: Vec<String> = Vec::new();
+    let bare = |w: &str| w.trim_matches(|c| c == '"' || c == '\'').trim_start_matches('+').trim_start_matches("refs/heads/").to_string();
     // a fetch from another remote (a fork's), after which a branch's name finds its commits
     let mut other_remote = false;
     for (i, (_, l)) in lines.iter().enumerate() {
@@ -1281,6 +1284,17 @@ pub fn pr_checkout_line_env(lines: &[(usize, String)], env: &[(String, String)])
         }
         if rx!(r"\bgit\s+fetch\b").is_match(l) {
             fetched_pr = rx!(&format!(r"\bgit\s+fetch\b[^;&|]*{pr_ref}")).is_match(l);
+            if let Some(m) = rx!(r"\bgit\s+fetch\b([^;&|]*)").find(l) {
+                for w in m.get(1).unwrap_or("").split_whitespace() {
+                    if let Some((src, dst)) = w.split_once(':') {
+                        if rx!(r"(?:^|/)pull/").is_match(src) && !dst.is_empty() {
+                            let d = bare(dst);
+                            pr_branches.retain(|b| *b != d);
+                            pr_branches.push(d);
+                        }
+                    }
+                }
+            }
             // the pull request's branch fetched by name from this repository: a fork's branch is
             // not there, so the fetch fails, or finds this repository's own branch of that name
             if let Some(m) = rx!(r"\bgit\s+fetch\b([^;&|]*)").find(l) {
@@ -1302,6 +1316,9 @@ pub fn pr_checkout_line_env(lines: &[(usize, String)], env: &[(String, String)])
                 continue; // single paths out of the ref
             }
             let words: Vec<&str> = cmd.split_whitespace().skip(2).filter(|w| !w.starts_with('-') && *w != "--hard").collect();
+            if !pr_branches.is_empty() && words.iter().any(|w| pr_branches.contains(&bare(w))) {
+                return Some(i);
+            }
             if !other_remote && !words.is_empty() && words.iter().all(|w| branch_by_name(w, &lines[..i], env)) {
                 continue; // a branch of this repository, by the pull request's branch's name
             }
@@ -1861,6 +1878,9 @@ mod tests {
         assert_eq!(pr_checkout_line(&lines("PR_HEAD=$(gh pr view 7 --json headRefName -q .headRefName)\ngit remote add fork \"$URL\"\ngit fetch fork \"$PR_HEAD\"\ngit checkout \"$PR_HEAD\"")), Some(3));
         assert_eq!(pr_checkout_line_env(&lines("git fetch origin \"+refs/heads/$HEAD_REF:refs/remotes/origin/$HEAD_REF\"\ngit checkout \"$HEAD_REF\""), &[("HEAD_REF".to_string(), "${{ github.head_ref }}".to_string())]), None);
         assert_eq!(pr_checkout_line(&lines("git fetch origin pull/7/head:pr-head\ngit diff main...pr-head")), None);
+        assert_eq!(pr_checkout_line(&lines("git fetch origin pull/${N}/head:${LOCAL}\ngit checkout ${LOCAL}")), Some(1));
+        assert_eq!(pr_checkout_line(&lines("git fetch origin \"+refs/pull/$N/head:refs/heads/review\"\ngit switch review")), Some(1));
+        assert_eq!(pr_checkout_line(&lines("git fetch origin pull/${N}/head:${LOCAL}\ngit checkout main")), None);
         assert_eq!(pr_checkout_line(&lines("git fetch origin +refs/pull/7/head\ngit checkout FETCH_HEAD -- spec.emu img/")), None);
         assert_eq!(pr_checkout_line(&lines("git fetch origin pull/7/head\ngit checkout FETCH_HEAD")), Some(1));
         assert_eq!(pr_checkout_line(&lines("git fetch origin pull/7/head:pr\ngit fetch origin main\ngit checkout -f FETCH_HEAD")), None);

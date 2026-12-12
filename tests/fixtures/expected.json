@@ -2193,5 +2193,15 @@
     "rules": [
       "GHA001"
     ]
+  },
+  "gha_pwn_run_fetch_pull_ref_named": {
+    "vulnerable": true,
+    "rules": [
+      "GHA002"
+    ]
+  },
+  "gha_pwn_run_fetch_pull_ref_diff_only": {
+    "vulnerable": false,
+    "rules": []
   }
 }
